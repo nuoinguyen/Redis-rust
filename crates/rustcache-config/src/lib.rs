@@ -3,12 +3,12 @@ use std::{env,path::PathBuf,sync::Arc,time::Duration};
 // Admission reservation, not an RSS guarantee: includes frame, decoded payload and reply.
 const CONNECTION_RESERVATION_MB: usize = 32;
 
-pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub source:Option<PathBuf>,pub high:u64,pub low:u64,pub group_us:u64}
+pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub source:Option<PathBuf>,pub high:u64,pub low:u64,pub group_us:u64,pub group_adaptive:bool}
 pub struct Loader { values:toml::Table }
 impl Loader {
  pub fn load()->Result<Self>{
  let values=match env::var_os("RUSTCACHE_CONFIG") {Some(path)=>std::fs::read_to_string(path)?.parse::<toml::Table>()?,None=>toml::Table::new()};
- const ALLOWED:&[&str]=&["ADDR","DB","PAGE_CACHE_MB","HOT_CACHE_MB","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US"];
+ const ALLOWED:&[&str]=&["ADDR","DB","PAGE_CACHE_MB","HOT_CACHE_MB","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE"];
  for (key,value) in &values {if !key.strip_prefix("RUSTCACHE_").is_some_and(|k|ALLOWED.contains(&k)) || !matches!(value,toml::Value::String(_)|toml::Value::Integer(_)){bail!("invalid configuration key or value: {key}");}}
  Ok(Self{values}) }
  fn value(&self,name:&str)->std::result::Result<String,env::VarError>{
@@ -54,8 +54,11 @@ impl Loader {
     let high=high_mb.checked_mul(1024*1024).context("invalid memory high threshold")?;
     let low=low_mb.checked_mul(1024*1024).context("invalid memory low threshold")?;
     let group_us:u64=self.setting("RUSTCACHE_GROUP_COMMIT_US","0")?;
+    let group_adaptive=match self.value("RUSTCACHE_GROUP_COMMIT_MODE").unwrap_or_else(|_|"fixed".into()).as_str(){
+        "fixed"=>false,"adaptive"=>true,_=>bail!("invalid group commit mode")
+    };
     if group_us>10000 || (group_us>0 && (eviction || physical_mb!=0)) {bail!("group commit requires 1–10000 us, noeviction and disabled physical high-water");}
 
- Ok(Settings{addr,path,page,hot,mode,quota_mb,physical_mb,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us})
+ Ok(Settings{addr,path,page,hot,mode,quota_mb,physical_mb,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us,group_adaptive})
  }
 }

@@ -9,6 +9,7 @@ if __name__=='__main__':
         for mode in ('disk','hybrid'):run(pathlib.Path(temp)/f'{mode}.redb',mode)
         quota_test(pathlib.Path(temp)/'quota.redb')
         group_commit_test(pathlib.Path(temp)/'group.redb')
+        group_commit_test(pathlib.Path(temp)/'group-adaptive.redb','adaptive')
         eviction_test(pathlib.Path(temp)/'eviction.redb')
         lfu_test(pathlib.Path(temp)/'lfu.redb')
         metrics_test(pathlib.Path(temp)/'metrics.redb')

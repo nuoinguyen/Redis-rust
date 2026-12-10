@@ -80,3 +80,7 @@ BB11 follow-up: CI comparative durable workload baseline implemented. Await actu
 ## BB12 foundation increment
 
 Backend and Transaction contracts, opaque redb adapter, metadata snapshot access, quota projection/staging and TTL pruning implemented; no raw redb table access in hybrid. Alternate backend and runtime selection not implemented. BB11 repair CI 48499860835 succeeded including comparative benchmark; group commit remains opt-in because observed throughput was lower in this small workload. Hardware and large-dataset acceptance remain open.
+
+## BB13 scheduler increment
+
+Optional backlog-driven group collection, enqueue-relative fixed deadline, admitted payload byte budget retained through blocking commit, dispatch/queue metrics and fixed/adaptive CI comparison. Group remains disabled by default. BB12 foundation CI 48500826285 passed; BB13 requires separate evidence. Large-data/cgroup stress and NVMe gates remain open.

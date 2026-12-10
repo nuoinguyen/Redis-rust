@@ -117,3 +117,7 @@ Disk exposes a bounded cyclic window visitor over a single write snapshot, plus 
 ## BB12 — foundation transaction boundary
 
 Storage defines Backend, Transaction, EntryMeta, Projection, Stage and Integrity. Disk implements these contracts with opaque Disk and DiskTransaction wrappers. Hybrid uses metadata visitors, logical projections, quota staging, TTL prune and commit without raw redb tables or encoded values. It retains shard/writer locks, cache publication and uncertain-commit latch. Store still selects concrete Disk at construction; an alternate backend is not yet implemented. No schema or durability change. QuotaRejected stages nothing; all other stage failures require transaction abort. TTL cleanup skips commits if revalidation finds no changes.
+
+## BB13 scheduler contract
+
+Core Group supports Fixed(window) or Adaptive (drain currently queued requests without waiting). A request owns a byte semaphore permit from admission through blocking commit. FIFO and pending-overflow order preserved; fixed deadline begins at admission, not dequeue. Batch and queue bounds unchanged; queue/commit errors are distinct. Dispatch timing excludes storage execution, not an end-to-end latency metric. No dependency or disk schema change.

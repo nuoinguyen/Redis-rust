@@ -90,3 +90,7 @@ Approximate LFU now rotates a process-local cursor through bounded windows of up
 ## BB12 foundation
 
 Storage contracts now separate transaction projection, quota staging, metadata scans and expiry pruning from redb table details. Hybrid holds ordered locks and publishes L1 only after commit. Disk remains the concrete backend; no new format or migration. See docs/BIG-BATCH-12.md.
+
+## BB13 — adaptive group scheduling
+
+`RUSTCACHE_GROUP_COMMIT_MODE=adaptive` with nonzero `RUSTCACHE_GROUP_COMMIT_US` enables immediate backlog-driven collection, without a timer wait. Default `fixed` retains the configured collection window, measured from enqueue rather than dequeue. `GROUP_COMMIT_US=0` still disables grouping. An 8 MiB admitted key/value budget spans queued, pending and executing writes; queue 32 and batch 16/2 MiB remain. It is a payload admission limit, not an RSS cap. New counters expose queue rejection, dispatch count, singleton count and cumulative/max pre-dispatch wait. All successes still follow durable commit. Compare fixed and adaptive in CI; no performance guarantee.

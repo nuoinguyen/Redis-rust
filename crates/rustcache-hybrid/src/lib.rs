@@ -319,6 +319,16 @@ impl Store {
         let count=deleted.len();
         self.metrics.expired.fetch_add(count as u64,Ordering::Relaxed); Ok(count)
     }
+    pub fn note_group_admission_rejection(&self){
+        self.metrics.group_admission_rejections.fetch_add(1,Ordering::Relaxed);
+    }
+    pub fn note_group_dispatch(&self,n:usize,wait_ns:u64,max_ns:u64){
+        self.metrics.group_dispatched.fetch_add(1,Ordering::Relaxed);
+        self.metrics.group_dispatch_requests.fetch_add(n as u64,Ordering::Relaxed);
+        if n==1{self.metrics.group_singletons.fetch_add(1,Ordering::Relaxed);}
+        self.metrics.group_queue_wait_ns.fetch_add(wait_ns,Ordering::Relaxed);
+        self.metrics.group_queue_wait_max_ns.fetch_max(max_ns,Ordering::Relaxed);
+    }
     pub fn prometheus(&self) -> Result<String> {
         let info=String::from_utf8(self.info()?)?;
         let mut out=String::new();
@@ -337,6 +347,7 @@ impl Store {
             ("writer_acquires","counter","_total"),("writer_wait_ns","counter","_total"),("writer_wait_max_ns","gauge",""),
             ("commit_attempts","counter","_total"),("commit_errors","counter","_total"),("commit_ns","counter","_total"),("commit_max_ns","gauge",""),
             ("group_commits","counter","_total"),("group_writes","counter","_total"),("group_rejections","counter","_total"),
+            ("group_admission_rejections","counter","_total"),("group_dispatched","counter","_total"),("group_dispatch_requests","counter","_total"),("group_singletons","counter","_total"),("group_queue_wait_ns","counter","_total"),("group_queue_wait_max_ns","gauge",""),
         ] {
             let prefix=format!("{key}:");
             if let Some(value)=info.lines().find_map(|line| line.strip_prefix(&prefix)) {
@@ -359,7 +370,8 @@ impl Store {
             ("writer_wait_max_ns",&self.metrics.writer_wait_max_ns),("commit_attempts",&self.metrics.commit_attempts),
             ("commit_errors",&self.metrics.commit_errors),("commit_ns",&self.metrics.commit_ns),("commit_max_ns",&self.metrics.commit_max_ns),
             ("group_commits",&self.metrics.group_commits),("group_writes",&self.metrics.group_writes),("group_rejections",&self.metrics.group_rejections),
-            ("lfu_scanned",&self.metrics.lfu_scanned),("lfu_windows",&self.metrics.lfu_windows)
+            ("lfu_scanned",&self.metrics.lfu_scanned),("lfu_windows",&self.metrics.lfu_windows),
+            ("group_admission_rejections",&self.metrics.group_admission_rejections),("group_dispatched",&self.metrics.group_dispatched),("group_dispatch_requests",&self.metrics.group_dispatch_requests),("group_singletons",&self.metrics.group_singletons),("group_queue_wait_ns",&self.metrics.group_queue_wait_ns),("group_queue_wait_max_ns",&self.metrics.group_queue_wait_max_ns)
         ] {output.push_str(&format!("{name}:{}\r\n",counter.load(Ordering::Relaxed)));}
         Ok(output.into_bytes())
     }

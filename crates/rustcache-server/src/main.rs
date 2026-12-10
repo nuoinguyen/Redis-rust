@@ -3,7 +3,7 @@ use std::{env,sync::Arc,time::Duration};
 use tokio::{net::TcpListener,sync::Semaphore,time::timeout};
 use rustcache_hybrid::Store;
 use rustcache_memory::{Frequency,Pressure};
-use rustcache_core::Group;
+use rustcache_core::{Group,Collection};
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -27,13 +27,13 @@ async fn main() -> Result<()> {
         [flag] if flag=="--compact"=>return rustcache_disk::maintenance(&path,true),
         _=>bail!("usage: rustcache [--check | --compact]"),
     }
-    let rustcache_config::Settings{addr,path,page,hot,mode,quota_mb,physical_mb,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us}=loader.settings()?;
+    let rustcache_config::Settings{addr,path,page,hot,mode,quota_mb,physical_mb,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us,group_adaptive}=loader.settings()?;
     let mut storage=Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?;
     if lfu {storage.frequency=Some(Frequency::new());}
     storage.pressure=Pressure::new(source,high,low)?;
     storage.pressure.sample().context("initial memory sample")?;
     let store=Arc::new(storage);
-    let (group,group_task)=if group_us>0 {let (g,t)=Group::start(store.clone(),Duration::from_micros(group_us));(Some(g),Some(t))}else{(None,None)};
+    let (group,group_task)=if group_us>0 {let (g,t)=Group::start(store.clone(),if group_adaptive{Collection::Adaptive}else{Collection::Fixed(Duration::from_micros(group_us))});(Some(g),Some(t))}else{(None,None)};
     let pressure_task=if store.pressure.enabled(){
         let store=store.clone();
         Some(tokio::spawn(async move{

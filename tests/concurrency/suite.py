@@ -26,8 +26,8 @@ def concurrent_snapshot_test(path):
     print('concurrent atomic snapshots: PASS')
 
 
-def group_commit_test(path):
-    opts={'RUSTCACHE_GROUP_COMMIT_US':'5000'}
+def group_commit_test(path,mode='fixed'):
+    opts={'RUSTCACHE_GROUP_COMMIT_US':'5000','RUSTCACHE_GROUP_COMMIT_MODE':mode}
     p,port=start(path,'hybrid',2,opts)
     try:
         def writer(n):
@@ -44,6 +44,9 @@ def group_commit_test(path):
             info=dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
             assert int(info[b'group_writes'])==96
             assert 0<int(info[b'group_commits'])<=96
+            assert int(info[b'group_dispatch_requests'])==96
+            assert int(info[b'group_admission_rejections'])==0
+            assert 0<int(info[b'group_dispatched'])<=96
             assert c.cmd('SET','condition','x','NX')==b'OK'
             assert c.cmd('SET','condition','y','NX') is None
             assert c.cmd('MSET','a','1','b','2')==b'OK'
@@ -58,5 +61,5 @@ def group_commit_test(path):
             for n in range(8):
                 for i in range(12):assert c.cmd('GET',f'group:{n}:{i}')==b'value'
     finally:p.kill();p.wait()
-    print('group commit concurrency and restart: PASS')
+    print(f'group commit {mode} concurrency and restart: PASS')
 

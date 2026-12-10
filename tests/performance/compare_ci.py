@@ -47,11 +47,12 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root=pathlib.Path(tmp)
         report['host']['filesystem']=subprocess.check_output(['stat','-f','-c','%T',str(root)],text=True).strip()
-        for name,mode,group in [('redis-aof-always',None,0),('rustcache-disk','disk',0),
-                                ('rustcache-hybrid','hybrid',0),('rustcache-group','hybrid',1000)]:
+        for name,mode,group,collection in [('redis-aof-always',None,0,'fixed'),('rustcache-disk','disk',0,'fixed'),
+                                ('rustcache-hybrid','hybrid',0,'fixed'),('rustcache-group','hybrid',1000,'fixed'),
+                                ('rustcache-adaptive','hybrid',1000,'adaptive')]:
             folder=root/name;folder.mkdir()
             p,port=redis(folder) if mode is None else start(folder/'cache.redb',mode,128,{
-                'RUSTCACHE_GROUP_COMMIT_US':str(group),'RUSTCACHE_DISK_EVICTION':'noeviction',
+                'RUSTCACHE_GROUP_COMMIT_US':str(group),'RUSTCACHE_GROUP_COMMIT_MODE':collection,'RUSTCACHE_DISK_EVICTION':'noeviction',
                 'RUSTCACHE_CLEANUP_MS':'60000','RUSTCACHE_MAX_WORK':'32'})
             try:
                 for ratio in (.95,.50):
@@ -63,9 +64,9 @@ def main():
                     after=info(port)
                     if mode is not None:
                         result['telemetry_delta']={k:int(after[k])-int(before[k]) for k in
-                            ('writer_acquires','writer_wait_ns','commit_attempts','commit_ns','group_commits','group_writes')}
+                            ('writer_acquires','writer_wait_ns','commit_attempts','commit_ns','group_commits','group_writes','group_dispatched','group_dispatch_requests','group_singletons','group_queue_wait_ns','group_admission_rejections')}
                     report['results'].append({'engine':name,'durability':'AOF fsync always' if mode is None else 'redb default durable commits',
-                                              'group_us':group,**result})
+                                              'group_us':group,'collection':collection,**result})
                     # Save partial results for debugging; never count a partial file as a pass.
                     out.write_text(json.dumps(report,indent=2)+'\n')
             finally:stop(p)
