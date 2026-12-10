@@ -13,3 +13,7 @@ BB13 compares an additional backlog-driven adaptive group configuration with fix
 BB14 dataset stress is a resource correctness gate, not a Redis comparison: 320 MiB payload/256 MiB cgroup, all records read after restart, JSON memory/events and timings. Optional 20 GiB/2 GiB run requires dedicated host and sufficient free storage.
 
 BB16 stress evidence now separates apparent file length, allocated blocks and available filesystem bytes. Ratios are space amplification indicators, not cumulative write amplification. BB15 scaled stress passed with apparent file length about 4x logical; allocated blocks not recorded then. Measure actual device writes on an isolated hardware benchmark before claiming write-amplification improvements.
+
+## BB17 churn experiment
+
+Run `python3 tests/storage_churn.py` after locked debug build. Two separate 16-record databases with 1000 KiB and 1024 KiB payloads, identical and changed overwrites, delete half, refill, offline stats/compaction, exact restart verification and live TTL check. CI uploads raw JSON; timings are small development measurements, no fixed throughput or shrink target. Apparent and allocated sizes are space measurements, not bytes written to device. Payload size comparison is exploratory, not an established allocator threshold.

@@ -55,3 +55,5 @@ Supersedes the earlier 3x headroom recommendation for dataset_stress.py. BB15 ob
 ## BB17 offline storage diagnostics
 
 Stop the server first, then `RUSTCACHE_DB=/path/to/file.redb rustcache --storage-stats` or `--compact`. Reports redb page size, allocated/leaf/branch pages, stored/metadata/fragmented bytes and file length; Unix allocated bytes are st_blocks * 512. Redb fragmentation statistics are engine-defined, not a promise of reclaimable disk space. Compaction may need extra free space and time; retain a verified backup before maintenance. No automatic online compaction or guaranteed reduction. Identical writes skip page/index updates but still follow durable transaction acknowledgement.
+
+BB17 churn regression uses disposable files only, reports per-phase file and allocated sizes, validates complete record contents and TTL after offline compaction. No automated compaction on a live production file. BB16 allocated ~640.59 MiB for 320 MiB payload; do not lower the full-scale provisioning margin based on one observation.

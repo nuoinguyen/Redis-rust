@@ -14,6 +14,15 @@ jobs:
       - run: cargo build --locked
       - run: python3 -m compileall -q tests benches
       - run: python3 tests/smoke.py
+      - name: Storage reuse and offline compaction experiment
+        timeout-minutes: 5
+        run: python3 tests/storage_churn.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: storage-churn-evidence
+          path: storage-churn-results.json
+          if-no-files-found: ignore
       - name: Install Redis reference server
         run: |
           if ! command -v redis-server >/dev/null; then

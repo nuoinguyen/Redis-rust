@@ -106,3 +106,5 @@ BB16 follow-up: BB15 full CI and 320 MiB/256 MiB stress passed; all 320 records 
 ## BB17 increment
 
 Offline storage statistics, before/after compaction reports, unchanged value/TTL page rewrite avoidance, typed regression tests. Keep current durable commits even for unchanged writes. Measure storage churn before changing page layout; global memory budget and full-scale hardware gates remain open.
+
+BB17 follow-up: storage reuse/compaction experiment integrated into CI; JSON artifact records phases, allocation, logical usage and actual record/TTL verification after compaction. BB16 scaled stress and disk reserve passed. Need measured results before selecting page layout or storage changes.

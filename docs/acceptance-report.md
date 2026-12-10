@@ -23,3 +23,7 @@ Commit 42af0502589ea7b8654d30d4a6a86f2fd0ecbea7, CI [48504067460](https://github
 ## BB15 scaled stress acceptance
 
 Commit 8a059c8c9bc3697c77f7b88989844474005c43c3, CI [48504770796](https://github.com/nuoinguyen/Redis-rust/actions/runs/48504770796), full success. Dataset 320 MiB, configured memory 256 MiB, zero swap, explicit 4 MiB temporary peak tolerance; 320 acknowledged and 320 verified after restart. Peak during writes 268939264 bytes, after restart 268435456; zero OOM/kill. Write 2.358678905 s, verification 1.051651552 s, logical bytes 335549330, apparent file length 1343762432 (~4.00x logical). Allocated blocks and device write amplification were not measured in this run. This is a scaled development gate only. 20 GiB/2 GiB and NVMe acceptance NOT_RUN.
+
+## BB16 verified allocation baseline
+
+Commit f07375dac9a015ff969ac4832bc4fd136d9a2185, CI [48505575949](https://github.com/nuoinguyen/Redis-rust/actions/runs/48505575949): all steps succeeded. 320 MiB dataset/256 MiB cgroup, 320 acknowledged/verified, zero OOM/kill. Logical bytes 335549330, apparent file 1343762432, allocated bytes after writes 671711232 (2.0018256x logical), after restart 672759808. Write peak 268591104 bytes, restart peak 268439552, within explicit 4 MiB tolerance. File length ratio 4.0046643x; not device write amplification. BB17 churn experiment will test two payload sizes and multiple overwrite/delete/refill phases. Full-scale acceptance remains NOT_RUN.
