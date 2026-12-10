@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicU64;
 #[derive(Default)]
-pub struct Metrics { pub hits: AtomicU64, pub misses: AtomicU64, pub expired: AtomicU64, pub rejected: AtomicU64, pub evicted: AtomicU64, pub physical_rejected: AtomicU64, pub writer_acquires: AtomicU64, pub writer_wait_ns: AtomicU64, pub writer_wait_max_ns: AtomicU64, pub commit_attempts: AtomicU64, pub commit_errors: AtomicU64, pub commit_ns: AtomicU64, pub commit_max_ns: AtomicU64, pub group_commits: AtomicU64, pub group_writes: AtomicU64, pub group_rejections: AtomicU64 }
+pub struct Metrics { pub hits: AtomicU64, pub misses: AtomicU64, pub expired: AtomicU64, pub rejected: AtomicU64, pub evicted: AtomicU64, pub physical_rejected: AtomicU64, pub writer_acquires: AtomicU64, pub writer_wait_ns: AtomicU64, pub writer_wait_max_ns: AtomicU64, pub commit_attempts: AtomicU64, pub commit_errors: AtomicU64, pub commit_ns: AtomicU64, pub commit_max_ns: AtomicU64, pub group_commits: AtomicU64, pub group_writes: AtomicU64, pub group_rejections: AtomicU64, pub lfu_scanned: AtomicU64, pub lfu_windows: AtomicU64 }
 pub type Snapshot=Arc<dyn Fn()->anyhow::Result<String>+Send+Sync>;
 use std::{sync::Arc,time::Duration};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::Semaphore,time::timeout};

@@ -70,3 +70,7 @@ Implemented 13 workspace crates with real source, generic storage contract and a
 B: stateful incremental RESP parser and segmented large-response I/O with partial-write regression. Reproducible dependency lock committed from BB09 CI output. Full request zero-copy and hardware performance acceptance remain open.
 
 BB10 follow-up: automated Docker runtime and isolated ENOSPC recovery gates wired into CI. Real long-duration memory pressure, NVMe benchmark and final manual acceptance remain open. Test outcomes depend on final SHA.
+
+## BB11 increment
+
+Adaptive LFU: rotating bounded windows, stable process-keyed tie-break, no miss inflation, early impossible-write rejection and scan telemetry. Disk read-entry and logical-byte operations encapsulated in disk crate; transactional backend abstraction still partial. BB10 CI 48498938089 passed Docker and tmpfs ENOSPC recovery (27 acknowledged keys, 79,335,424 bytes container memory peak). Full dataset stress, NVMe comparison and final acceptance remain open.

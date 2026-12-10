@@ -30,6 +30,53 @@ pub fn open(path:&str,page_cache:usize)->Result<Database>{
         txn.commit()?;
  Ok(db)
 }
+/// Read a single entry without exposing a read transaction to the caller.
+pub fn read_entry(db:&Database,key:&[u8])->Result<Option<Entry>> {
+    let tx=db.begin_read()?;
+    let table=tx.open_table(TABLE)?;
+    let result=table.get(key)?.map(|v|Entry::decode(v.value())).transpose()?;
+    Ok(result)
+}
+pub fn logical_bytes(db:&Database)->Result<u64> {
+    let tx=db.begin_read()?;
+    let table=tx.open_table(META)?;
+    let value=table.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
+    Ok(value)
+}
+/// Walk a bounded cyclic window of ordered keys in one write snapshot.
+/// The visitor sees only borrowed data, and at most one cursor key is retained.
+/// Excluding the previous cursor on the first pass and including it only on
+/// wrap guarantees no duplicate rows within a window, even if it was deleted.
+pub fn visit_eviction_window<F>(tx:&WriteTransaction,cursor:Option<&[u8]>,limit:usize,mut visit:F)->Result<(Option<Vec<u8>>,usize)>
+where F:FnMut(&[u8],&[u8])->Result<()> {
+    use std::ops::Bound::{Excluded,Included,Unbounded};
+    let table=tx.open_table(TABLE)?;
+    let mut last=None;let mut count=0;
+    if limit==0 {return Ok((None,0));}
+    {
+        let mut accept=|key:&[u8],value:&[u8]|->Result<()> {
+            visit(key,value)?;
+            last.get_or_insert_with(Vec::new).clear();
+            last.as_mut().expect("cursor allocated").extend_from_slice(key);
+            Ok(())
+        };
+        if let Some(start)=cursor {
+            for row in table.range::<&[u8]>((Excluded(start),Unbounded))?.take(limit) {
+                let (k,v)=row?;accept(k.value(),v.value())?;count+=1;
+            }
+            if count<limit {
+                for row in table.range::<&[u8]>((Unbounded,Included(start)))?.take(limit-count) {
+                    let (k,v)=row?;accept(k.value(),v.value())?;count+=1;
+                }
+            }
+        } else {
+            for row in table.iter()?.take(limit) {
+                let (k,v)=row?;accept(k.value(),v.value())?;count+=1;
+            }
+        }
+    }
+    Ok((last,count))
+}
 pub fn mutate(quota:u64, rejected:&AtomicU64, tx:&WriteTransaction, changes:&BTreeMap<Vec<u8>,Option<Entry>>) -> Result<()> {
         let mut table=tx.open_table(TABLE)?;
         let mut index=tx.open_table(EXPIRY)?;
@@ -111,3 +158,32 @@ pub fn maintenance(path:&str,compact:bool)->Result<()> {
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cyclic_window_covers_tail_wrap_and_deleted_cursor()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-window-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let db=open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024)?;
+            let tx=db.begin_write()?;
+            {let mut table=tx.open_table(TABLE)?;for i in 0..5000 {
+                let key=format!("{i:05}");table.insert(key.as_bytes(),b"12345678".as_slice())?;
+            }}
+            let mut first=Vec::new();
+            let (cursor,n)=visit_eviction_window(&tx,None,4096,|k,_|{first.push(k.to_vec());Ok(())})?;
+            assert_eq!(n,4096);assert_eq!(cursor.as_deref(),Some(b"04095".as_slice()));
+            {let mut table=tx.open_table(TABLE)?;table.remove(b"04095".as_slice())?;}
+            let mut second=Vec::new();
+            let (_,n)=visit_eviction_window(&tx,cursor.as_deref(),4096,|k,_|{second.push(k.to_vec());Ok(())})?;
+            assert_eq!(n,4096);assert_eq!(second[0],b"04096");assert_eq!(second[903],b"04999");assert_eq!(second[904],b"00000");
+            let unique=second.iter().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(unique.len(),second.len());
+            let (_,n)=visit_eviction_window(&tx,Some(b"04095"),6000,|_,_|Ok(()))?;
+            assert_eq!(n,4999); // no duplicates after wrap
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+}

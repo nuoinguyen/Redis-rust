@@ -82,3 +82,7 @@ The 13-crate workspace uses `cargo build --workspace`, `cargo run -p rustcache-s
 Incremental RESP decoder retains completed argument offsets and pending bulk boundaries between TCP reads. Large replies use segmented immutable buffers and bounded vectored writes; request payloads still copy into Vec for current command contracts. Small replies use contiguous encoding. Cargo.lock is committed from actual CI-generated output; use cargo build --locked --workspace. No measured throughput claim.
 
 CI now also executes an isolated Docker runtime/restart regression (256 MiB container cap) and a dedicated tmpfs ENOSPC recovery test. These are development-scale gates, not evidence of full production capacity or NVMe benchmark performance.
+
+## BB11 adaptive eviction window
+
+Approximate LFU now rotates a process-local cursor through bounded windows of up to 4096 keys and retains at most 256 candidates. It wraps without duplicate rows; hash tie-breaking reduces lexical bias. Missing/expired reads no longer increment the sketch. Incoming entries larger than quota reject before scanning. `lfu_scanned` and `lfu_windows` expose scan cost. This is not global LFU; one attempt may fail if its bounded window cannot reclaim enough bytes. The cursor advances even on quota rejection, and resets on restart. Default noeviction unchanged.

@@ -109,3 +109,7 @@ Optional group.rs scheduler owns a bounded mpsc queue and oneshot response per r
 ## BB10 protocol/network delta
 
 Decoder is connection-local; buffer is append-only until one full frame is consumed, and offsets reset on successful decode. Large reply segments retain immutable Bytes payloads until bounded vectored writes complete. Short writes advance segment and byte offsets; timeout covers the full reply. Small responses use compact encoding. Command contract remains Vec-based. Cargo.lock pinned via actual CI output, builds use --locked.
+
+## BB11 eviction delta
+
+Disk exposes a bounded cyclic window visitor over a single write snapshot, plus read_entry and logical_bytes helpers. Hybrid owns process-local cursor, candidate ranking and atomic eviction plan. The cursor mutex is acquired only inside the ordered writer gate; no reverse dependency. The scan cap and heap cap remain 4096/256. No per-key frequency table or on-disk schema change. Read misses do not inflate frequency. Full transaction abstraction is not yet implemented.

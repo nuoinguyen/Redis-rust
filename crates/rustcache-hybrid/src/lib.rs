@@ -23,13 +23,14 @@ pub struct Store {
     metrics: Metrics,
     uncertain: AtomicBool,
     writer_gate: Mutex<()>,
+    eviction_cursor: Mutex<Option<Vec<u8>>>,
     pub pressure: Pressure,
 }
 impl Store {
     pub fn open(path: &str, page_cache: usize, hot_cache: u64, quota: u64, physical_high_water: u64, eviction: bool) -> Result<Self> {
         let db=rustcache_disk::open(path,page_cache)?;
         let cache=rustcache_memory::hot_cache(hot_cache);
-        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), pressure: Pressure::default() })
+        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
     }
     fn key_hash(&self,key:&[u8])->u64 {
         use std::hash::BuildHasher;
@@ -96,12 +97,17 @@ impl Store {
     }
     fn read(&self,key:&[u8]) -> Result<Option<Arc<Entry>>> {
         self.ensure_healthy()?;
-        self.record_access(key);
-        if let Some(e)=self.cache.as_ref().and_then(|c| c.get(key)) { self.metrics.hits.fetch_add(1,Ordering::Relaxed); return Ok(Some(e)); }
+        if let Some(e)=self.cache.as_ref().and_then(|c| c.get(key)) {
+            self.metrics.hits.fetch_add(1,Ordering::Relaxed);
+            if e.live(now_ms()) {self.record_access(key);}
+            return Ok(Some(e));
+        }
         self.metrics.misses.fetch_add(1,Ordering::Relaxed);
-        let tx=self.db.begin_read()?; let t=tx.open_table(TABLE)?;
-        let entry=t.get(key)?.map(|v|Entry::decode(v.value())).transpose()?.map(Arc::new);
-        if let (Some(c),Some(e))=(&self.cache,&entry) { if e.live(now_ms()) { c.insert(key.to_vec(),e.clone()); } }
+        let entry=rustcache_disk::read_entry(&self.db,key)?.map(Arc::new);
+        if let Some(e)=entry.as_ref().filter(|e|e.live(now_ms())) {
+            self.record_access(key);
+            if let Some(c)=&self.cache {c.insert(key.to_vec(),e.clone());}
+        }
         Ok(entry)
     }
     // All changed entries, TTL index and logical quota are committed together.
@@ -125,26 +131,42 @@ impl Store {
             if let Some(e)=new { total=total.checked_add(e.size(key)).ok_or_else(||anyhow!("quota overflow"))?; }
         }
         if total<=self.quota || total<=before { return Ok(0); }
+        // A write larger than the entire logical quota cannot be admitted by
+        // evicting unrelated keys. Avoid pointless scans or moving the cursor.
+        let incoming=changes.iter().try_fold(0u64,|n,(key,value)| {
+            n.checked_add(value.as_ref().map_or(0,|e|e.size(key))).ok_or_else(||anyhow!("quota overflow"))
+        })?;
+        if incoming>self.quota {
+            self.metrics.rejected.fetch_add(1,Ordering::Relaxed);
+            bail!("logical disk quota exceeded; incoming entries exceed quota");
+        }
         let mut victims=0usize;
         if let Some(frequency)=&self.frequency {
-            // Keep the best 256 eviction candidates in a bounded max heap.
-            // Scan at most 4096 storage-order rows; this is approximate LFU,
-            // not a uniform sample or an exact global ranking.
+            // Rotate a bounded scan window rather than always scanning the
+            // first lexical prefix. Cursor is process-local; writer gate
+            // already serializes eviction planning. Tie-break by keyed hash.
             let now=now_ms();
-            let mut heap:BinaryHeap<(u16,Vec<u8>,u64)>=BinaryHeap::new();
-            for row in table.iter()?.take(4096) {
-                let (key,value)=row?;
-                if changes.contains_key(key.value()) {continue;}
-                let expiry=Entry::expiry(value.value())?;
-                let score=if expiry.is_some_and(|ts|ts<=now) {0} else {1+u16::from(frequency.estimate(self.key_hash(key.value())))};
-                let size=(key.value().len()+value.value().len()) as u64;
+            let mut heap:BinaryHeap<(u16,u64,Vec<u8>,u64)>=BinaryHeap::new();
+            let mut cursor=self.eviction_cursor.lock().map_err(|_|anyhow!("eviction cursor poisoned"))?;
+            let (next,scanned)=rustcache_disk::visit_eviction_window(tx,cursor.as_deref(),4096,|key,value|{
+                if changes.contains_key(key){return Ok(());}
+                let expiry=Entry::expiry(value)?;
+                let hash=self.key_hash(key);
+                let score=if expiry.is_some_and(|ts|ts<=now){0}else{1+u16::from(frequency.estimate(hash))};
+                let size=(key.len()+value.len()) as u64;
                 if heap.len()<256 {
-                    heap.push((score,key.value().to_vec(),size));
-                } else if heap.peek().is_some_and(|worst| score<worst.0 || (score==worst.0 && key.value()<worst.1.as_slice())) {
-                    heap.pop();heap.push((score,key.value().to_vec(),size));
+                    heap.push((score,hash,key.to_vec(),size));
+                } else if heap.peek().is_some_and(|worst| (score,hash,key)<(worst.0,worst.1,worst.2.as_slice())) {
+                    heap.pop();heap.push((score,hash,key.to_vec(),size));
                 }
-            }
-            for (_,key,size) in heap.into_sorted_vec() {
+                Ok(())
+            })?;
+            // Advance even when the bounded candidates cannot admit the write;
+            // a later attempt explores a different window. No data is changed here.
+            *cursor=next;
+            self.metrics.lfu_scanned.fetch_add(scanned as u64,Ordering::Relaxed);
+            self.metrics.lfu_windows.fetch_add(1,Ordering::Relaxed);
+            for (_,_,key,size) in heap.into_sorted_vec() {
                 total=total.checked_sub(size).ok_or_else(||anyhow!("quota underflow"))?;
                 changes.insert(key,None);victims+=1;
                 if total<=self.quota {break;}
@@ -353,7 +375,7 @@ impl Store {
             ("memory_pressure_valid","gauge",""),("memory_pressure_blocked","gauge",""),
             ("memory_sample_bytes","gauge",""),("memory_high_bytes","gauge",""),("memory_low_bytes","gauge",""),
             ("memory_pressure_rejections","counter","_total"),("memory_sample_errors","counter","_total"),
-            ("lfu_tracking_bytes","gauge",""),
+            ("lfu_tracking_bytes","gauge",""),("lfu_scanned","counter","_total"),("lfu_windows","counter","_total"),
             ("writer_acquires","counter","_total"),("writer_wait_ns","counter","_total"),("writer_wait_max_ns","gauge",""),
             ("commit_attempts","counter","_total"),("commit_errors","counter","_total"),("commit_ns","counter","_total"),("commit_max_ns","gauge",""),
             ("group_commits","counter","_total"),("group_writes","counter","_total"),("group_rejections","counter","_total"),
@@ -367,8 +389,7 @@ impl Store {
         Ok(out)
     }
     pub fn info(&self) -> Result<Vec<u8>> {
-        let tx=self.db.begin_read()?; let t=tx.open_table(META)?;
-        let used=t.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
+        let used=rustcache_disk::logical_bytes(&self.db)?;
         let physical=std::fs::metadata(&self.path)?.len();
         let (entries,weight)=self.cache.as_ref().map(|c|(c.entry_count(),c.weighted_size())).unwrap_or((0,0));
         let mut output=format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\nphysical_file_bytes:{physical}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed));
@@ -379,7 +400,8 @@ impl Store {
             ("writer_acquires",&self.metrics.writer_acquires),("writer_wait_ns",&self.metrics.writer_wait_ns),
             ("writer_wait_max_ns",&self.metrics.writer_wait_max_ns),("commit_attempts",&self.metrics.commit_attempts),
             ("commit_errors",&self.metrics.commit_errors),("commit_ns",&self.metrics.commit_ns),("commit_max_ns",&self.metrics.commit_max_ns),
-            ("group_commits",&self.metrics.group_commits),("group_writes",&self.metrics.group_writes),("group_rejections",&self.metrics.group_rejections)
+            ("group_commits",&self.metrics.group_commits),("group_writes",&self.metrics.group_writes),("group_rejections",&self.metrics.group_rejections),
+            ("lfu_scanned",&self.metrics.lfu_scanned),("lfu_windows",&self.metrics.lfu_windows)
         ] {output.push_str(&format!("{name}:{}\r\n",counter.load(Ordering::Relaxed)));}
         Ok(output.into_bytes())
     }
@@ -388,6 +410,21 @@ impl Store {
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+    #[test]
+    fn absent_reads_do_not_inflate_lfu_frequency()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-lfu-miss-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,0,1024*1024,0,true)?;
+            store.frequency=Some(Frequency::new());
+            for _ in 0..100 {assert!(store.inspect(b"absent",|e,_|Ok(e.is_none()))?);}
+            assert_eq!(store.frequency.as_ref().unwrap().estimate(store.key_hash(b"absent")),0);
+            store.apply(b"absent",|_,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"v"),expires_ms:None},())))?;
+            for _ in 0..10 {store.inspect(b"absent",|_,_|Ok(()))?;}
+            assert_eq!(store.frequency.as_ref().unwrap().estimate(store.key_hash(b"absent")),10);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
     #[test]
     fn group_quota_rejection_and_duplicate_keys() -> Result<()> {
         let path=std::env::temp_dir().join(format!("rustcache-group-{}-{}.redb",std::process::id(),now_ms()));
