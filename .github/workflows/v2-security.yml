@@ -8,6 +8,7 @@ on:
       - 'tests/acceptance/image_audit.py'
       - 'tests/acceptance/v2_release_gate.py'
       - 'tests/acceptance/audited_soak.py'
+      - 'tests/acceptance/collect_v2_evidence.py'
       - 'tests/acceptance/test_v2_release_gate.py'
       - '.github/workflows/v2-soak.yml'
       - 'tests/acceptance/dependency_audit.py'
@@ -104,4 +105,29 @@ jobs:
           path: |
             ${{ runner.temp }}/v2-soak-results.json
             ${{ runner.temp }}/v2-soak-results.raw.json
+          if-no-files-found: error
+
+  consolidate:
+    needs: [rustsec, image, audited-soak]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Collect exact-candidate evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B tests/acceptance/collect_v2_evidence.py --sha "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --security-run "$GITHUB_RUN_ID" --output "$RUNNER_TEMP/v2-unified"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-unified-acceptance
+          path: ${{ runner.temp }}/v2-unified/unified-acceptance.json
           if-no-files-found: error

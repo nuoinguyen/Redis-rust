@@ -129,6 +129,20 @@ class GateTests(unittest.TestCase):
             original=output.read_bytes()
             with self.assertRaises(ValueError):runner.run(sha,123,root,output)
             self.assertEqual(output.read_bytes(),original)
+    def test_collector_rejects_wrong_run_and_missing_backup_steps(self):
+        from collect_v2_evidence import select_ci,backup_steps,STEPS
+        repo='owner/repo';sha='a'*40
+        row={'id':1,'head_sha':sha,'event':'push','head_repository':{'full_name':repo},
+             'path':'.github/workflows/ci.yml','status':'completed','conclusion':'success'}
+        newer=dict(row,id=2,status='in_progress',conclusion=None)
+        self.assertEqual(select_ci([row,newer],repo,sha),newer)
+        self.assertIsNone(select_ci([dict(row,head_sha='b'*40)],repo,sha))
+        with self.assertRaises(ValueError):select_ci([dict(row,path='.github/workflows/other.yml')],repo,sha)
+        with self.assertRaises(ValueError):select_ci([dict(row,head_repository={'full_name':'other/repo'})],repo,sha)
+        job={'name':'test','steps':[{'name':n,'conclusion':'success'} for n in STEPS]}
+        backup_steps([job])
+        job['steps'][0]['conclusion']='skipped'
+        with self.assertRaises(ValueError):backup_steps([job])
     def test_same_audited_image_soak_binding(self):
         image={'image_id':'sha256:'+'a'*64,'image_archive_sha256':'b'*64,'scan_sha256':'c'*64}
         soak={'image_id':image['image_id'],'audited_archive_sha256':'b'*64,'audited_scan_sha256':'c'*64}
