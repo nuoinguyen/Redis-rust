@@ -129,3 +129,7 @@ Decoder::decode_shared splits and freezes the completed frame, then yields trans
 ## BB15 cache admission and write path
 
 Hybrid checks pressure and configured weighted capacity before L1 promotion and post-commit publication. A non-admitted replacement invalidates its old cached entry under shard lock. The background pressure sampler invalidates L1 and runs cache maintenance while blocked, including sample errors; sweeps may race inserts but cannot publish stale data and repeat while blocked. Existing disk data is never removed by L1 pressure sweeps. Ordinary unconditional SET uses the atomic multi-key staging path for one pair, avoiding old payload decode. Group stage returns typed quota rejection without a duplicate projection. Disk format and durability unchanged.
+
+## BB16 disk capacity boundary
+
+Disk crate owns Unix statvfs wrapper with checked block arithmetic and available (unprivileged) blocks. Hybrid samples before beginning value-write transactions under writer gate; reserve + incoming encoded bytes is a conservative admission estimate, not predicted file growth. Group batches reject as a whole before staging on capacity failure. Delete/TTL paths bypass guard, not storage errors. INFO and Prometheus report capacity sample validity and counters. No new disk schema. Disk mutation reuses a scratch encoding buffer and avoids rewriting logical quota metadata if unchanged; no change to TTL index semantics or commit durability.

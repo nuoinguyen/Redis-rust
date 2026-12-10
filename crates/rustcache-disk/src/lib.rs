@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use redb::{Database,ReadableTable,TableDefinition,WriteTransaction};
 use rustcache_storage::{Backend,Entry,EntryMeta,ExpiryCandidate,Integrity,Mutations,Projection,Stage,Transaction};
 use rustcache_expiration::expiry_key;
+mod capacity;
+pub use capacity::{space,Space};
 const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_v1");
 const EXPIRY: TableDefinition<&[u8], u8> = TableDefinition::new("expiry_v1");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta_v1");
@@ -92,15 +94,16 @@ fn mutate(quota:u64, tx:&WriteTransaction, changes:&Mutations) -> Result<Stage> 
             if let Some(e)=new { total=total.checked_add(e.size(k)).ok_or_else(||anyhow!("quota overflow"))?; }
         }
         if total>quota && total>before { return Ok(Stage::QuotaRejected); }
+        let mut raw=Vec::new();
         for (k,new) in changes {
             let old_expiry=table.get(k.as_slice())?.map(|v|Entry::expiry(v.value())).transpose()?.flatten();
             if let Some(ts)=old_expiry { let ik=expiry_key(ts,k); index.remove(ik.as_slice())?; }
             if let Some(e)=new {
-                let raw=e.encode(); table.insert(k.as_slice(),raw.as_slice())?;
+                e.encode_into(&mut raw); table.insert(k.as_slice(),raw.as_slice())?;
                 if let Some(ts)=e.expires_ms { let ik=expiry_key(ts,k); index.insert(ik.as_slice(),0u8)?; }
             } else { table.remove(k.as_slice())?; }
         }
-        meta.insert(USED,total)?;
+        if total!=before {meta.insert(USED,total)?;}
         Ok(Stage::Applied)
     }
 

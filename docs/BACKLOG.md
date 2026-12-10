@@ -96,3 +96,7 @@ BB14 follow-up: dataset > RAM CI gate and full-scale opt-in runner implemented. 
 Pressure-aware L1 promotion/publication, repeated disposable-cache sweeps on pressure or sample failure, oversized entry bypass and stale-cache invalidation. Unconditional SET uses atomic blind mutation path; grouped staging removes redundant quota projection. Added unit and smoke regressions. Sampled pressure is not a hard memory limit; 20 GiB/NVMe gates remain open.
 
 BB15 repair: scaled stress CI failed strict peak assertion with 610304-byte transient overshoot and zero OOM. Test now supports explicit 0–4 MiB tolerance (strict default; CI opts in), actual swap verification, and partial failure evidence. Retest required; 20 GiB and NVMe remain open.
+
+## BB16 increment
+
+Filesystem capacity admission, configurable recovery headroom, grouped-write preflight, capacity telemetry, transaction scratch reuse and unchanged logical metadata write suppression. Unit and protocol smoke added. Hard filesystem quota/reservation, global memory budget, 20 GiB and NVMe acceptance remain open.

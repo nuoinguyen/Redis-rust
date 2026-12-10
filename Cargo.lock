@@ -293,6 +293,7 @@ name = "rustcache-disk"
 version = "0.1.8"
 dependencies = [
  "anyhow",
+ "libc",
  "redb",
  "rustcache-expiration",
  "rustcache-storage",

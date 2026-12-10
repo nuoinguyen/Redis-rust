@@ -146,3 +146,28 @@ def lfu_test(path):
     finally:p.kill();p.wait()
     print('bounded approximate LFU: PASS')
 
+
+def disk_reserve_test(path):
+    if os.name!='posix':return
+    p,port=start(path,'hybrid',16)
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('MSET','keep','old','remove','yes')==b'OK'
+        p.terminate();assert p.wait(timeout=15)==0
+    finally:
+        if p.poll() is None:p.kill();p.wait()
+    p,port=start(path,'hybrid',16,{'RUSTCACHE_DISK_RESERVE_MB':str(2**40),'RUSTCACHE_GROUP_COMMIT_US':'1000'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            for args in [('SET','keep','new'),('MSET','keep','new','absent','x')]:
+                r=c.cmd(*args);assert r[0]=='error' and b'reserve' in r[1],r
+            assert c.cmd('MGET','keep','absent')==[b'old',None]
+            assert c.cmd('DEL','remove')==1
+            info=dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
+            assert info[b'disk_space_valid']==b'1'
+            assert int(info[b'disk_reserve_rejections'])==2
+            assert int(info[b'disk_available_bytes'])<=int(info[b'disk_total_bytes'])
+    finally:p.kill();p.wait()
+    print('filesystem reserve admission and recovery operations: PASS')

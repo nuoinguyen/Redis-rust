@@ -18,6 +18,7 @@ pub struct Store {
     quota: u64,
     path: std::path::PathBuf,
     physical_high_water: u64,
+    disk_reserve_bytes:u64,
     eviction: bool,
     pub frequency: Option<Frequency>,
     metrics: Metrics,
@@ -30,7 +31,27 @@ impl Store {
     pub fn open(path: &str, page_cache: usize, hot_cache: u64, quota: u64, physical_high_water: u64, eviction: bool) -> Result<Self> {
         let db=Disk::open(path,page_cache)?;
         let cache=rustcache_memory::hot_cache(hot_cache);
-        Ok(Self { db, cache, cache_capacity:hot_cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
+        Ok(Self { db, cache, cache_capacity:hot_cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
+    }
+    /// Enable a best-effort filesystem headroom guard. On unsupported
+    /// platforms or invalid paths, fail startup rather than silently bypass it.
+    pub fn configure_disk_reserve(&mut self,bytes:u64)->Result<()> {
+        if bytes>0 {rustcache_disk::space(&self.path)?;}
+        self.disk_reserve_bytes=bytes;Ok(())
+    }
+    fn guard_disk_growth(&self,incoming:u64)->Result<()> {
+        if self.disk_reserve_bytes==0{return Ok(());}
+        let space=match rustcache_disk::space(&self.path){
+            Ok(s)=>s,Err(e)=>{
+                self.metrics.disk_sample_errors.fetch_add(1,Ordering::Relaxed);
+                bail!("filesystem capacity unavailable: {e}");
+            }
+        };
+        if !space.admits(self.disk_reserve_bytes,incoming){
+            self.metrics.disk_reserve_rejections.fetch_add(1,Ordering::Relaxed);
+            bail!("filesystem recovery reserve would be breached");
+        }
+        Ok(())
     }
     fn key_hash(&self,key:&[u8])->u64 {
         use std::hash::BuildHasher;
@@ -224,7 +245,6 @@ impl Store {
         // commit outcome so a new writer cannot pass admission before failure is latched.
         let _writer=self.lock_writer()?;
         self.ensure_healthy()?;
-        let tx=self.db.begin()?;
         // Soft pre-write file-length guard, not a filesystem-enforced quota.
         // Deletions/expiration remain available for recovery.
         if self.physical_high_water>0 && changes.values().any(Option::is_some)
@@ -232,6 +252,11 @@ impl Store {
             self.metrics.physical_rejected.fetch_add(1,Ordering::Relaxed);
             bail!("physical file high-water mark reached");
         }
+        if self.disk_reserve_bytes>0 && changes.values().any(Option::is_some) {
+            let incoming=changes.iter().try_fold(0u64,|sum,(k,e)|sum.checked_add(e.as_ref().map_or(0,|e|e.size(k))).ok_or_else(||anyhow!("incoming size overflow")))?;
+            self.guard_disk_growth(incoming)?;
+        }
+        let tx=self.db.begin()?;
         let victims=self.plan_evictions(&tx,&mut changes)?;
         self.mutate(&tx,&changes)?;
         self.commit_measured(tx)?;
@@ -283,6 +308,10 @@ impl Store {
         let _guards=self.lock_keys(requests.iter().map(|(k,_)|k.as_slice()))?;
         let _writer=self.lock_writer()?;
         self.ensure_healthy()?;
+        if self.disk_reserve_bytes>0 {
+            let incoming=requests.iter().try_fold(0u64,|sum,(k,v)|sum.checked_add((k.len()+v.len()+8) as u64).ok_or_else(||anyhow!("incoming size overflow")))?;
+            self.guard_disk_growth(incoming)?;
+        }
         let tx=self.db.begin()?;
         let mut results=Vec::with_capacity(requests.len());
         let mut publish=BTreeMap::new();
@@ -368,7 +397,7 @@ impl Store {
         let mut out=String::new();
         for (key,kind,suffix) in [
             ("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),
-            ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),
+            ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
             ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
             ("l1_hits","counter","_total"),("l1_misses","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
@@ -397,10 +426,13 @@ impl Store {
         let (entries,weight)=self.cache.as_ref().map(|c|(c.entry_count(),c.weighted_size())).unwrap_or((0,0));
         let mut output=format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\nphysical_file_bytes:{physical}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed));
         output.push_str(&format!("storage_commit_uncertain:{}\r\n",self.uncertain.load(Ordering::Acquire) as u8));
+        let sample=rustcache_disk::space(&self.path).ok();
+        output.push_str(&format!("disk_reserve_bytes:{}\r\ndisk_space_valid:{}\r\ndisk_available_bytes:{}\r\ndisk_total_bytes:{}\r\n",self.disk_reserve_bytes,sample.is_some() as u8,sample.map_or(0,|s|s.available_bytes),sample.map_or(0,|s|s.total_bytes)));
         output.push_str(&self.pressure.info());
         output.push_str(&format!("l1_capacity_bytes:{}\r\n",self.cache_capacity));
         output.push_str(&format!("lfu_tracking_bytes:{}\r\n",self.frequency.as_ref().map_or(0,Frequency::tracking_bytes)));
         for (name,counter) in [
+            ("disk_reserve_rejections",&self.metrics.disk_reserve_rejections),("disk_sample_errors",&self.metrics.disk_sample_errors),
             ("l1_pressure_sweeps",&self.metrics.l1_pressure_sweeps),("l1_admission_skips",&self.metrics.l1_admission_skips),
             ("writer_acquires",&self.metrics.writer_acquires),("writer_wait_ns",&self.metrics.writer_wait_ns),
             ("writer_wait_max_ns",&self.metrics.writer_wait_max_ns),("commit_attempts",&self.metrics.commit_attempts),
@@ -416,6 +448,27 @@ impl Store {
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn disk_reserve_rejects_growth_but_allows_reads_and_delete()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-reserve-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024,1024*1024,0,false)?;
+            store.mset(&[b"key".as_slice(),b"old".as_slice()])?;
+            store.configure_disk_reserve(u64::MAX)?;
+            assert!(store.mset(&[b"key".as_slice(),b"new".as_slice()]).is_err());
+            assert!(store.group_set(&[(b"key".to_vec(),Bytes::from_static(b"new"))]).is_err());
+            assert_eq!(store.inspect(b"key",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
+            assert_eq!(store.count_keys(&[b"key"],true)?,1);
+            assert!(store.inspect(b"key",|e,_|Ok(e.is_none()))?);
+            assert_eq!(store.metrics.disk_reserve_rejections.load(Ordering::Relaxed),2);
+            assert_eq!(store.db.verify()?.logical_bytes,0);
+            store.configure_disk_reserve(0)?;
+            store.mset(&[b"key".as_slice(),b"new".as_slice()])?;
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
     #[test]
     fn pressure_sweep_and_skipped_publication_preserve_coherence()->Result<()> {
         let root=std::env::temp_dir().join(format!("rustcache-pressure-{}-{}",std::process::id(),now_ms()));

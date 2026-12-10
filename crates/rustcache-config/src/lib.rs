@@ -3,12 +3,12 @@ use std::{env,path::PathBuf,sync::Arc,time::Duration};
 // Admission reservation, not an RSS guarantee: includes frame, decoded payload and reply.
 const CONNECTION_RESERVATION_MB: usize = 32;
 
-pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub source:Option<PathBuf>,pub high:u64,pub low:u64,pub group_us:u64,pub group_adaptive:bool}
+pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub disk_reserve_bytes:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub source:Option<PathBuf>,pub high:u64,pub low:u64,pub group_us:u64,pub group_adaptive:bool}
 pub struct Loader { values:toml::Table }
 impl Loader {
  pub fn load()->Result<Self>{
  let values=match env::var_os("RUSTCACHE_CONFIG") {Some(path)=>std::fs::read_to_string(path)?.parse::<toml::Table>()?,None=>toml::Table::new()};
- const ALLOWED:&[&str]=&["ADDR","DB","PAGE_CACHE_MB","HOT_CACHE_MB","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE"];
+ const ALLOWED:&[&str]=&["ADDR","DB","PAGE_CACHE_MB","HOT_CACHE_MB","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE"];
  for (key,value) in &values {if !key.strip_prefix("RUSTCACHE_").is_some_and(|k|ALLOWED.contains(&k)) || !matches!(value,toml::Value::String(_)|toml::Value::Integer(_)){bail!("invalid configuration key or value: {key}");}}
  Ok(Self{values}) }
  fn value(&self,name:&str)->std::result::Result<String,env::VarError>{
@@ -24,6 +24,8 @@ impl Loader {
     let quota_mb:u64=self.setting("RUSTCACHE_LOGICAL_QUOTA_MB","102400")?;
     let physical_mb:u64=self.setting("RUSTCACHE_PHYSICAL_HIGH_WATER_MB","0")?;
     if physical_mb>u64::MAX/(1024*1024) {bail!("invalid physical high-water mark");}
+    let disk_reserve_mb:u64=self.setting("RUSTCACHE_DISK_RESERVE_MB","0")?;
+    let disk_reserve_bytes=disk_reserve_mb.checked_mul(1024*1024).context("invalid disk reserve")?;
     let (eviction,lfu)=match self.value("RUSTCACHE_DISK_EVICTION").unwrap_or_else(|_| "noeviction".into()).as_str() {
         "noeviction"=>(false,false), "allkeys-storage-order"=>(true,false),
         "allkeys-lfu-approx"=>(true,true), _=>bail!("invalid disk eviction policy")
@@ -59,6 +61,6 @@ impl Loader {
     };
     if group_us>10000 || (group_us>0 && (eviction || physical_mb!=0)) {bail!("group commit requires 1–10000 us, noeviction and disabled physical high-water");}
 
- Ok(Settings{addr,path,page,hot,mode,quota_mb,physical_mb,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us,group_adaptive})
+ Ok(Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us,group_adaptive})
  }
 }

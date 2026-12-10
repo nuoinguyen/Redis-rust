@@ -5,8 +5,13 @@ pub struct Entry { pub value: Bytes, pub expires_ms: Option<u64> }
 impl Entry {
     pub fn encode(&self) -> Vec<u8> {
         let mut out=Vec::with_capacity(8+self.value.len());
+        self.encode_into(&mut out);out
+    }
+    /// Reuse transaction-local scratch across sequential inserts.
+    pub fn encode_into(&self,out:&mut Vec<u8>){
+        out.clear();out.reserve(8+self.value.len());
         out.extend_from_slice(&self.expires_ms.unwrap_or(0).to_be_bytes());
-        out.extend_from_slice(&self.value); out
+        out.extend_from_slice(&self.value);
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         Ok(Self { expires_ms: Self::expiry(bytes)?, value: Bytes::copy_from_slice(&bytes[8..]) })

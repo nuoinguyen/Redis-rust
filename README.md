@@ -102,3 +102,7 @@ The network path decodes transient `Bytes` slices of a completed RESP frame, avo
 ## BB15 pressure-aware L1 and write path
 
 Optional sampled pressure now suppresses L1 promotion/publication and sweeps expendable cache state; entries too large for configured L1 bypass it. A skipped replacement invalidates old L1 data after disk commit. Unconditional SET avoids loading the previous value and grouped writes avoid duplicate quota projection. No durability or data format change. See docs/BIG-BATCH-15.md.
+
+## BB16 filesystem headroom
+
+`RUSTCACHE_DISK_RESERVE_MB` (default 0) enables Unix statvfs available-space admission before value-writing transactions. Requires available bytes >= configured reserve + incoming encoded key/value bytes; group batches are checked once conservatively before staging. Reads, DEL and TTL deletion remain available (may still require transaction space). Unsupported platforms or initial sample failure reject enabled configuration; subsequent sampling failure rejects value writes. This is not a physical reservation or guarantee against ENOSPC; external writers, quotas, redb allocation and copy-on-write overhead can exceed the estimate. Use filesystem quotas and independent recovery space. See docs/BIG-BATCH-16.md.

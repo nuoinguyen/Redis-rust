@@ -12,3 +12,6 @@ RUSTCACHE_DISK_EVICTION = "noeviction"
 RUSTCACHE_GROUP_COMMIT_US = 0
 
 RUSTCACHE_GROUP_COMMIT_MODE = "fixed"
+
+# Optional filesystem headroom, disabled by default.
+RUSTCACHE_DISK_RESERVE_MB = 0
