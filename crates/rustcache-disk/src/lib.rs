@@ -291,9 +291,16 @@ impl Backend for Disk {
             let raw=source.get(key)?.ok_or_else(||anyhow!("expiry target missing"))?;
             let bytes=raw.value();
             if metadata(key,bytes)?!=expected{bail!("expiry target metadata changed");}
-            if expected.expires_ms==expiry{return Ok(());}
-            let mut table=tx.tx.open_table(TABLE)?;
             let mut index=tx.tx.open_table(EXPIRY)?;
+            if let Some(ts)=expected.expires_ms{
+                let ik=expiry_key(ts,key);
+                if index.get(ik.as_slice())?.is_none(){bail!("missing expiry index row");}
+            }
+            if expected.expires_ms==expiry{return Ok(());}
+            if let Some(ts)=expiry{
+                let ik=expiry_key(ts,key);
+                if index.get(ik.as_slice())?.is_some(){bail!("orphan destination expiry index");}
+            }
             if let Some(ts)=expected.expires_ms{
                 let ik=expiry_key(ts,key);
                 if index.remove(ik.as_slice())?.is_none(){bail!("missing expiry index row");}
@@ -302,6 +309,7 @@ impl Backend for Disk {
                 let ik=expiry_key(ts,key);
                 index.insert(ik.as_slice(),0u8)?;
             }
+            let mut table=tx.tx.open_table(TABLE)?;
             let mut reserved=table.insert_reserve(key,u32::try_from(bytes.len())?)?;
             let dest:&mut [u8]=reserved.as_mut();
             dest[..8].copy_from_slice(&expiry.unwrap_or(0).to_be_bytes());
@@ -426,6 +434,35 @@ impl Transaction for DiskTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expiry_only_rejects_missing_and_orphan_index_rows()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-expiry-corrupt-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let db=Disk::open(path.to_str().unwrap(),8*1024*1024)?;
+            let entry=Entry{value:bytes::Bytes::from_static(b"payload"),expires_ms:Some(100)};
+            let tx=db.begin()?;
+            assert_eq!(tx.stage_entry(1024,b"k",&entry)?,Stage::Applied);tx.commit()?;
+            let expected=db.read_meta(b"k")?.unwrap();
+            let integrity=db.verify()?;
+            let tx=db.db.begin_write()?;
+            {let mut t=tx.open_table(EXPIRY)?;t.insert(expiry_key(200,b"k").as_slice(),0u8)?;}
+            tx.commit()?;
+            assert!(db.begin_expiry(b"k",expected,Some(200)).is_err());
+            assert_eq!(db.read_meta(b"k")?,Some(expected));
+            let tx=db.db.begin_write()?;
+            {let mut t=tx.open_table(EXPIRY)?;
+             assert!(t.remove(expiry_key(200,b"k").as_slice())?.is_some());
+             assert!(t.remove(expiry_key(100,b"k").as_slice())?.is_some());}
+            tx.commit()?;
+            assert!(db.begin_expiry(b"k",expected,Some(100)).is_err());
+            let tx=db.db.begin_write()?;
+            {let mut t=tx.open_table(EXPIRY)?;t.insert(expiry_key(100,b"k").as_slice(),0u8)?;}
+            tx.commit()?;
+            assert_eq!(db.verify()?,integrity);
+            assert_eq!(db.read(b"k")?.unwrap().value,entry.value);
+            Ok(())
+        })();let _=std::fs::remove_file(path);result
+    }
     #[test]
     fn expiry_only_transaction_preserves_bytes_index_and_abort()->Result<()>{
         let path=std::env::temp_dir().join(format!("rustcache-expiry-stage-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));

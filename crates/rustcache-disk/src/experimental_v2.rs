@@ -198,19 +198,25 @@ impl ExperimentalTransaction{
         self.checked(||{
             ensure!(id.len()<=4096,"key too large");
             let mut h=self.tx.open_table(HEAD)?;let mut t=self.tx.open_table(TTL)?;
-            let mut raw={
+            let mut raw=[0u8;16+INLINE];
+            let len={
                 let Some(old)=h.get(id)? else{return Ok(false);};
                 if header(old.value())?!=expected{return Ok(false);}
-                old.value().to_vec()
+                let bytes=old.value();
+                raw[..bytes.len()].copy_from_slice(bytes);
+                bytes.len()
             };
             if expected.0!=0{
                 let index=ttl(id,expected.0);
                 ensure!(t.get(index.as_slice())?.is_some(),"missing expiry index");
-                if expected.0!=expiry{t.remove(index.as_slice())?;}
             }
             if expected.0==expiry{return Ok(true);}
+            if expiry!=0{
+                ensure!(t.get(ttl(id,expiry).as_slice())?.is_none(),"orphan destination ttl");
+            }
+            if expected.0!=0{t.remove(ttl(id,expected.0).as_slice())?;}
             if expiry!=0{t.insert(ttl(id,expiry).as_slice(),0)?;}
-            raw[..8].copy_from_slice(&expiry.to_be_bytes());h.insert(id,raw.as_slice())?;
+            raw[..8].copy_from_slice(&expiry.to_be_bytes());h.insert(id,&raw[..len])?;
             Ok(true)
         })
     }
@@ -742,6 +748,40 @@ impl Transaction for ExperimentalTransaction{
 mod tests{
 use super::*;
 
+#[test]
+fn expiry_only_stack_header_and_corrupt_index_rollback()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-expiry-index-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let disk=ExperimentalDisk::create(&root.0.join("db"),8*1024*1024,60*1024)?;
+    for len in [0,INLINE,INLINE+1,60*1024+1]{
+        let id=(len as u64).to_be_bytes();
+        let original=value(len,7,100);
+        assert!(disk.apply(8*1024*1024,&Changes::from([(id.to_vec(),Some(original.clone()))]))?);
+        let integrity=disk.verify()?;
+        let tx=disk.db.begin_write()?;
+        {let mut t=tx.open_table(TTL)?;t.insert(ttl(&id,200).as_slice(),0)?;}
+        tx.commit()?;
+        let tx=disk.begin()?;
+        assert!(tx.change_expiry(&id,(100,len),200).is_err());
+        assert!(tx.commit().is_err());
+        assert_eq!(disk.read_many(&[&id],0,MAX)?[0].as_deref(),Some(&original));
+        let tx=disk.db.begin_write()?;
+        {let mut t=tx.open_table(TTL)?;
+         assert!(t.remove(ttl(&id,200).as_slice())?.is_some());
+         assert!(t.remove(ttl(&id,100).as_slice())?.is_some());}
+        tx.commit()?;
+        assert!(disk.change_expiry(&id,(100,len),100).is_err());
+        let tx=disk.db.begin_write()?;
+        {let mut t=tx.open_table(TTL)?;t.insert(ttl(&id,100).as_slice(),0)?;}
+        tx.commit()?;
+        assert_eq!(disk.verify()?,integrity);
+        assert!(disk.change_expiry(&id,(100,len),300)?);
+        let renewed=Value{expiry:300,..original};
+        assert_eq!(disk.read_many(&[&id],0,MAX)?[0].as_deref(),Some(&renewed));
+        assert_eq!(disk.verify()?,integrity);
+    }
+    Ok(())
+}
 #[test]
 fn reusable_chunk_key_matches_persisted_encoding(){
     for id in [vec![],vec![0,255,0],vec![255;4096]]{
