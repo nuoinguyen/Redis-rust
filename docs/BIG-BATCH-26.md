@@ -1,3 +1,5 @@
 # BB26 — expiry-only mutation path
 
 Add Change::SetExpiry and Backend::begin_expiry. Fresh writer acquired before committed read snapshot, expected metadata checked, expiry index and v1 header/payload replacement staged atomically via reserved value buffer; snapshot dropped before measured durable commit. Same logical bytes, no quota eviction. Physical high-water/reserve still apply to expiry changes; deletion bypasses growth guard as before. No-op/missing/delete decisions do not decode old payload. Hot entries share immutable Bytes after commit; cold expiry changes do not promote. Unit verifies staged abort, stale metadata rejection, 4 MiB exact payload, TTL index and reopen; smoke checks cold/hot, quota, no-op and deletion, differential extends TTL cases. Not zero-copy disk I/O or in-place header rewrite; no benchmark improvement claimed. BB25 full CI passed. BB26 CI and hardware acceptance pending.
+
+BB27 repair: BB26 CI 48521820142 failed compilation (E0282) because an unused generic keep closure remained in the arithmetic dispatch after extracting TTL commands. Removed that closure; all downstream BB26 steps were skipped and require new CI.

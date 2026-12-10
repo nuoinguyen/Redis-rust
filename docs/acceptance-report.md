@@ -65,3 +65,7 @@ Commit 2f6d28c97d28995c581c7075ab4a4ef5c7b1351e, CI [48518037236](https://github
 ## BB25 verified conditional mutation baseline
 
 Commit a1f30740733f24a693e586ba0d25f6edf44a8c18, CI [48520141081](https://github.com/nuoinguyen/Redis-rust/actions/runs/48520141081): all steps passed including conditional metadata unit, protocol quota/TTL/restart, concurrent NX eight rounds, differential, Docker/ENOSPC, dataset stress, mixed workload and benchmark matrix. BB26 requires new CI; final SHA soak, 20 GiB/NVMe remain open.
+
+## BB26 compilation failure
+
+Commit 1330f2578464d381508628c785fe157b6ec71538, CI [48521820142](https://github.com/nuoinguyen/Redis-rust/actions/runs/48521820142): E0282 in rustcache-command line 165, unused keep closure. Locked metadata passed; downstream tests/builds skipped. BB27 removes the closure; no retrospective PASS.

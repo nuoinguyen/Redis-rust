@@ -162,7 +162,6 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
     }
     // Mutations hold shard locks through commit and L1 publication.
     store.apply(key, |old, now| {
-        let keep = |r| Ok(Change::Keep(r));
         let int = |n| Reply::Integer(n);
         match cmd.as_slice() {
             b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {
