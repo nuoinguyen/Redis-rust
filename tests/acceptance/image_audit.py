@@ -66,7 +66,12 @@ def validate_db(meta,now):
     age=(now-updated).total_seconds()
     require(-300<=age<=72*3600,'advisory DB stale or timestamp in future')
     return age
-def run(candidate,sha,scanner,output):
+def upgraded_recipe(original):
+    anchor='FROM debian:bookworm-slim\n'
+    require(original.count(anchor)==1,'unexpected candidate runtime recipe')
+    return original.replace(anchor,anchor+
+        'RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*\n',1)
+def run(candidate,sha,scanner,output,runtime_upgrade=False):
     candidate=candidate.resolve(strict=True);scanner=scanner.resolve(strict=True);output=output.absolute()
     output.mkdir(mode=0o700)
     report={'candidate_sha':sha,'complete':False,'status':'ERROR','scope':'runtime OS package vulnerability scan; RustSec separate'}
@@ -89,8 +94,18 @@ def run(candidate,sha,scanner,output):
             version=command([str(scanner),'--version'],root,env=env)
             require(version.splitlines()[0]=='Version: '+VERSION,'wrong scanner version')
             report['scanner_version']=VERSION
+            recipe=candidate/'deploy/Dockerfile'
+            report['runtime_variant']='debian-security-upgrade' if runtime_upgrade else 'original'
+            if runtime_upgrade:
+                recipe=root/'Dockerfile'
+                recipe.write_text(upgraded_recipe((candidate/'deploy/Dockerfile').read_text()))
+            report['effective_dockerfile_sha256']=digest(recipe)
+            (output/'Dockerfile.effective').write_bytes(recipe.read_bytes())
+            build=['docker','build','--pull']
+            if runtime_upgrade:build.append('--no-cache')
             with (output/'build.log').open('wb') as log:
-                subprocess.run(['docker','build','--pull','-f','deploy/Dockerfile','--label','org.opencontainers.image.revision='+sha,
+                subprocess.run(build+['-f',str(recipe),'--label','org.opencontainers.image.revision='+sha,
+                                '--label','org.rustcache.runtime.variant='+report['runtime_variant'],
                                 '-t',tag,'.'],cwd=candidate,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=1200)
             built=True
             image=json.loads(command(['docker','image','inspect',tag]))[0]
@@ -99,6 +114,16 @@ def run(candidate,sha,scanner,output):
             require(image['Config']['Labels']['org.opencontainers.image.revision']==sha,'wrong image revision')
             require(image['Config']['User']=='10001','unexpected runtime user')
             report.update(image_id=image_id,os=image['Os'],architecture=image['Architecture'])
+            require(image['Config']['Labels']['org.rustcache.runtime.variant']==report['runtime_variant'],'wrong runtime variant')
+            if runtime_upgrade:
+                # Exercise the same built image before scanning; no production
+                # secrets or volumes. Failure blocks the image variant.
+                subprocess.run(['python3',str(pathlib.Path(__file__).resolve().with_name('hardened_runtime.py')),
+                                '--image',tag,'--output',str(output/'hardened-runtime-results.json')],
+                               check=True,timeout=300)
+                runtime=json.loads((output/'hardened-runtime-results.json').read_bytes())
+                require(runtime['complete'] is True and runtime['image_id']==image_id,'runtime regression identity mismatch')
+                report['runtime_regression_sha256']=digest(output/'hardened-runtime-results.json')
             subprocess.run(['docker','save','-o',str(archive),image_id],check=True,timeout=120)
             report['image_archive_sha256']=digest(archive)
             report['archive_identity']=archive_identity(archive,image,sha)
@@ -121,6 +146,10 @@ def run(candidate,sha,scanner,output):
             raw=json.loads((output/'scan.json').read_bytes())
             report['scanned_image_id']=raw.get('Metadata',{}).get('ImageID')
             report.update(validate_scan(raw,image_id,report['archive_identity']))
+            report['fix_available_findings']=[{k:v.get(k) for k in ('VulnerabilityID','PkgName','InstalledVersion','FixedVersion','Severity')}
+                for row in raw['Results'] if row.get('Class')=='os-pkgs' for v in (row.get('Vulnerabilities') or []) if v.get('FixedVersion')]
+            report['high_critical_findings']=[{k:v.get(k) for k in ('VulnerabilityID','PkgName','InstalledVersion','FixedVersion','Severity','Status')}
+                for row in raw['Results'] if row.get('Class')=='os-pkgs' for v in (row.get('Vulnerabilities') or []) if v['Severity'] in ('HIGH','CRITICAL')]
             report['complete']=True
     except Exception as exc:
         report.update(status='ERROR',complete=False,error=str(exc))
@@ -134,4 +163,5 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     for arg in ('candidate','scanner','output'):p.add_argument('--'+arg,required=True,type=pathlib.Path)
     p.add_argument('--sha',required=True)
-    a=p.parse_args();raise SystemExit(run(a.candidate,a.sha,a.scanner,a.output))
+    p.add_argument('--runtime-upgrade',action='store_true',help='test patched runtime recipe, not original candidate image')
+    a=p.parse_args();raise SystemExit(run(a.candidate,a.sha,a.scanner,a.output,a.runtime_upgrade))

@@ -1,6 +1,12 @@
 import copy,datetime,hashlib,io,json,pathlib,tarfile,tempfile,unittest
-from image_audit import validate_scan,validate_db,archive_identity
+from image_audit import validate_scan,validate_db,archive_identity,upgraded_recipe
 class ImageAuditTests(unittest.TestCase):
+    def test_upgrade_recipe(self):
+        original='FROM rust:1-bookworm AS build\nFROM debian:bookworm-slim\nUSER 10001\n'
+        patched=upgraded_recipe(original)
+        self.assertIn('apt-get upgrade -y',patched)
+        self.assertTrue(patched.endswith('USER 10001\n'))
+        with self.assertRaises(ValueError):upgraded_recipe('FROM unknown\n')
     def test_scan(self):
         image='sha256:'+'a'*64
         x={'SchemaVersion':2,'ArtifactType':'container_image','Metadata':{'ImageID':image,'OS':{'Family':'debian'}},

@@ -32,7 +32,7 @@ jobs:
           printf '%s  %s\n' bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf scanner.tar.gz | sha256sum --check -
           tar -xzf scanner.tar.gz trivy
       - name: Build and scan candidate image
-        run: python3 tests/acceptance/image_audit.py --candidate candidate --sha "$CANDIDATE_SHA" --scanner "$RUNNER_TEMP/rc-trivy/trivy" --output image-audit-evidence
+        run: python3 tests/acceptance/image_audit.py --candidate candidate --sha "$CANDIDATE_SHA" --scanner "$RUNNER_TEMP/rc-trivy/trivy" --output image-audit-evidence --runtime-upgrade
       - uses: actions/upload-artifact@v4
         if: always()
         with:

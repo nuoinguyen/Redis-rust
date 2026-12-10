@@ -1,7 +1,7 @@
 //! Experimental layout only: no production schema or migration changes.
 #![cfg(unix)]
 use anyhow::{ensure,Result};
-use redb::{Database,ReadableTable,TableDefinition};
+use redb::{Database,ReadableTableMetadata,TableDefinition};
 use std::{fs,path::{Path,PathBuf},os::unix::fs::MetadataExt,time::Instant};
 const V1:TableDefinition<&[u8],&[u8]>=TableDefinition::new("probe_v1");
 const HEADER:TableDefinition<&[u8],&[u8]>=TableDefinition::new("probe_header");
@@ -33,10 +33,10 @@ fn write(db:&Database,chunk:usize,i:usize,revision:usize,commit:bool)->Result<()
     }
     if commit{tx.commit()?;}else{tx.abort()?;} Ok(())
 }
-fn verify(db:&Database,chunk:usize,revision:usize)->Result<()>{
+fn verify(db:&Database,chunk:usize,revision:usize,expiry_revision:usize)->Result<()>{
     let tx=db.begin_read()?;
     for i in 0..N{
-        let expected=payload(i,revision);let expiry=123456789u64+revision as u64;
+        let expected=payload(i,revision);let expiry=123456789u64+expiry_revision as u64;
         if chunk==0{
             let t=tx.open_table(V1)?;let v=t.get(key(i).as_slice())?.unwrap();let v=v.value();
             ensure!(&v[..8]==expiry.to_be_bytes().as_slice()&&v[8..]==expected[..],"v1 mismatch");
@@ -54,6 +54,25 @@ fn verify(db:&Database,chunk:usize,revision:usize)->Result<()>{
     else{ensure!(tx.open_table(HEADER)?.len()?==N as u64,"header count");ensure!(tx.open_table(CHUNKS)?.len()?==(N*SIZE.div_ceil(chunk)) as u64,"chunk count");}
     Ok(())
 }
+// V1 must rewrite the whole entry; separated metadata only rewrites its
+// header. Both use the same transaction durability and keep payload intact.
+fn update_expiry(db:&Database,chunk:usize,i:usize,expiry:u64,commit:bool)->Result<()>{
+    let tx=db.begin_write()?;
+    if chunk==0{
+        let read=db.begin_read()?;let source=read.open_table(V1)?;
+        let old=source.get(key(i).as_slice())?.unwrap();let bytes=old.value();
+        let mut table=tx.open_table(V1)?;
+        let mut r=table.insert_reserve(key(i).as_slice(),bytes.len() as u32)?;
+        let out:&mut [u8]=r.as_mut();out[..8].copy_from_slice(&expiry.to_be_bytes());out[8..].copy_from_slice(&bytes[8..]);
+    }else{
+        let mut table=tx.open_table(HEADER)?;
+        let mut meta=[0;16];
+        {let old=table.get(key(i).as_slice())?.unwrap();meta.copy_from_slice(old.value());}
+        meta[..8].copy_from_slice(&expiry.to_be_bytes());
+        table.insert(key(i).as_slice(),meta.as_slice())?;
+    }
+    if commit{tx.commit()?;}else{tx.abort()?;} Ok(())
+}
 fn measure(path:&Path,chunk:usize,phase:&str,elapsed:f64)->Result<()>{
     let meta=fs::metadata(path)?;let allocated=meta.blocks()*512;
     let logical=(N*(SIZE+16)) as u64;
@@ -70,14 +89,20 @@ fn compare_single_entry_and_chunked_layout()->Result<()>{
         let started=Instant::now();
         for i in 0..N{write(&db,chunk,i,0,true)?;}
         measure(&path,chunk,"initial",started.elapsed().as_secs_f64())?;
-        verify(&db,chunk,0)?;
+        verify(&db,chunk,0,0)?;
         let started=Instant::now();
         for i in 0..N{write(&db,chunk,i,1,true)?;}
         measure(&path,chunk,"overwrite",started.elapsed().as_secs_f64())?;
-        write(&db,chunk,0,2,false)?;verify(&db,chunk,1)?;
+        write(&db,chunk,0,2,false)?;verify(&db,chunk,1,1)?;
+        let started=Instant::now();
+        for i in 0..N{update_expiry(&db,chunk,i,123456791,true)?;}
+        measure(&path,chunk,"ttl_update",started.elapsed().as_secs_f64())?;
+        verify(&db,chunk,1,2)?;
+        update_expiry(&db,chunk,0,123456792,false)?;
+        verify(&db,chunk,1,2)?;
         drop(db);
         let db=Database::builder().set_cache_size(8*1024*1024).open(&path)?;
-        verify(&db,chunk,1)?;
+        verify(&db,chunk,1,2)?;
         measure(&path,chunk,"reopen",0.0)?;
     } Ok(())
 }
