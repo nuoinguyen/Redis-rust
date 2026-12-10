@@ -439,7 +439,8 @@ mod tests {
         let path=std::env::temp_dir().join(format!("rustcache-expiry-corrupt-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
         let result=(||->Result<()>{
             let db=Disk::open(path.to_str().unwrap(),8*1024*1024)?;
-            let entry=Entry{value:bytes::Bytes::from_static(b"payload"),expires_ms:Some(100)};
+            let mut raw=100u64.to_be_bytes().to_vec();raw.extend_from_slice(b"payload");
+            let entry=Entry::decode(&raw)?;
             let tx=db.begin()?;
             assert_eq!(tx.stage_entry(1024,b"k",&entry)?,Stage::Applied);tx.commit()?;
             let expected=db.read_meta(b"k")?.unwrap();
