@@ -23,6 +23,11 @@ def info(port):
 def run(args):
     if not 5<=args.seconds<=1800:raise ValueError('duration must be 5–1800 seconds')
     fmt=args.storage_format
+    image=json.loads(docker('image','inspect',args.image))[0]
+    image_id=image['Id']
+    revision=(image['Config'].get('Labels') or {}).get('org.opencontainers.image.revision')
+    if args.require_image_revision:
+        assert revision==os.environ['GITHUB_SHA'],'image candidate mismatch'
     cid=docker('create','--memory','256m','--memory-swap','256m','--cpus','2',
         '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
         '-p','127.0.0.1::6380','-e','RUSTCACHE_PASSWORD=test-only','-e',f'RUSTCACHE_STORAGE_FORMAT={fmt}',
@@ -32,10 +37,13 @@ def run(args):
         '-e','RUSTCACHE_MAX_WORK=8','-e','RUSTCACHE_LOGICAL_QUOTA_MB=128',
         '-e','RUSTCACHE_DISK_EVICTION=noeviction','-e','RUSTCACHE_GROUP_COMMIT_US=1000',
         '-e','RUSTCACHE_GROUP_COMMIT_MODE=adaptive','-e','RUSTCACHE_CLEANUP_MS=50',
-        '-e','RUSTCACHE_RESPONSE_TIMEOUT_MS=10000',args.image)
+        '-e','RUSTCACHE_RESPONSE_TIMEOUT_MS=10000',image_id)
     report={'sha':os.getenv('GITHUB_SHA','local'),'storage_format':fmt,'scope':'bounded mixed workload; drained SIGKILL recovery, not power-loss or mid-commit fault',
-        'duration_requested_seconds':args.seconds,'workers':WORKERS,'memory_mib':256,'complete':False}
-    def save():args.output.write_text(json.dumps(report,indent=2)+'\n')
+        'duration_requested_seconds':args.seconds,'workers':WORKERS,'memory_mib':256,'image_id':image_id,'image_revision':revision,'complete':False}
+    def save():
+        tmp=args.output.with_suffix('.tmp')
+        tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
+        tmp.replace(args.output)
     try:
         save()
         if fmt=='v2':
@@ -43,10 +51,11 @@ def run(args):
             try:
                 docker('run','--rm','--name',name,'--network','none','--memory','256m','--memory-swap','256m',
                        '--cap-drop','ALL','--security-opt','no-new-privileges','--volumes-from',cid,
-                       '-e','RUSTCACHE_STORAGE_FORMAT=v2','-e','RUSTCACHE_PAGE_CACHE_MB=8',args.image,'--init-v2')
+                       '-e','RUSTCACHE_STORAGE_FORMAT=v2','-e','RUSTCACHE_PAGE_CACHE_MB=8',image_id,'--init-v2')
             finally:
                 subprocess.run(['docker','rm','-f',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
         docker('start',cid)
+        assert inspect(cid)['Image']==image_id,'unexpected running image'
         port=wait_ready(cid)
         assert info(port).get('storage_format_version',1)==(2 if fmt=='v2' else 1)
         report['initial_memory']=accounting(cid);check_accounting(report['initial_memory'],256*MIB,4*MIB)
@@ -144,14 +153,20 @@ def run(args):
         report['after_restart_disk']=disk_accounting(cid)
         docker('stop','--time','30',cid)
         state=inspect(cid)['State'];assert state['ExitCode']==0 and not state['OOMKilled'],state
-        report['complete']=True;save();print(json.dumps(report,indent=2))
+        report['complete']=True
     except Exception as e:
-        report['error']=str(e);save();raise
-    finally:subprocess.run(['docker','rm','-f','-v',cid],check=True,timeout=90)
+        report['error']=str(e);raise
+    finally:
+        try:subprocess.run(['docker','rm','-f','-v',cid],check=True,timeout=90)
+        except Exception as e:
+            report['complete']=False;report['cleanup_error']=str(e);raise
+        finally:save()
+    print(json.dumps(report,indent=2))
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--image',default='rustcache:ci')
     p.add_argument('--storage-format',choices=('v1','v2'),default='v1')
     p.add_argument('--seconds',type=int,default=15)
+    p.add_argument('--require-image-revision',action='store_true')
     p.add_argument('--output',type=pathlib.Path,default=ROOT/'mixed-stress-results.json')
     run(p.parse_args())

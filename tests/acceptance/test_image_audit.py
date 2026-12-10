@@ -1,5 +1,5 @@
 import copy,datetime,hashlib,io,json,pathlib,tarfile,tempfile,unittest
-from image_audit import validate_scan,validate_db,archive_identity,upgraded_recipe,recipe_path,original_runtime_base
+from image_audit import validate_scan,validate_db,archive_identity,upgraded_recipe,recipe_path,original_runtime_base,triage_findings
 import ast
 class ImageAuditTests(unittest.TestCase):
     def test_source_has_one_entrypoint_and_unique_definitions(self):
@@ -67,6 +67,16 @@ class ImageAuditTests(unittest.TestCase):
             with self.assertRaises(ValueError):validate_scan(x,image_id,archive)
             with self.assertRaises(ValueError):archive_identity(path,image,'b'*40)
             with self.assertRaises(ValueError):archive_identity(path,image,sha,'v2')
+    def test_triage_keeps_all_package_findings(self):
+        rows=[{'VulnerabilityID':'CVE-test','PkgName':'a','Severity':'HIGH','FixedVersion':'2'},
+              {'VulnerabilityID':'CVE-test','PkgName':'b','Severity':'CRITICAL'},
+              {'VulnerabilityID':'CVE-other','PkgName':'a','Severity':'LOW'}]
+        raw={'Results':[{'Class':'os-pkgs','Vulnerabilities':rows}]}
+        t=triage_findings(raw)
+        self.assertEqual((t['unique_advisories'],t['package_findings'],t['fix_available'],t['no_fix_reported']),(2,3,1,2))
+        self.assertEqual(t['advisories'][1]['severity'],'CRITICAL')
+        self.assertEqual(t['advisories'][1]['package_findings'],2)
+        self.assertEqual(t,triage_findings({'Results':[{'Class':'os-pkgs','Vulnerabilities':list(reversed(rows))}]}))
     def test_database_freshness(self):
         now=datetime.datetime(2026,12,10,tzinfo=datetime.timezone.utc)
         self.assertEqual(validate_db({'UpdatedAt':now.isoformat()},now),0)

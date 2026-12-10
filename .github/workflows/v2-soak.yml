@@ -1,5 +1,9 @@
 name: Experimental V2 exact-SHA soak
 on:
+  push:
+    branches: ['acceptance/full-scale-bb30']
+    paths:
+      - '.github/workflows/v2-soak.yml'
   workflow_dispatch:
     inputs:
       candidate_sha:
@@ -15,21 +19,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate_sha }}
+          ref: ${{ inputs.candidate_sha || github.sha }}
       - name: Verify candidate
         env:
-          CANDIDATE: ${{ inputs.candidate_sha }}
+          CANDIDATE: ${{ inputs.candidate_sha || github.sha }}
         run: |
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           test -z "$(git status --porcelain)"
       - name: Build and run isolated 30-minute V2 soak
         env:
-          GITHUB_SHA: ${{ inputs.candidate_sha }}
+          GITHUB_SHA: ${{ inputs.candidate_sha || github.sha }}
         run: |
           docker build -f deploy/Dockerfile.v2 --label "org.opencontainers.image.revision=$GITHUB_SHA" -t rustcache:v2-soak .
           image=$(docker image inspect --format '{{.Id}}' rustcache:v2-soak)
-          python3 tests/mixed_stress.py --image "$image" --storage-format v2 --seconds 1800 --output v2-soak-results.json
+          python3 tests/mixed_stress.py --image "$image" --storage-format v2 --seconds 1800 --require-image-revision --output v2-soak-results.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

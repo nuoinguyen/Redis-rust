@@ -63,6 +63,24 @@ def validate_scan(raw,image_id,archive=None):
             counts[v['Severity']]+=1
     return {'status':'REVIEW_REQUIRED' if sum(counts.values()) else 'PASS',
             'os_packages':packages,'findings_by_severity':counts,'findings':sum(counts.values())}
+def triage_findings(raw):
+    """Group OS findings by advisory; retain every package/version and severity."""
+    groups={}
+    for row in raw['Results']:
+        if row.get('Class')!='os-pkgs':continue
+        for v in row.get('Vulnerabilities') or []:
+            group=groups.setdefault(v['VulnerabilityID'],[])
+            group.append({k:v.get(k) for k in ('PkgName','InstalledVersion','FixedVersion','Severity','Status')})
+    result=[]
+    for advisory,rows in sorted(groups.items()):
+        rows.sort(key=lambda r:tuple(str(r[k] or '') for k in ('PkgName','InstalledVersion','FixedVersion','Severity','Status')))
+        severity=max((r['Severity'] for r in rows),key=SEVERITIES.index)
+        fixed=sum(bool(r['FixedVersion']) for r in rows)
+        result.append({'advisory':advisory,'severity':severity,'package_findings':len(rows),
+                       'fix_available':fixed,'no_fix_reported':len(rows)-fixed,'packages':rows})
+    return {'unique_advisories':len(result),'package_findings':sum(r['package_findings'] for r in result),
+            'fix_available':sum(r['fix_available'] for r in result),
+            'no_fix_reported':sum(r['no_fix_reported'] for r in result),'advisories':result}
 def validate_db(meta,now):
     updated=datetime.datetime.fromisoformat(meta['UpdatedAt'].replace('Z','+00:00'))
     age=(now-updated).total_seconds()
@@ -179,6 +197,8 @@ def run(candidate,sha,scanner,output,runtime_upgrade=False,runtime_base='bookwor
                 for row in raw['Results'] if row.get('Class')=='os-pkgs' for v in (row.get('Vulnerabilities') or []) if v.get('FixedVersion')]
             report['high_critical_findings']=[{k:v.get(k) for k in ('VulnerabilityID','PkgName','InstalledVersion','FixedVersion','Severity','Status')}
                 for row in raw['Results'] if row.get('Class')=='os-pkgs' for v in (row.get('Vulnerabilities') or []) if v['Severity'] in ('HIGH','CRITICAL')]
+            report['triage']=triage_findings(raw)
+            require(report['triage']['package_findings']==report['findings'],'triage coverage')
             report['complete']=True
     except Exception as exc:
         report.update(status='ERROR',complete=False,error=str(exc))

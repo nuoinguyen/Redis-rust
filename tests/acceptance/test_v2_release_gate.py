@@ -78,7 +78,7 @@ class GateTests(unittest.TestCase):
                      'dockerfile_sha256':sha256(root/'Dockerfile.effective'),'effective_dockerfile_sha256':sha256(root/'Dockerfile.effective'),
                      'runtime_regression_sha256':sha256(root/'hardened-runtime-results.json'),'scan_sha256':sha256(root/'scan.json'),
                      'database_checked_at':'2026-12-10T00:00:00+00:00','database':{'UpdatedAt':'2026-12-10T00:00:00Z'},
-                     'database_age_seconds':0,**trivy.validate_scan(raw,image_id)}
+                     'database_age_seconds':0,'triage':trivy.triage_findings(raw),**trivy.validate_scan(raw,image_id)}
             save('summary.json',summary)
             self.assertEqual(image_security(root,sha)['status'],'PASS')
             for key,value in [('storage_format','v1'),('runtime_variant','debian-security-upgrade'),('scan_sha256','e'*64)]:

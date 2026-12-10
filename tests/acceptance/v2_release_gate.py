@@ -99,6 +99,9 @@ def ack(x):
 def mixed(x,duration):
     equal(x['storage_format'],'v2','mixed format');validate_mixed(x,duration)
     for phase in ('telemetry_before','telemetry_after'):equal(x[phase]['storage_format_version'],2,phase)
+    if duration==1800:
+        require(re.fullmatch('sha256:[0-9a-f]{64}',x['image_id']) is not None,'soak image identity')
+        equal(x['image_revision'],x['sha'],'soak image revision')
 def hardened(x):
     equal(x['storage_format'],'v2','hardened format')
     require(re.fullmatch('sha256:[0-9a-f]{64}',x['image_id']) is not None,'image identity')
@@ -165,8 +168,10 @@ def image_security(root,sha):
     runtime=load(root/'hardened-runtime-results.json',sha)
     hardened(runtime);equal(runtime['image_id'],x['image_id'],'runtime scanned image')
     equal(x['scan_sha256'],sha256(root/'scan.json'),'raw image report hash')
-    result=trivy.validate_scan(read_json(root/'scan.json'),x['image_id'],archive)
+    raw=read_json(root/'scan.json')
+    result=trivy.validate_scan(raw,x['image_id'],archive)
     for k,v in result.items():equal(x[k],v,k)
+    equal(x['triage'],trivy.triage_findings(raw),'triage evidence')
     return x
 
 def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,tolerance=0,dependency=None,image=None):
