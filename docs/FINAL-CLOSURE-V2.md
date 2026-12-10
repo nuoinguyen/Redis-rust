@@ -24,3 +24,7 @@ Change the actual V2 runtime recipe to Debian Trixie slim plus apt security/pack
 ## Closure 04 — regression repair
 
 CI 48558275164 and security image job 149193325270 failed before image build because of a Python syntax error in the runtime recipe parser introduced in Closure 03. Replace the parser with explicit token handling, preserve the supported literal Debian bases, and test whitespace, duplicate and unsupported stages. Move pure-Python syntax and acceptance tests ahead of expensive Rust compilation, and run audit unit tests before downloading Trivy. No security finding waived. RustSec on 467a6d5 passed; the patched Trixie image still needs its own scan and exact-SHA validation.
+
+## Closure 05 — remove duplicated source tail
+
+CI 48558699478 and security job 149194847923 failed at the early preflight: a duplicated old source tail remained after the first complete CLI entry point. Remove the entire duplicate suffix, not just the offending line. Add AST regression asserting unique module-level definitions and a single terminal CLI entry point. No changes to engine behavior, V2 Docker recipe, or release criteria. The repaired candidate still requires fresh CI and security results.

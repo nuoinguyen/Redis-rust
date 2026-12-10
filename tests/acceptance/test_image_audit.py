@@ -1,6 +1,18 @@
 import copy,datetime,hashlib,io,json,pathlib,tarfile,tempfile,unittest
 from image_audit import validate_scan,validate_db,archive_identity,upgraded_recipe,recipe_path,original_runtime_base
+import ast
 class ImageAuditTests(unittest.TestCase):
+    def test_source_has_one_entrypoint_and_unique_definitions(self):
+        source=pathlib.Path(__file__).with_name('image_audit.py').read_text()
+        tree=ast.parse(source)
+        names=[node.name for node in tree.body if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef))]
+        self.assertEqual(len(names),len(set(names)))
+        entries=[node for node in tree.body if isinstance(node,ast.If)
+                 and isinstance(node.test,ast.Compare)
+                 and isinstance(node.test.left,ast.Name)
+                 and node.test.left.id=='__name__']
+        self.assertEqual(len(entries),1)
+        self.assertIs(tree.body[-1],entries[0])
     def test_format_recipe(self):
         root=pathlib.Path('/candidate')
         self.assertEqual(recipe_path(root,'v1'),root/'deploy/Dockerfile')
