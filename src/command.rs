@@ -1,0 +1,96 @@
+use crate::{protocol::Reply, storage::{Change, Entry, Store}};
+use anyhow::{anyhow, bail, Result};
+const MAX_KEY: usize = 4096;
+const MAX_VALUE: usize = 4 * 1024 * 1024;
+fn err(s: &str) -> Reply { Reply::Error(format!("ERR {s}")) }
+fn ok() -> Reply { Reply::Simple("OK".into()) }
+fn integer(v: &[u8]) -> Result<i64> {
+    let s = std::str::from_utf8(v).map_err(|_| anyhow!("value is not an integer or out of range"))?;
+    let n: i64 = s.parse().map_err(|_| anyhow!("value is not an integer or out of range"))?;
+    if n.to_string() != s { bail!("value is not an integer or out of range"); }
+    Ok(n)
+}
+fn expires(now: u64, val: &[u8], multiplier: u64) -> Result<u64> {
+    let n = integer(val)?;
+    if n <= 0 { bail!("invalid expire time"); }
+    (n as u64).checked_mul(multiplier).and_then(|d| now.checked_add(d)).filter(|v| *v <= i64::MAX as u64).ok_or_else(|| anyhow!("invalid expire time"))
+}
+fn execute_inner(store: &Store, args: &[Vec<u8>]) -> Result<Reply> {
+    if args.is_empty() { bail!("empty command"); }
+    let cmd = args[0].to_ascii_uppercase();
+    let argc = args.len();
+    let arity = |n| if argc == n { Ok(()) } else { Err(anyhow!("wrong number of arguments")) };
+    match cmd.as_slice() {
+        b"PING" if argc == 1 => return Ok(Reply::Simple("PONG".into())),
+        b"PING" | b"ECHO" => { arity(2)?; return Ok(Reply::Bulk(Some(args[1].clone()))); }
+        b"SELECT" => { arity(2)?; return Ok(if args[1] == b"0" { ok() } else { err("only database 0 is supported") }); }
+        b"INFO" if argc == 1 || argc == 2 => return Ok(Reply::Bulk(Some(store.info()?))),
+        b"MGET" | b"DEL" | b"EXISTS" => {
+            if argc < 2 { bail!("wrong number of arguments"); }
+            let keys=&args[1..];
+            if keys.iter().any(|k|k.len()>MAX_KEY) { bail!("key too large"); }
+            return if cmd==b"MGET" { Ok(Reply::Array(store.mget(keys)?.into_iter().map(Reply::Bulk).collect())) }
+            else { Ok(Reply::Integer(store.count_keys(keys,cmd==b"DEL")?)) };
+        }
+        b"MSET" => {
+            if argc<3 || argc%2==0 { bail!("wrong number of arguments"); }
+            let mut pairs=Vec::new();
+            for pair in args[1..].chunks_exact(2) {
+                if pair[0].len()>MAX_KEY || pair[1].len()>MAX_VALUE {bail!("key or value too large");}
+                pairs.push((pair[0].clone(),pair[1].clone()));
+            }
+            store.mset(&pairs)?; return Ok(ok());
+        }
+        b"GET" | b"SET" | b"SETNX" | b"SETEX" | b"PSETEX" | b"TYPE" | b"TTL" | b"PTTL" | b"PERSIST" | b"EXPIRE" | b"PEXPIRE" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {},
+        _ => return Ok(err("unsupported command")),
+    }
+    if argc < 2 { bail!("wrong number of arguments"); }
+    let key = &args[1];
+    if key.len() > MAX_KEY { bail!("key too large"); }
+    // All storage access occurs in Store::apply under the same shard lock.
+    store.apply(key, |old, now| {
+        let keep = |r| Ok(Change::Keep(r));
+        let int = |n| Reply::Integer(n);
+        match cmd.as_slice() {
+            b"GET" => { arity(2)?; keep(Reply::Bulk(old.map(|e| e.value.clone()))) }
+            b"TYPE" => { arity(2)?; keep(Reply::Simple(if old.is_some() {"string"} else {"none"}.into())) }
+            b"TTL" | b"PTTL" => { arity(2)?; let n = match old { None => -2, Some(e) => match e.expires_ms { None => -1, Some(t) => { let d = t.saturating_sub(now); if cmd == b"TTL" { ((d+500)/1000) as i64 } else { d as i64 } } } }; keep(int(n)) }
+            b"PERSIST" => { arity(2)?; if let Some(e) = old.filter(|e| e.expires_ms.is_some()) { let mut e = e.clone(); e.expires_ms=None; Ok(Change::Put(e,int(1))) } else { keep(int(0)) } }
+            b"EXPIRE" | b"PEXPIRE" => { arity(3)?; let n=integer(&args[2])?; if let Some(e)=old { if n <= 0 { return Ok(Change::Delete(int(1))); } let mut e=e.clone(); e.expires_ms=Some(expires(now,&args[2],if cmd==b"EXPIRE" {1000} else {1})?); Ok(Change::Put(e,int(1))) } else { keep(int(0)) } }
+            b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {
+                let delta = if cmd==b"INCR" || cmd==b"DECR" { arity(2)?; 1 } else { arity(3)?; integer(&args[2])? };
+                let current = old.map(|e| integer(&e.value)).transpose()?.unwrap_or(0);
+                let n = if cmd==b"DECR" || cmd==b"DECRBY" { current.checked_sub(delta) } else { current.checked_add(delta) }.ok_or_else(|| anyhow!("increment or decrement would overflow"))?;
+                Ok(Change::Put(Entry{value:n.to_string().into_bytes(),expires_ms:old.and_then(|e|e.expires_ms)},int(n)))
+            }
+            b"SET" | b"SETNX" | b"SETEX" | b"PSETEX" => {
+                let (value, mut nx, mut xx, mut expiration, mut keepttl) = match cmd.as_slice() {
+                    b"SETNX" => {arity(3)?; (&args[2],true,false,None,false)},
+                    b"SETEX" | b"PSETEX" => {arity(4)?; (&args[3],false,false,Some(expires(now,&args[2],if cmd==b"SETEX" {1000} else {1})?),false)},
+                    _ => { if argc<3 {bail!("wrong number of arguments");} (&args[2],false,false,None,false) }
+                };
+                if value.len() > MAX_VALUE { bail!("value too large"); }
+                if cmd==b"SET" {
+                    let mut i=3;
+                    while i<argc {
+                        match args[i].to_ascii_uppercase().as_slice() {
+                            b"NX" if !nx && !xx => nx=true,
+                            b"XX" if !nx && !xx => xx=true,
+                            b"KEEPTTL" if !keepttl && expiration.is_none() => keepttl=true,
+                            b"EX" | b"PX" if !keepttl && expiration.is_none() && i+1<argc => {expiration=Some(expires(now,&args[i+1],if args[i].eq_ignore_ascii_case(b"EX") {1000} else {1})?); i+=1;},
+                            _ => bail!("syntax error"),
+                        }
+                        i+=1;
+                    }
+                }
+                if (nx && old.is_some()) || (xx && old.is_none()) {return keep(if cmd==b"SETNX" {int(0)} else {Reply::Bulk(None)});}
+                if keepttl { expiration=old.and_then(|e|e.expires_ms); }
+                Ok(Change::Put(Entry{value:value.clone(),expires_ms:expiration},if cmd==b"SETNX" {int(1)} else {ok()}))
+            }
+            _ => unreachable!(),
+        }
+    })
+}
+pub fn execute(store: &Store, args: &[Vec<u8>]) -> Reply {
+    match execute_inner(store,args) { Ok(r)=>r, Err(e)=>err(&e.to_string()) }
+}

@@ -1,0 +1,115 @@
+mod command;
+mod protocol;
+mod storage;
+
+use anyhow::{bail, Context, Result};
+use bytes::BytesMut;
+use protocol::{decode, Reply, MAX_FRAME};
+use std::{env, sync::Arc, time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::Semaphore, time::timeout};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+fn setting<T: std::str::FromStr>(name: &str, fallback: &str) -> Result<T> {
+    env::var(name).unwrap_or_else(|_| fallback.to_owned()).parse().map_err(|_| anyhow::anyhow!("invalid {name}"))
+}
+async fn connection(mut socket: TcpStream, store: Arc<storage::Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>) -> Result<()> {
+    socket.set_nodelay(true)?;
+    let mut buffer = BytesMut::with_capacity(8192);
+    let mut input = [0u8; 8192];
+    let mut authorized = password.is_none();
+    let mut client_name: Option<Vec<u8>> = None;
+    let mut client_info: [Option<Vec<u8>>; 2] = [None,None];
+    loop {
+        let args = match decode(&mut buffer) {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                if buffer.len() >= MAX_FRAME { bail!("frame limit exceeded"); }
+                let limit = (MAX_FRAME-buffer.len()).min(input.len());
+                let n = timeout(IO_TIMEOUT, socket.read(&mut input[..limit])).await??;
+                if n == 0 { return Ok(()); }
+                buffer.extend_from_slice(&input[..n]); continue;
+            }
+            Err(_) => { timeout(IO_TIMEOUT, socket.write_all(b"-ERR Protocol error\r\n")).await??; return Ok(()); }
+        };
+        let cmd = args[0].to_ascii_uppercase();
+        let mut quit = false;
+        let reply = if cmd == b"QUIT" && args.len()==1 { quit=true; Reply::Simple("OK".into()) }
+        else if cmd == b"AUTH" {
+            match (&password,args.as_slice()) {
+                (Some(p), [_,candidate]) if candidate.len() <= 4096 && bool::from(p.as_slice().ct_eq(candidate.as_slice())) => { authorized=true; Reply::Simple("OK".into()) }
+                (Some(_), [_,_]) => { authorized=false; Reply::Error("WRONGPASS invalid username-password pair".into()) }
+                (None, [_,_]) => Reply::Error("ERR AUTH called without configured password".into()),
+                _ => Reply::Error("ERR wrong number of arguments for AUTH".into()),
+            }
+        } else if !authorized { Reply::Error("NOAUTH Authentication required".into()) }
+        else if cmd == b"CLIENT" {
+            match args.as_slice() {
+                [_,sub,name] if sub.eq_ignore_ascii_case(b"SETNAME") && name.len()<=256 && name.iter().all(|b| (33..=126).contains(b)) => { client_name=(!name.is_empty()).then(|| name.clone()); Reply::Simple("OK".into()) }
+                [_,sub] if sub.eq_ignore_ascii_case(b"GETNAME") => Reply::Bulk(client_name.clone()),
+                [_,sub,kind,value] if sub.eq_ignore_ascii_case(b"SETINFO") && value.len()<=256 && kind.eq_ignore_ascii_case(b"LIB-NAME") => {client_info[0]=Some(value.clone()); Reply::Simple("OK".into())},
+                [_,sub,kind,value] if sub.eq_ignore_ascii_case(b"SETINFO") && value.len()<=256 && kind.eq_ignore_ascii_case(b"LIB-VER") => {client_info[1]=Some(value.clone()); Reply::Simple("OK".into())},
+                _ => Reply::Error("ERR unsupported CLIENT subcommand or argument".into()),
+            }
+        } else {
+            match work.clone().try_acquire_owned() {
+                Ok(permit) => { let store=store.clone(); tokio::task::spawn_blocking(move || { let _permit=permit; command::execute(&store,&args) }).await? }
+                Err(_) => Reply::Error("BUSY server overloaded".into()),
+            }
+        };
+        timeout(IO_TIMEOUT,socket.write_all(&reply.encode())).await??;
+        if quit { return Ok(()); }
+    }
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    let addr: std::net::SocketAddr=setting("RUSTCACHE_ADDR","127.0.0.1:6380")?;
+    let path=env::var("RUSTCACHE_DB").unwrap_or_else(|_| "rustcache.redb".into());
+    let page:usize=setting("RUSTCACHE_PAGE_CACHE_MB","64")?;
+    let hot:u64=setting("RUSTCACHE_HOT_CACHE_MB","128")?;
+    let mode=env::var("RUSTCACHE_MODE").unwrap_or_else(|_| "hybrid".into());
+    let quota_mb:u64=setting("RUSTCACHE_LOGICAL_QUOTA_MB","102400")?;
+    let cleanup_ms:u64=setting("RUSTCACHE_CLEANUP_MS","1000")?;
+    let cleanup_batch:usize=setting("RUSTCACHE_CLEANUP_BATCH","256")?;
+    if quota_mb==0 || quota_mb>u64::MAX/(1024*1024) || !(10..=60000).contains(&cleanup_ms) || !(1..=4096).contains(&cleanup_batch) {bail!("invalid storage limits");}
+    let max_conn:usize=setting("RUSTCACHE_MAX_CONNECTIONS","128")?;
+    let max_work:usize=setting("RUSTCACHE_MAX_WORK","32")?;
+    if !(1..=4096).contains(&max_conn) || !(1..=256).contains(&max_work) || !(1..=16384).contains(&page) || hot>16384 {bail!("invalid resource limits");}
+    let hot=match mode.as_str(){"disk"=>0,"hybrid"=>hot,_=>bail!("mode must be disk or hybrid")};
+    let password=env::var("RUSTCACHE_PASSWORD").ok().filter(|s| !s.is_empty()).map(|s| Arc::new(s.into_bytes()));
+    if password.as_ref().is_some_and(|p| p.len()>4096) {bail!("password too long");}
+    if !addr.ip().is_loopback() && password.is_none() {bail!("password required for non-loopback bind");}
+    let store=Arc::new(storage::Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024).context("open storage")?);
+    let work=Arc::new(Semaphore::new(max_work)); let slots=Arc::new(Semaphore::new(max_conn));
+    let listener=TcpListener::bind(addr).await?;
+    let cleanup_store=store.clone(); let cleanup_work=work.clone();
+    let cleaner=tokio::spawn(async move {
+        let mut ticker=tokio::time::interval(Duration::from_millis(cleanup_ms));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop { ticker.tick().await; if let Ok(permit)=cleanup_work.clone().try_acquire_owned() {
+            let db=cleanup_store.clone();
+            match tokio::task::spawn_blocking(move || {let _permit=permit; db.cleanup_expired(cleanup_batch)}).await {
+                Ok(Ok(_))=>{}, Ok(Err(e))=>eprintln!("ttl cleanup failed: {e}"), Err(e)=>eprintln!("ttl task failed: {e}")
+            }
+        }}
+    });
+    let mut clients=tokio::task::JoinSet::new();
+    eprintln!("rustcache listening on {addr} ({mode})");
+    loop {
+        tokio::select! {
+            result=listener.accept()=>{
+                let (socket,_)=result?;
+                if let Ok(slot)=slots.clone().try_acquire_owned(){
+                    let (store,work,password)=(store.clone(),work.clone(),password.clone());
+                    clients.spawn(async move {let _slot=slot; if let Err(e)=connection(socket,store,work,password).await {eprintln!("connection closed: {e}");}});
+                }
+            }
+            _=clients.join_next(), if !clients.is_empty()=>{},
+            _=tokio::signal::ctrl_c()=>break,
+        }
+    }
+    cleaner.abort();
+    drop(listener);
+    if timeout(Duration::from_secs(5),async {while clients.join_next().await.is_some() {}}).await.is_err() {clients.abort_all(); while clients.join_next().await.is_some() {}}
+    Ok(())
+}

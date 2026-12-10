@@ -1,0 +1,21 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "rustcache"
+version = "0.1.1"
+edition = "2021"
+rust-version = "1.85"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+moka = { version = "0.12", features = ["sync"] }
+redb = "=2.6.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+subtle = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

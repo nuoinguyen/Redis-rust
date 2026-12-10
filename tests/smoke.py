@@ -1,0 +1,108 @@
+"""RESP2 acceptance smoke tests. Run after cargo build. No external dependencies."""
+import concurrent.futures, os, pathlib, socket, subprocess, tempfile, time
+BIN = pathlib.Path(os.environ.get('RUSTCACHE_BIN','target/debug/rustcache')).resolve()
+class Client:
+    def __init__(self, port):
+        self.s=socket.create_connection(('127.0.0.1',port),timeout=5); self.f=self.s.makefile('rb')
+    def close(self): self.f.close(); self.s.close()
+    def __enter__(self): return self
+    def __exit__(self,*_): self.close()
+    @staticmethod
+    def frame(*args):
+        vals=[v if isinstance(v,bytes) else str(v).encode() for v in args]
+        return b'*%d\r\n'%len(vals)+b''.join(b'$%d\r\n'%len(v)+v+b'\r\n' for v in vals)
+    def read(self):
+        line=self.f.readline(); assert line.endswith(b'\r\n'),line
+        kind,data=line[:1],line[1:-2]
+        if kind==b'+':return data
+        if kind==b'-':return ('error',data)
+        if kind==b':':return int(data)
+        if kind==b'*':return [self.read() for _ in range(int(data))]
+        if kind==b'$':
+            n=int(data)
+            if n==-1:return None
+            value=self.f.read(n); assert self.f.read(2)==b'\r\n'; return value
+        raise AssertionError(line)
+    def cmd(self,*args):self.s.sendall(self.frame(*args));return self.read()
+
+def start(path,mode,quota=16):
+    with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+    env={**os.environ,'RUSTCACHE_ADDR':f'127.0.0.1:{port}','RUSTCACHE_DB':str(path),'RUSTCACHE_MODE':mode,'RUSTCACHE_PASSWORD':'test-only','RUSTCACHE_HOT_CACHE_MB':'1','RUSTCACHE_PAGE_CACHE_MB':'8','RUSTCACHE_LOGICAL_QUOTA_MB':str(quota),'RUSTCACHE_CLEANUP_MS':'50'}
+    p=subprocess.Popen([str(BIN)],env=env)
+    for _ in range(100):
+        if p.poll() is not None:raise RuntimeError(f'server exited {p.returncode}')
+        try:
+            with Client(port) as c: pass
+            return p,port
+        except OSError:time.sleep(.05)
+    p.kill();p.wait();raise RuntimeError('server startup timeout')
+
+def run(path,mode):
+    p,port=start(path,mode)
+    try:
+        with Client(port) as c:
+            assert c.cmd('PING')[1].startswith(b'NOAUTH')
+            assert c.cmd('AUTH','bad')[1].startswith(b'WRONGPASS')
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('PING')==b'PONG'
+            assert c.cmd('SET','key',b'a\x00b')==b'OK'
+            assert c.cmd('GET','key')==b'a\x00b'
+            assert c.cmd('SET','key','x','NX') is None
+            assert c.cmd('SET','key','new','XX')==b'OK'
+            assert c.cmd('SET','gone','v','PX',80)==b'OK';time.sleep(.15)
+            assert c.cmd('GET','gone') is None and c.cmd('PTTL','gone')==-2
+            assert c.cmd('SET','ttl','v','EX',60)==b'OK';assert c.cmd('PERSIST','ttl')==1;assert c.cmd('TTL','ttl')==-1
+            c.s.sendall(c.frame('SET','count','0')+c.frame('GET','count'));assert c.read()==b'OK';assert c.read()==b'0'
+            assert c.cmd('CLIENT','SETNAME','smoke')==b'OK';assert c.cmd('CLIENT','GETNAME')==b'smoke'
+            assert c.cmd('SET','overflow',9223372036854775807)==b'OK';assert c.cmd('INCR','overflow')[0]=='error'
+            assert c.cmd('MSET','a','b','c','d')==b'OK'
+            assert c.cmd('MGET','a','absent','c')==[b'b',None,b'd']
+            assert c.cmd('EXISTS','a','a','absent')==2
+            assert c.cmd('DEL','a','a','absent')==1
+            assert c.cmd('MSET','duplicate','first','duplicate','last')==b'OK'
+            assert c.cmd('GET','duplicate')==b'last'
+            assert c.cmd('SET','replace','v','PX',100)==b'OK'
+            assert c.cmd('MSET','replace','new')==b'OK'
+            assert c.cmd('TTL','replace')==-1
+            def info():
+                return dict(x.split(b':',1) for x in c.cmd('INFO').splitlines() if b':' in x)
+            before=int(info()[b'expired_keys'])
+            assert c.cmd('SET','unread','v','PX',50)==b'OK'
+            for _ in range(50):
+                if int(info()[b'expired_keys'])>before:break
+                time.sleep(.05)
+            else:raise AssertionError('active cleanup did not run')
+            assert c.cmd('GET','unread') is None
+            assert c.cmd('GET','replace')==b'new'
+        def increment(_):
+            with Client(port) as c:
+                assert c.cmd('AUTH','test-only')==b'OK'
+                for _ in range(20):assert isinstance(c.cmd('INCR','count'),int)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:list(pool.map(increment,range(8)))
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK';assert c.cmd('GET','count')==b'160'
+    finally:p.kill();p.wait()
+    p,port=start(path,mode)
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK';assert c.cmd('GET','key')==b'new';assert c.cmd('GET','count')==b'160'
+    finally:p.kill();p.wait()
+    print(f'{mode}: PASS')
+
+def quota_test(path):
+    p,port=start(path,'disk',1)
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('SET','base',b'x'*700000)==b'OK'
+            assert c.cmd('MSET','a',b'y'*200000,'b',b'z'*200000)[0]=='error'
+            assert c.cmd('MGET','a','b')==[None,None]
+            assert c.cmd('GET','base')==b'x'*700000
+            assert c.cmd('DEL','base')==1
+            assert c.cmd('MSET','a',b'y'*200000,'b',b'z'*200000)==b'OK'
+    finally:p.kill();p.wait()
+    print('quota atomic rollback: PASS')
+if __name__=='__main__':
+    with tempfile.TemporaryDirectory() as temp:
+        for mode in ('disk','hybrid'):run(pathlib.Path(temp)/f'{mode}.redb',mode)
+        quota_test(pathlib.Path(temp)/'quota.redb')

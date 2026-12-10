@@ -1,1 +1,30 @@
-# Redis-rust
+# Redis-rust / RustCache
+
+Development batch 02: Rust RESP2 server, disk-first redb storage, optional weighted Moka L1, sharded key locks and basic authentication. Not a production-ready Redis replacement. Build and functional tests are not yet executed; see docs/STATUS.md.
+
+## Quick start
+
+Rust stable (>= 1.85 required by this package; transitive dependencies may require newer), Linux recommended.
+
+```sh
+cargo test --workspace
+cargo build
+python3 tests/smoke.py
+cargo run --release
+# separate terminal, using RESP2
+redis-cli -p 6380 SET hello world
+redis-cli -p 6380 GET hello
+```
+
+Environment variables: `RUSTCACHE_MODE=disk|hybrid` (default hybrid), `RUSTCACHE_ADDR=127.0.0.1:6380`, `RUSTCACHE_DB=rustcache.redb`, `RUSTCACHE_PAGE_CACHE_MB=64`, `RUSTCACHE_HOT_CACHE_MB=128`, `RUSTCACHE_MAX_CONNECTIONS=128`, `RUSTCACHE_MAX_WORK=32`, `RUSTCACHE_PASSWORD` (required for non-loopback). `RUSTCACHE_LOGICAL_QUOTA_MB=102400`, `RUSTCACHE_CLEANUP_MS=1000`, `RUSTCACHE_CLEANUP_BATCH=256`. Logical quota counts key and encoded value bytes, not physical file size. Use filesystem quota for a physical limit; redb file growth, free pages and metadata are separate. No TLS: keep behind private networking, do not expose directly on the internet. Cache capacity is a weighted target, not a hard RSS limit. Use filesystem quota/cgroup controls for hard limits.
+
+Supported subset (RESP2 array of bulk strings): PING, ECHO, QUIT, AUTH password, SELECT 0, CLIENT SETNAME/GETNAME/SETINFO, GET, SET (NX/XX/EX/PX/KEEPTTL), SETNX, SETEX, PSETEX, DEL, EXISTS, MGET, MSET, TYPE, TTL, PTTL, PERSIST, EXPIRE, PEXPIRE, INCR, DECR, INCRBY, DECRBY, INFO (storage and cache counters). Unsupported options and commands return errors. No full command parity. TTL lazy cleanup and periodic disk-index cleanup. MSET commits atomically; multi-key operations lock shards in sorted order.
+
+```sh
+docker build -t rustcache:dev .
+docker run --rm -p 127.0.0.1:6380:6380 -e RUSTCACHE_PASSWORD -v rustcache-data:/data rustcache:dev
+```
+
+## Integration
+
+Use a dedicated branch, run GitHub Actions and review build evidence before merging. No automatic merge. See `docs/STATUS.md`.
