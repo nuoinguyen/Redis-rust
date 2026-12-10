@@ -141,7 +141,7 @@ def main():
         'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),
         'default_binary_sha256':hashlib.sha256(default.read_bytes()).hexdigest(),
         'redis_version':subprocess.check_output([str(redis),'--version'],text=True).strip(),
-        'clients':2,'keys':64,'value_bytes':65536,'operations_per_case':128,'complete':False,'cases':[]}
+        'clients':2,'keys':64,'value_bytes':65536,'operations_per_case':128,'complete':False,'cases':[],'large_value_cases':[]}
     def save():
         tmp=a.output.with_suffix('.tmp');tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n');tmp.replace(a.output)
     require(not a.output.exists(),'output already exists');save()
@@ -156,7 +156,15 @@ def main():
                         with tempfile.TemporaryDirectory(prefix=label+'-',dir=root) as folder:
                             row=run_case(pathlib.Path(folder),logs/(label+'.log'),binary,redis,engine,distribution,ratio,pipeline,2,64,65536,128)
                         report['cases'].append(row);save()
+            # Separate multi-chunk workload: no pipeline send/read deadlock
+            # with large replies, and do not mix its results with 64 KiB cases.
+            for engine in ('rustcache-disk','rustcache-hybrid','rustcache-v2-disk','rustcache-v2-hybrid'):
+                label=f'{engine}-large-uniform-p1'
+                with tempfile.TemporaryDirectory(prefix=label+'-',dir=root) as folder:
+                    row=run_case(pathlib.Path(folder),logs/(label+'.log'),binary,redis,engine,'uniform',.50,1,2,64,1024*1024,64)
+                report['large_value_cases'].append(row);save()
         equal(len(report['cases']),20,'matrix completeness')
+        equal(len(report['large_value_cases']),4,'large value matrix completeness')
         report['complete']=True
     except Exception as e:
         report['error']=str(e);raise

@@ -178,7 +178,7 @@ def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,
         recovered=verify(port)
     allocated=sum(p.stat().st_blocks*512 for p in folder.rglob('*') if p.is_file())
     row={'engine':engine,'distribution':distribution,'read_ratio':ratio,'pipeline':pipeline,
-        'operations':ops,'seconds':elapsed,'ops_per_sec':ops/elapsed,'latency':summary(all_samples),
+        'operations':ops,'clients':clients,'keys':keys,'value_bytes':size,'seconds':elapsed,'ops_per_sec':ops/elapsed,'latency':summary(all_samples),
         'latency_by_type':{k:summary(v) for k,v in classes.items()},
         'verified_records':verified,'recovered_records':recovered,'errors':0,
         'process_before':resource_before,'process_after':resource_after,
