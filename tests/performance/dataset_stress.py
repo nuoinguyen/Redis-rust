@@ -3,7 +3,7 @@
 Uses a disposable container and anonymous volume, verifies every acknowledged
 record after restart. No production endpoints or host bind mounts.
 """
-import argparse, concurrent.futures, hashlib, json, os, pathlib, subprocess, time
+import argparse, concurrent.futures, hashlib, json, os, pathlib, subprocess, time, uuid
 from support import Client
 from integration.container_runtime import docker, inspect, wait_ready
 MIB=1024*1024
@@ -103,6 +103,27 @@ def run(args):
         assert int(info[b'page_cache_configured_bytes'])==args.page_cache_mib*MIB,info
         assert int(info[b'l1_capacity_bytes'])==args.hot_cache_mib*MIB,info
         return info
+    def offline_verify():
+        # Exclusive stopped-volume check. Same image and memory/swap cap;
+        # no network or host bind mount. redb open can perform recovery.
+        name='rustcache-check-'+uuid.uuid4().hex
+        try:
+            result=subprocess.run(['docker','run','--rm','--name',name,'--network','none',
+                '--memory',f'{memory}m','--memory-swap',f'{memory}m','--cpus','2',
+                '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
+                '--volumes-from',cid,'-e',f'RUSTCACHE_PAGE_CACHE_MB={args.page_cache_mib}',
+                args.image,'--check'],capture_output=True,text=True,timeout=600)
+            report['offline_check']={'exit_code':result.returncode,'stdout':result.stdout.strip(),
+                                     'stderr':result.stderr.strip()}
+            save()
+            result.check_returncode()
+            fields=dict(token.split('=',1) for token in result.stdout.split() if '=' in token)
+            assert fields['integrity']=='ok',fields
+            assert int(fields['entries'])==dataset and int(fields['ttl_entries'])==0,fields
+            assert int(fields['logical_bytes'])==report['logical_bytes'],fields
+            assert int(fields['maintenance_page_cache_configured_bytes'])==args.page_cache_mib*MIB,fields
+        finally:
+            subprocess.run(['docker','rm','-f',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
     def stop():
         docker('stop','--time','30',cid)
         state=inspect(cid)['State']
@@ -187,7 +208,9 @@ def run(args):
         report['disk_after_restart']=disk_accounting(cid)
         report['after_restart']=accounting(cid);save()
         check_accounting(report['after_restart'],memory*MIB,tolerance)
-        stop();report['complete']=True;save()
+        stop()
+        offline_verify()
+        report['complete']=True;save()
         print(json.dumps(report,indent=2))
     except Exception as e:
         report['error']=str(e);save();raise

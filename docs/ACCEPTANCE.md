@@ -72,3 +72,7 @@ Soak trigger: on develop only, modifying `.github/workflows/soak.yml` starts the
 ## BB28 evidence gate
 
 `python3 tests/acceptance/evidence.py --sha <full git SHA>` validates seven development JSON artifacts from the trusted CI job, including full case coverage and key correctness counters. It fails on missing/stale/partial reports, and records hashes in acceptance-evidence.json. Hashes are not signatures or independent provenance. This gate does not replace workflow status, final SHA soak, full-scale dataset, NVMe or manual approval. Full-scale dataset command can explicitly choose `--payload-pattern shake256 --page-cache-mib 64 --hot-cache-mib 128` to avoid repeated compressible payloads; memory and disk preflights still apply. Record all options and raw artifacts.
+
+## BB29 candidate gates
+
+Offline --check/--compact/--storage-stats honor RUSTCACHE_PAGE_CACHE_MB (default 64, valid 1..16384 MiB). Dataset stress stops server then runs the same image --check against its anonymous volume with matching memory/swap limit and no network. Requires exact entries, TTL count and logical quota; checker peak not separately measured. Soak validates same-SHA 1800-second report, ordered periodic memory samples, recovery and errors. Candidate CI and soak must pass independently; hardware/manual gates remain separate. Do not lower disk floor to fit shared runner.

@@ -28,10 +28,26 @@ def validate_dataset(x):
     equal(x['peak_overshoot_tolerance_bytes'],4*MIB,'CI peak tolerance')
     for k in ('initial','before_restart','after_restart'):accounting(x[k],256*MIB,4*MIB)
     latency(x['write_latency'],320);latency(x['read_latency'],320)
-def validate_mixed(x):
+    offline=x['offline_check'];equal(offline['exit_code'],0,'offline exit')
+    fields=dict(token.split('=',1) for token in offline['stdout'].split() if '=' in token)
+    equal(fields['integrity'],'ok','offline integrity')
+    equal(int(fields['entries']),320,'offline entry count')
+    equal(int(fields['ttl_entries']),0,'offline TTL count')
+    equal(int(fields['logical_bytes']),x['logical_bytes'],'offline logical bytes')
+    equal(int(fields['maintenance_page_cache_configured_bytes']),x['page_cache_mib']*MIB,'offline page cache')
+def validate_mixed(x,duration=15):
     equal(x['workers'],4,'workers');equal(x['verified_records'],77,'verified records')
-    equal(x['kill_exit_code'],137,'kill code');equal(x['duration_requested_seconds'],15,'scaled duration')
-    require(x['elapsed_seconds']>=15 and x['operations']>0,'incomplete workload duration')
+    equal(x['kill_exit_code'],137,'kill code');equal(x['duration_requested_seconds'],duration,'requested duration')
+    require(math.isfinite(x['elapsed_seconds']) and x['elapsed_seconds']>=duration and x['operations']>0,'incomplete workload duration')
+    if duration>=30:
+        samples=x['periodic_memory']
+        require(len(samples)>=duration//30-1,'insufficient periodic samples')
+        previous=0
+        for sample in samples:
+            at=sample['elapsed_seconds']
+            require(math.isfinite(at) and previous<at<=x['elapsed_seconds'],'invalid sample timing')
+            accounting(sample,256*MIB,4*MIB)
+            previous=at
     for k in ('before_kill_memory','after_restart_memory'):accounting(x[k],256*MIB,4*MIB)
     before=x['telemetry_before'];after=x['telemetry_after']
     for k in ('request_admission_rejections','response_timeouts','commit_errors','group_admission_rejections'):
@@ -92,13 +108,26 @@ def validate(root,sha):
             report['artifacts'].append({'name':name,'status':'FAIL','error':str(e)})
     report['complete']=all(r['status']=='PASS' for r in report['artifacts'])
     return report
+def validate_soak(path,sha):
+    require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'expected full git SHA')
+    raw=path.read_bytes();x=json.loads(raw)
+    equal(x['sha'],sha,'soak SHA');equal(x['complete'],True,'soak completeness')
+    require('error' not in x,'soak reports error')
+    validate_mixed(x,1800)
+    return {'sha':sha,'scope':'scaled 30-minute soak evidence content only','complete':True,'sha256':hashlib.sha256(raw).hexdigest()}
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--root',type=pathlib.Path,default=pathlib.Path('.'))
     p.add_argument('--sha',required=True)
     p.add_argument('--output',type=pathlib.Path,default=pathlib.Path('acceptance-evidence.json'))
+    p.add_argument('--soak',type=pathlib.Path,help='validate standalone 1800-second soak instead of scaled CI artifacts')
     args=p.parse_args()
-    report=validate(args.root,args.sha)
+    if args.soak:
+        try:report=validate_soak(args.soak,args.sha)
+        except (OSError,ValueError,TypeError,KeyError,IndexError,OverflowError) as exc:
+            report={'sha':args.sha,'scope':'scaled 30-minute soak evidence content only','complete':False,'error':str(exc)}
+    else:report=validate(args.root,args.sha)
     args.output.write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(report,indent=2))
     return 0 if report['complete'] else 1

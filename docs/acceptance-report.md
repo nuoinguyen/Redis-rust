@@ -73,3 +73,7 @@ Commit 1330f2578464d381508628c785fe157b6ec71538, CI [48521820142](https://github
 ## BB27 repair acceptance
 
 Commit ee4645799d62b2e185d504fa9e53c75a41cf16b7, CI [48525382826](https://github.com/nuoinguyen/Redis-rust/actions/runs/48525382826): all steps succeeded after E0282 repair, including TTL mutation regressions, crash recovery, differential, container and dataset/mixed tests. BB27 matrix commit dbb8387 observed passing through dataset stress; matrix/full workflow not yet confirmed at observation. BB28 evidence validation and high-entropy dataset require new CI.
+
+## BB28 verified development evidence
+
+Commit fbc8bc2453f03d50aedd8ee584cc24078efa05c8, CI [48526477686](https://github.com/nuoinguyen/Redis-rust/actions/runs/48526477686): full PASS, seven exact-SHA artifacts validated. SHAKE256 320/320 records, application plan 224 MiB, cgroup 256 MiB/no swap, write peak 268558336 bytes (explicit 4 MiB tolerance), restart peak 268435456, zero OOM. SET P99 38.975388 ms, GET P99 46.5503 ms, write 4.649844409 s, verify 1.135230094 s. Allocated/logical 2.00182558x, apparent/logical 4.00466433x. Free space after write 89230909440 bytes; below full-scale 100 GiB+256 MiB floor. No NVMe or allocation reduction claim. BB29 requires new CI and soak.

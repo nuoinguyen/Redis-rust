@@ -183,16 +183,18 @@ fn report_storage(db:&Database,path:&str,phase:&str)->Result<()> {
     println!("storage_phase={phase} file_length_bytes={} allocated_file_bytes=unavailable",meta.len());
     Ok(())
 }
-pub fn storage_stats(path:&str)->Result<()> {
-    let db=Database::open(path)?;
+pub fn storage_stats(path:&str,page_cache:usize)->Result<()> {
+    let db=Database::builder().set_cache_size(page_cache).open(path)?;
+    println!("maintenance_page_cache_configured_bytes={page_cache}");
     report_storage(&db,path,"inspect")
 }
 
 // Maintenance is an offline operation on an existing file. redb owns its
 // exclusive database lock for the entire verification / compaction session.
-pub fn maintenance(path:&str,compact:bool)->Result<()> {
+pub fn maintenance(path:&str,compact:bool,page_cache:usize)->Result<()> {
     let before=std::fs::metadata(path)?.len();
-    let mut db=Database::open(path)?;
+    let mut db=Database::builder().set_cache_size(page_cache).open(path)?;
+    println!("maintenance_page_cache_configured_bytes={page_cache}");
     let expected=verify_schema(&db)?;
     if compact {
         report_storage(&db,path,"before")?;

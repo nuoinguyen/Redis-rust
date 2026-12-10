@@ -17,9 +17,13 @@ jobs:
       - run: docker build -f deploy/Dockerfile -t rustcache:ci .
       - name: Sustained mixed workload (30 minutes)
         run: python3 tests/mixed_stress.py --image rustcache:ci --seconds 1800
+      - name: Validate exact-SHA soak evidence
+        run: python3 tests/acceptance/evidence.py --sha "$GITHUB_SHA" --soak mixed-stress-results.json --output soak-acceptance.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: soak-evidence
-          path: mixed-stress-results.json
+          path: |
+            mixed-stress-results.json
+            soak-acceptance.json
           if-no-files-found: error

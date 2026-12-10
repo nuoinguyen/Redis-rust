@@ -75,10 +75,16 @@ impl Loader {
     if secret.as_ref().is_some_and(|p|p.len()>4096){bail!("password too long");}
     Ok(secret.map(Arc::new))
  }
+ /// Offline operations do not require unrelated network settings.
+ pub fn page_cache_mb(&self)->Result<usize>{
+    let page:usize=self.setting("RUSTCACHE_PAGE_CACHE_MB","64")?;
+    if !(1..=16384).contains(&page){bail!("invalid page cache size");}
+    Ok(page)
+ }
  pub fn settings(&self)->Result<Settings>{
  let addr:std::net::SocketAddr=self.setting("RUSTCACHE_ADDR","127.0.0.1:6380")?;
  let path=self.path()?;
-    let page:usize=self.setting("RUSTCACHE_PAGE_CACHE_MB","64")?;
+    let page=self.page_cache_mb()?;
     let hot:u64=self.setting("RUSTCACHE_HOT_CACHE_MB","128")?;
     let mode=self.value("RUSTCACHE_MODE")?.unwrap_or_else(|| "hybrid".into());
     let quota_mb:u64=self.setting("RUSTCACHE_LOGICAL_QUOTA_MB","102400")?;

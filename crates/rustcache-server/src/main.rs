@@ -23,9 +23,9 @@ async fn main() -> Result<()> {
     let args:Vec<_>=env::args().skip(1).collect();
     match args.as_slice() {
         []=>{},
-        [flag] if flag=="--check"=>return rustcache_disk::maintenance(&path,false),
-        [flag] if flag=="--compact"=>return rustcache_disk::maintenance(&path,true),
-        [flag] if flag=="--storage-stats"=>return rustcache_disk::storage_stats(&path),
+        [flag] if flag=="--check"=>return rustcache_disk::maintenance(&path,false,loader.page_cache_mb()?*1024*1024),
+        [flag] if flag=="--compact"=>return rustcache_disk::maintenance(&path,true,loader.page_cache_mb()?*1024*1024),
+        [flag] if flag=="--storage-stats"=>return rustcache_disk::storage_stats(&path,loader.page_cache_mb()?*1024*1024),
         _=>bail!("usage: rustcache [--check | --compact | --storage-stats]"),
     }
     let rustcache_config::Settings{addr,path,page,hot,cache_entry_limit,cache_write_allocate,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures}=loader.settings()?;

@@ -1,5 +1,5 @@
 import json,pathlib,tempfile,unittest
-from evidence import validate,accounting,latency,matrix
+from evidence import validate,accounting,latency,matrix,validate_soak
 class EvidenceTests(unittest.TestCase):
     def test_missing_partial_stale_and_duplicate(self):
         sha='a'*40
@@ -14,6 +14,14 @@ class EvidenceTests(unittest.TestCase):
                 p.write_text(json.dumps(fixture))
                 self.assertEqual(validate(root,sha)['artifacts'][0]['status'],'FAIL')
             with self.assertRaises(ValueError):matrix([{'a':1},{'a':1}],['a'],{(1,),(2,)})
+    def test_soak_rejects_short_or_stale_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=pathlib.Path(tmp)/'soak.json';sha='a'*40
+            for x in ({'sha':'b'*40,'complete':True},
+                      {'sha':sha,'complete':False},
+                      {'sha':sha,'complete':True,'workers':4,'verified_records':77,'kill_exit_code':137,'duration_requested_seconds':15}):
+                p.write_text(json.dumps(x))
+                with self.assertRaises(ValueError):validate_soak(p,sha)
     def test_memory_and_latency(self):
         x={'limit_bytes':100,'swap_limit_bytes':0,'peak_bytes':104,'current_bytes':99,'events':{}}
         accounting(x,100,4)

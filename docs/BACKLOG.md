@@ -168,3 +168,7 @@ Repair BB26 compile E0282 (unused generic closure), page cache configured-byte g
 ## BB28 increment
 
 Dataset stress supports deterministic high-entropy SHAKE256 payloads, configurable page/L1 budgets, exact logical accounting, per-phase latency and restart telemetry. CI uses SHAKE256; legacy repeat remains available. Exact-SHA development artifact validator checks seven required reports, case coverage, counters, memory and latency validity, emits per-file hashes and fails closed on missing/stale/partial artifacts. No final approval or hardware PASS. BB27 repair full CI 48525382826 passed; TTL/page matrix final run pending at observation.
+
+## BB29 increment
+
+Offline maintenance honors configured page cache, rejects invalid bounds and live/missing DB. Dataset stress checks exact schema/TTL/quota offline on the same stopped volume with matching memory cap. Standalone soak validates exact SHA, duration and periodic memory. BB28 full CI passed. Candidate soak starts via workflow change. Full-scale/NVMe open; observed shared runner free space after scaled write ~83 GiB, below full-scale floor.
