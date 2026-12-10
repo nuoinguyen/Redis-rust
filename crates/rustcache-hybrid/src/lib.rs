@@ -131,6 +131,9 @@ impl Store {
             if let Some(e)=new { total=total.checked_add(e.size(key)).ok_or_else(||anyhow!("quota overflow"))?; }
         }
         if total<=self.quota || total<=before { return Ok(0); }
+        // redb write transactions permit only one open handle per table.
+        // Release projection handles before the disk visitor reopens entries.
+        drop(table);drop(meta);
         // A write larger than the entire logical quota cannot be admitted by
         // evicting unrelated keys. Avoid pointless scans or moving the cursor.
         let incoming=changes.iter().try_fold(0u64,|n,(key,value)| {
@@ -172,6 +175,7 @@ impl Store {
                 if total<=self.quota {break;}
             }
         } else {
+            let table=tx.open_table(TABLE)?;
             for row in table.iter()?.take(4096) {
                 let (key,value)=row?;
                 if changes.contains_key(key.value()) { continue; }
@@ -410,6 +414,23 @@ impl Store {
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+    #[test]
+    fn lfu_eviction_reopens_table_and_preserves_hot_key()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-lfu-reopen-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024*1024,128,0,true)?;
+            store.frequency=Some(Frequency::new());
+            store.mset(&[b"a-hot".to_vec(),vec![b'h';40],b"z-cold".to_vec(),vec![b'c';40]])?;
+            for _ in 0..40 {store.inspect(b"a-hot",|_,_|Ok(()))?;}
+            store.apply(b"new",|_,_|Ok(Change::Put(Entry{value:Bytes::from(vec![b'n';50]),expires_ms:None},())))?;
+            assert_eq!(store.inspect(b"a-hot",|e,_|Ok(e.map(|v|v.value.len())))?,Some(40));
+            assert!(store.inspect(b"z-cold",|e,_|Ok(e.is_none()))?);
+            assert_eq!(verify_schema(&store.db)?.entries,2);
+            assert_eq!(store.metrics.lfu_windows.load(Ordering::Relaxed),1);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
     #[test]
     fn absent_reads_do_not_inflate_lfu_frequency()->Result<()> {
         let path=std::env::temp_dir().join(format!("rustcache-lfu-miss-{}-{}.redb",std::process::id(),now_ms()));

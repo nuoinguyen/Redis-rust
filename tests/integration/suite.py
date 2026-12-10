@@ -136,7 +136,8 @@ def lfu_test(path):
             # The hot key sorts first, so storage-order eviction would remove it.
             assert c.cmd('MSET','a-hot',b'h'*350000,'z-cold',b'c'*350000)==b'OK'
             for _ in range(40):assert c.cmd('GET','a-hot')==b'h'*350000
-            assert c.cmd('SET','new',b'n'*500000)==b'OK'
+            result=c.cmd('SET','new',b'n'*500000)
+            assert result==b'OK',result
             assert c.cmd('MGET','a-hot','z-cold')==[b'h'*350000,None]
             assert c.cmd('GET','new')==b'n'*500000
             assert b'lfu_tracking_bytes:16384' in c.cmd('INFO')
