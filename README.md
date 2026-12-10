@@ -142,3 +142,7 @@ TYPE/TTL/PTTL read metadata without copying cold values or promoting them to L1.
 ## BB25 conditional write path
 
 SET with options, SETNX, SETEX and PSETEX use metadata-only decisions under the existing mutation locks, avoiding decoding the previous payload. Quota/TTL and durable commit remain unchanged; failed live-key conditions do not promote cold values or commit. Expired physical rows retain existing cleanup policy. See docs/BIG-BATCH-25.md.
+
+## BB26 expiry-only writes
+
+EXPIRE, PEXPIRE and PERSIST use metadata decisions and a dedicated fresh disk transaction for TTL updates. The old payload is copied from a committed read guard directly to the reserved write buffer, not decoded into an intermediate application Entry. Logical quota and v1 format unchanged; physical reserve still applies. No-op and deletion avoid old payload copies. Cold TTL changes do not populate L1. See docs/BIG-BATCH-26.md.

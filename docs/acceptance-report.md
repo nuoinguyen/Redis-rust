@@ -61,3 +61,7 @@ Commit 8afdd195155b183c7942138f2634acfb53ddd1b0, CI [48513012022](https://github
 ## BB24 final read-path acceptance
 
 Commit 2f6d28c97d28995c581c7075ab4a4ef5c7b1351e, CI [48518037236](https://github.com/nuoinguyen/Redis-rust/actions/runs/48518037236): all steps succeeded, including duplicate cold payload pointer sharing, expiration, response budget, integration/differential, crash recovery, compaction, Docker/ENOSPC, scaled dataset and mixed workload and benchmark matrix. BB25 requires separate evidence. Prior BB21 soak verified, final SHA soak and 20 GiB/NVMe still open.
+
+## BB25 verified conditional mutation baseline
+
+Commit a1f30740733f24a693e586ba0d25f6edf44a8c18, CI [48520141081](https://github.com/nuoinguyen/Redis-rust/actions/runs/48520141081): all steps passed including conditional metadata unit, protocol quota/TTL/restart, concurrent NX eight rounds, differential, Docker/ENOSPC, dataset stress, mixed workload and benchmark matrix. BB26 requires new CI; final SHA soak, 20 GiB/NVMe remain open.

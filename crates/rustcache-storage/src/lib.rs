@@ -24,7 +24,7 @@ impl Entry {
     pub fn live(&self, now: u64) -> bool { self.expires_ms.map_or(true, |e| e > now) }
     pub fn size(&self, key: &[u8]) -> u64 { (8 + key.len() + self.value.len()) as u64 }
 }
-pub enum Change<T> { Keep(T), Put(Entry, T), Delete(T) }
+pub enum Change<T> { Keep(T), Put(Entry, T), Delete(T), SetExpiry(Option<u64>, T) }
 
 pub trait Engine: Send + Sync {
  fn inspect<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<T>)->Result<T>;
@@ -75,6 +75,10 @@ pub trait Transaction:Sized {
 pub trait Backend:Send+Sync {
     type Tx:Transaction;
     fn begin(&self)->Result<Self::Tx>;
+    /// Fresh write transaction with a staged expiry-only change. Validate
+    /// expected metadata; preserve payload and logical quota. Drop aborts.
+    /// Never use a committed read snapshot to overwrite earlier staged writes.
+    fn begin_expiry(&self,key:&[u8],expected:EntryMeta,expiry:Option<u64>)->Result<Self::Tx>;
     fn read(&self,key:&[u8])->Result<Option<Entry>>;
     /// Live-only read; inspect expiry before materializing the payload.
     fn read_live(&self,key:&[u8],now:u64)->Result<Option<Entry>>;

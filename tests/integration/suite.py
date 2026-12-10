@@ -260,3 +260,46 @@ def conditional_metadata_write_test(path):
             assert 0<c.cmd('TTL','quota')<=600
     finally:p.kill();p.wait()
     print('metadata conditional writes, quota, TTL and restart: PASS')
+
+def expiry_mutation_test(path):
+    opts={'RUSTCACHE_L1_WRITE_POLICY':'read-fill','RUSTCACHE_HOT_CACHE_MB':'8','RUSTCACHE_CLEANUP_MS':'60000'}
+    p,port=start(path,'hybrid',16,opts)
+    big=b'\x00z'*(2*1024*1024)
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            def info():return {k:int(v) for k,v in (line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line) if v.isdigit()}
+            assert c.cmd('SET','cold',big)==b'OK'
+            before=info()
+            assert c.cmd('PERSIST','cold')==0
+            assert c.cmd('EXPIRE','absent',600)==0
+            assert c.cmd('PEXPIRE','cold','invalid')[0]=='error'
+            assert info()[b'commit_attempts']==before[b'commit_attempts']
+            assert c.cmd('EXPIRE','cold',600)==1
+            assert c.cmd('PEXPIRE','cold',300000)==1
+            assert 0<c.cmd('PTTL','cold')<=300000
+            assert c.cmd('PERSIST','cold')==1
+            after=info()
+            assert after[b'logical_bytes']==before[b'logical_bytes']
+            assert after[b'expiry_only_commits']-before[b'expiry_only_commits']==3
+            assert after[b'l1_misses']==before[b'l1_misses']
+            assert after[b'l1_entries']==0
+            assert c.cmd('GET','cold')==big
+            assert c.cmd('EXPIRE','cold',600)==1
+            assert 0<c.cmd('TTL','cold')<=600
+            assert c.cmd('GET','cold')==big
+            assert c.cmd('SET','remove',big)==b'OK'
+            assert c.cmd('PEXPIRE','remove',0)==1
+            assert c.cmd('GET','remove') is None
+        p.terminate();assert p.wait(timeout=30)==0
+    finally:
+        if p.poll() is None:p.kill();p.wait()
+    p,port=start(path,'disk',16)
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('GET','cold')==big
+            assert 0<c.cmd('TTL','cold')<=600
+            assert c.cmd('GET','remove') is None
+    finally:p.kill();p.wait()
+    print('expiry-only mutation, cold/hot coherence and restart: PASS')

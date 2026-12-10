@@ -41,7 +41,7 @@ def run(a,b):
         same(*command,error=True)
     x,y=a.cmd('PTTL','ttl'),b.cmd('PTTL','ttl')
     assert 0<x<=60000 and 0<y<=60000 and abs(x-y)<2000,(x,y)
-    for cmd in [('PERSIST','ttl'),('TTL','ttl'),('PEXPIRE','ttl',0),('GET','ttl'),
+    for cmd in [('EXPIRE','ttl',60),('PEXPIRE','ttl',30000),('GET','ttl'),('PERSIST','ttl'),('PERSIST','ttl'),('TTL','ttl'),('PEXPIRE','ttl',0),('GET','ttl'),('EXPIRE','missing',60),
                 ('SETEX','temp',60,'value'),('MSET','temp','new'),('TTL','temp')]:same(*cmd)
     same('SET','gone','v','PX',80);time.sleep(.2);same('GET','gone');same('PTTL','gone')
     for client in (a,b):

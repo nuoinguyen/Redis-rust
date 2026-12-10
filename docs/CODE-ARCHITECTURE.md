@@ -171,3 +171,7 @@ BB24 final: Disk::read_live filters expiry before decoding cold GET; Store::appl
 ## BB25 metadata mutation
 
 Engine::apply_meta observes raw metadata under the same mutation lock scope as commit/publication. SET with options, SETNX, SETEX and PSETEX use this path, not a separate read-then-write sequence. Raw metadata retains expired-row presence, while the callback sees only live entries; finish_change shared with payload mutations preserves rollback, expired cleanup, quota and cache coherence. Read-fill does not promote cold values during condition checks. Existing unconditional SET path and payload-dependent INCR/DECR/TTL changes unchanged. metadata_reads includes lookup-only and mutation decisions; metadata_mutations counts metadata mutation attempts.
+
+## BB26 expiry-only mutation
+
+Engine Change::SetExpiry is applied under mutation locks; Disk::begin_expiry obtains a fresh exclusive write transaction before opening a committed read snapshot. The old guard pins the base value while reserved destination is filled with new 8-byte expiry and unchanged payload. No prior staged changes allowed by construction. Expected metadata is checked, index changes are atomic, logical length unchanged, and all read handles drop before commit. Physical guard/reserve remain conservative. Hot cache entry shares immutable payload after commit; cold values never promoted merely to change expiry. Not an in-place disk header update; redb copy-on-write still rewrites pages.

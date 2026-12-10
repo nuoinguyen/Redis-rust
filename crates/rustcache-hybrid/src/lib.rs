@@ -320,27 +320,57 @@ impl Store {
         let live=old.filter(|e|e.live(now));
         if live.is_some(){self.record_access(key);}
         let change=f(live,now)?;
-        self.finish_change(key,old.is_some(),old.is_some()&&live.is_none(),change)
+        self.finish_change(key,old,now,change)
     }
     pub fn apply<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<Change<T>>) -> Result<T> {
         let _guard=self.lock_for_mutation([key])?;
         let old=self.read(key,None)?; let now=now_ms();
-        let expired=old.as_ref().is_some_and(|e|!e.live(now));
         let change=f(old.as_deref().filter(|e|e.live(now)),now)?;
-        self.finish_change(key,old.is_some(),expired,change)
+        let meta=old.as_ref().map(|e|EntryMeta{expires_ms:e.expires_ms,logical_bytes:e.size(key)});
+        self.finish_change(key,meta,now,change)
     }
     // Both payload and metadata mutation paths share the same commit and
     // expired-row cleanup policy. Caller retains mutation locks throughout.
-    fn finish_change<T>(&self,key:&[u8],existed:bool,expired:bool,change:Change<T>)->Result<T>{
+    fn finish_change<T>(&self,key:&[u8],old:Option<EntryMeta>,now:u64,change:Change<T>)->Result<T>{
+        let expired=old.is_some_and(|e|!e.live(now));
         match change {
             Change::Keep(result) if !expired => Ok(result),
             Change::Keep(result)|Change::Delete(result) => {
-                if existed { self.commit_changes(BTreeMap::from([(key.to_vec(),None)]))?; }
+                if old.is_some() { self.commit_changes(BTreeMap::from([(key.to_vec(),None)]))?; }
                 if expired {self.metrics.expired.fetch_add(1,Ordering::Relaxed);}
                 Ok(result)
             }
             Change::Put(entry,result) => { self.commit_changes(BTreeMap::from([(key.to_vec(),Some(entry))]))?; Ok(result) }
+            Change::SetExpiry(expiry,result)=>{
+                let expected=old.filter(|e|e.live(now)).ok_or_else(||anyhow!("expiry mutation requires live entry"))?;
+                self.commit_expiry(key,expected,expiry)?;
+                Ok(result)
+            }
         }
+    }
+    fn commit_expiry(&self,key:&[u8],expected:EntryMeta,expiry:Option<u64>)->Result<()>{
+        let _writer=self.lock_writer()?;
+        self.ensure_healthy()?;
+        // Preserve the same physical admission policy as a full replacement.
+        // Logical size never increases, so no quota eviction is necessary.
+        if self.physical_high_water>0 && std::fs::metadata(&self.path)?.len()>=self.physical_high_water{
+            self.metrics.physical_rejected.fetch_add(1,Ordering::Relaxed);
+            bail!("physical file high-water mark reached");
+        }
+        self.guard_disk_growth(expected.logical_bytes)?;
+        let tx=self.db.begin_expiry(key,expected,expiry)?;
+        self.commit_measured(tx)?;
+        self.metrics.expiry_only_commits.fetch_add(1,Ordering::Relaxed);
+        // Never materialize a cold payload just to publish TTL. Existing
+        // resident entries share their immutable Bytes with the replacement.
+        if let Some(cache)=&self.cache{
+            if let Some(old)=cache.get(key){
+                let mut entry=old.as_ref().clone();
+                entry.expires_ms=expiry;
+                self.publish(key.to_vec(),Some(entry));
+            }
+        }
+        Ok(())
     }
     pub fn mget(&self, keys:&[impl AsRef<[u8]>]) -> Result<Vec<Option<Bytes>>> {
         let _guards=self.lock_keys(keys.iter().map(|k|k.as_ref()))?;
@@ -499,7 +529,7 @@ impl Store {
             ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
             ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("auth_failures","counter","_total"),("auth_limit_disconnects","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
             ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_entry_limit_bytes","gauge",""),("l1_write_allocate","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
-            ("l1_hits","counter","_total"),("l1_misses","counter","_total"),("metadata_reads","counter","_total"),("metadata_disk_reads","counter","_total"),("metadata_mutations","counter","_total"),("mget_disk_batches","counter","_total"),("mget_disk_keys","counter","_total"),
+            ("l1_hits","counter","_total"),("l1_misses","counter","_total"),("metadata_reads","counter","_total"),("metadata_disk_reads","counter","_total"),("metadata_mutations","counter","_total"),("expiry_only_commits","counter","_total"),("mget_disk_batches","counter","_total"),("mget_disk_keys","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
             ("evicted_keys","counter","_total"),("physical_rejections","counter","_total"),
             ("storage_commit_uncertain","gauge",""),("memory_pressure_enabled","gauge",""),
@@ -534,7 +564,7 @@ impl Store {
         for (name,counter) in [
             ("active_request_slots",&self.metrics.active_request_slots),("active_request_peak",&self.metrics.active_request_peak),("request_slot_limit",&self.metrics.request_slot_limit),("request_admission_rejections",&self.metrics.request_admission_rejections),("response_timeouts",&self.metrics.response_timeouts),("auth_failures",&self.metrics.auth_failures),("auth_limit_disconnects",&self.metrics.auth_limit_disconnects),("planned_memory_mb",&self.metrics.planned_memory_mb),("memory_budget_mb",&self.metrics.memory_budget_mb),
             ("disk_reserve_rejections",&self.metrics.disk_reserve_rejections),("disk_sample_errors",&self.metrics.disk_sample_errors),
-            ("metadata_reads",&self.metrics.metadata_reads),("metadata_disk_reads",&self.metrics.metadata_disk_reads),("metadata_mutations",&self.metrics.metadata_mutations),("mget_disk_batches",&self.metrics.mget_disk_batches),("mget_disk_keys",&self.metrics.mget_disk_keys),
+            ("metadata_reads",&self.metrics.metadata_reads),("metadata_disk_reads",&self.metrics.metadata_disk_reads),("metadata_mutations",&self.metrics.metadata_mutations),("expiry_only_commits",&self.metrics.expiry_only_commits),("mget_disk_batches",&self.metrics.mget_disk_batches),("mget_disk_keys",&self.metrics.mget_disk_keys),
             ("l1_pressure_sweeps",&self.metrics.l1_pressure_sweeps),("l1_admission_skips",&self.metrics.l1_admission_skips),
             ("writer_acquires",&self.metrics.writer_acquires),("writer_wait_ns",&self.metrics.writer_wait_ns),
             ("writer_wait_max_ns",&self.metrics.writer_wait_max_ns),("commit_attempts",&self.metrics.commit_attempts),

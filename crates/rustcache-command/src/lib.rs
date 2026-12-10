@@ -142,13 +142,29 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
                 Ok(Change::Put(Entry{value:Bytes::copy_from_slice(value),expires_ms:expiration},if cmd==b"SETNX" {int(1)} else {ok()}))
         });
     }
+    // Expiry-only operations inspect metadata; deletion and no-op never
+    // materialize the old payload. Changed TTL uses a dedicated disk stage.
+    if matches!(cmd.as_slice(),b"PERSIST"|b"EXPIRE"|b"PEXPIRE"){
+        return store.apply_meta(key,|old,now|{
+            if cmd==b"PERSIST"{
+                arity(2)?;
+                return Ok(if old.is_some_and(|e|e.expires_ms.is_some()){
+                    Change::SetExpiry(None,Reply::Integer(1))
+                }else{Change::Keep(Reply::Integer(0))});
+            }
+            arity(3)?;
+            let n=integer(&args[2])?;
+            if old.is_none(){return Ok(Change::Keep(Reply::Integer(0)));}
+            if n<=0{return Ok(Change::Delete(Reply::Integer(1)));}
+            let expiry=expires(now,&args[2],if cmd==b"EXPIRE"{1000}else{1})?;
+            Ok(Change::SetExpiry(Some(expiry),Reply::Integer(1)))
+        });
+    }
     // Mutations hold shard locks through commit and L1 publication.
     store.apply(key, |old, now| {
         let keep = |r| Ok(Change::Keep(r));
         let int = |n| Reply::Integer(n);
         match cmd.as_slice() {
-            b"PERSIST" => { arity(2)?; if let Some(e) = old.filter(|e| e.expires_ms.is_some()) { let mut e = e.clone(); e.expires_ms=None; Ok(Change::Put(e,int(1))) } else { keep(int(0)) } }
-            b"EXPIRE" | b"PEXPIRE" => { arity(3)?; let n=integer(&args[2])?; if let Some(e)=old { if n <= 0 { return Ok(Change::Delete(int(1))); } let mut e=e.clone(); e.expires_ms=Some(expires(now,&args[2],if cmd==b"EXPIRE" {1000} else {1})?); Ok(Change::Put(e,int(1))) } else { keep(int(0)) } }
             b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {
                 let delta = if cmd==b"INCR" || cmd==b"DECR" { arity(2)?; 1 } else { arity(3)?; integer(&args[2])? };
                 let current = old.map(|e| integer(&e.value)).transpose()?.unwrap_or(0);

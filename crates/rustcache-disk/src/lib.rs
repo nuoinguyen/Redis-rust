@@ -253,6 +253,40 @@ impl Disk {
 impl Backend for Disk {
     type Tx=DiskTransaction;
     fn begin(&self)->Result<Self::Tx>{Ok(DiskTransaction{tx:self.db.begin_write()?,failed:Cell::new(false)})}
+    fn begin_expiry(&self,key:&[u8],expected:EntryMeta,expiry:Option<u64>)->Result<Self::Tx>{
+        if expiry==Some(0){bail!("invalid expiry sentinel");}
+        // Take the exclusive writer first; this fresh transaction has no
+        // preceding staged mutations. A concurrent committed read snapshot
+        // therefore observes exactly its base state. The read guard keeps
+        // the old bytes alive while the write table reserves new storage.
+        let tx=self.begin()?;
+        tx.checked(||{
+            let read=self.db.begin_read()?;
+            let source=read.open_table(TABLE)?;
+            let raw=source.get(key)?.ok_or_else(||anyhow!("expiry target missing"))?;
+            let bytes=raw.value();
+            if metadata(key,bytes)?!=expected{bail!("expiry target metadata changed");}
+            if expected.expires_ms==expiry{return Ok(());}
+            let mut table=tx.tx.open_table(TABLE)?;
+            let mut index=tx.tx.open_table(EXPIRY)?;
+            if let Some(ts)=expected.expires_ms{
+                let ik=expiry_key(ts,key);
+                if index.remove(ik.as_slice())?.is_none(){bail!("missing expiry index row");}
+            }
+            if let Some(ts)=expiry{
+                let ik=expiry_key(ts,key);
+                index.insert(ik.as_slice(),0u8)?;
+            }
+            let mut reserved=table.insert_reserve(key,u32::try_from(bytes.len())?)?;
+            let dest:&mut [u8]=reserved.as_mut();
+            dest[..8].copy_from_slice(&expiry.unwrap_or(0).to_be_bytes());
+            dest[8..].copy_from_slice(&bytes[8..]);
+            // Same key and encoded length: quota is unchanged. All handles
+            // including the committed read snapshot drop before commit.
+            Ok(())
+        })?;
+        Ok(tx)
+    }
     fn read(&self,key:&[u8])->Result<Option<Entry>>{read_entry(&self.db,key)}
     fn read_live(&self,key:&[u8],now:u64)->Result<Option<Entry>>{
         let tx=self.db.begin_read()?;
@@ -364,6 +398,40 @@ impl Transaction for DiskTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expiry_only_transaction_preserves_bytes_index_and_abort()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-expiry-stage-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let path=path.to_str().ok_or_else(||anyhow!("path"))?;
+            let db=Disk::open(path,8*1024*1024)?;
+            let mut raw=200u64.to_be_bytes().to_vec();raw.extend((0..4*1024*1024).map(|i|(i%251) as u8));
+            let entry=Entry::decode(&raw)?;
+            let tx=db.begin()?;
+            assert_eq!(tx.stage(8*1024*1024,&Mutations::from([(b"key".to_vec(),Some(entry.clone()))]))?,Stage::Applied);
+            tx.commit()?;
+            let old=db.read_meta(b"key")?.unwrap();
+            let integrity=db.verify()?;
+            let staged=db.begin_expiry(b"key",old,Some(400))?;
+            // A reader still sees the committed base during staging.
+            assert_eq!(db.read_meta(b"key")?,Some(old));drop(staged);
+            assert_eq!(db.read_meta(b"key")?,Some(old));
+            assert_eq!(db.verify()?,integrity);
+            db.begin_expiry(b"key",old,Some(400))?.commit()?;
+            assert!(db.begin_expiry(b"key",old,None).is_err());
+            let updated=db.read_meta(b"key")?.unwrap();
+            assert_eq!(updated.expires_ms,Some(400));
+            assert_eq!(db.read(b"key")?.unwrap().value,entry.value);
+            assert_eq!(db.verify()?,integrity);
+            db.begin_expiry(b"key",updated,None)?.commit()?;
+            let expected=Integrity{ttl_entries:0,..integrity};
+            assert_eq!(db.verify()?,expected);
+            drop(db);let db=Disk::open(path,8*1024*1024)?;
+            assert_eq!(db.read(b"key")?.unwrap().value,entry.value);
+            assert_eq!(db.read_meta(b"key")?.unwrap().expires_ms,None);
+            assert_eq!(db.verify()?,expected);
+            Ok(())
+        })();let _=std::fs::remove_file(path);result
+    }
     #[test]
     fn metadata_and_live_batch_budget_handle_expiration_duplicates_and_empty_values()->Result<()>{
         let path=std::env::temp_dir().join(format!("rustcache-batch-read-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));

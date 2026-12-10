@@ -156,3 +156,7 @@ BB24 final read-path increment: deduplicate cold MGET payload allocations within
 ## BB25 increment
 
 Metadata-based SET family mutation under existing shard/eviction locks, shared commit/cleanup path, separate mutation counter and no cold L1 promotion for decision-only access. Unit/protocol regression covers failed conditions, quota, TTL, expired physical cleanup, restart and concurrent NX single winner. BB24 final CI 48518037236 passed. Full-scale hardware and final-SHA soak remain separate gates.
+
+## BB26 increment
+
+Expiry-only metadata decisions for EXPIRE/PEXPIRE/PERSIST, fresh staged disk transaction copies old value directly from committed read guard to reserved write buffer; unchanged logical quota, atomic expiry index, physical admission and post-commit hot cache publication. No-op/delete avoids old payload materialization. BB25 full CI passed. New unit, smoke and differential tests; final CI, final SHA soak and full-scale hardware gates remain open.
