@@ -110,6 +110,33 @@ def run(repo,sha,security_run,output):
     report['gates']['soak_raw_provenance']=lineage
     if lineage['status']!='PASS':
         report['technical_content_complete']=False
+    # Signature evidence is independent of scan/soak. Do not infer builder
+    # authenticity or final-image signing from a runtime-base check.
+    signature={'status':'NOT_RUN'}
+    if sec.get('head_branch')=='experiment/v2-minimal-runtime':
+        from image_audit import pinned_nondebug_inputs
+        from verify_runtime_signature import validate_claims,ISSUER,IDENTITY
+        dest=output/'signature'
+        download(repo,security_run,'v2-runtime-signature',dest,issues)
+        try:
+            successful_job(api(repo,f'runs/{security_run}/jobs?per_page=100')['jobs'],
+                           'runtime-signature',('Verify exact Distroless upstream signature',))
+            sig=json.loads((dest/'runtime-signature.json').read_bytes())
+            raw=(dest/'verified-signatures.json').read_bytes()
+            recipe=(image/'Dockerfile.effective').read_text()
+            reference=pinned_nondebug_inputs(recipe)['runtime']
+            reference=reference.split(':nonroot@',1)[0]+'@'+reference.rsplit('@',1)[1]
+            equal(sig['status'],'PASS','runtime signature status')
+            equal(sig['runtime_reference'],reference,'runtime signature reference')
+            equal(sig['identity'],IDENTITY,'signature identity')
+            equal(sig['issuer'],ISSUER,'signature issuer')
+            equal(sig['signature_output_sha256'],hashlib.sha256(raw).hexdigest(),'signature artifact digest')
+            equal(sig['verified_signatures'],validate_claims(json.loads(raw),reference),'signature count')
+            signature={'status':'PASS','reference':reference,'scope':'upstream runtime only; trusted CI verification'}
+        except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError) as e:
+            signature={'status':'FAIL','error':str(e)}
+        report['gates']['runtime_base_signature']=signature
+        if signature['status']!='PASS':report['technical_content_complete']=False
     report['sources']=sources
     report['collection_errors']=issues
     report['external_gates']['ci_provenance']=provenance

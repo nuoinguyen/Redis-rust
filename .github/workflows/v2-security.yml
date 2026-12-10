@@ -7,6 +7,26 @@ on:
 permissions:
   contents: read
 jobs:
+  runtime-signature:
+    if: ${{ github.ref == 'refs/heads/experiment/v2-minimal-runtime' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22 # v4.1.0
+        with:
+          cosign-release: 'v3.1.3'
+      - name: Verify exact Distroless upstream signature
+        run: python3 -B tests/acceptance/verify_runtime_signature.py --recipe deploy/Dockerfile.v2 --output "$RUNNER_TEMP/v2-runtime-signature"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-runtime-signature
+          path: ${{ runner.temp }}/v2-runtime-signature/
+          if-no-files-found: error
   rustsec:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -106,7 +126,7 @@ jobs:
           if-no-files-found: error
 
   consolidate:
-    needs: [rustsec, image, audited-soak]
+    needs: [rustsec, image, audited-soak, runtime-signature]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

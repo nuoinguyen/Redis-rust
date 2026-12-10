@@ -60,6 +60,15 @@ class ImageAuditTests(unittest.TestCase):
         for name in DEBUG_TARGETS+SHELL_TARGETS:
             with self.assertRaises(ValueError):validate_components(dict(clean,**{name:{'present':True}}),True)
         with self.assertRaises(ValueError):validate_components(clean,False)
+    def test_signature_claim_subject(self):
+        from verify_runtime_signature import validate_claims
+        digest='sha256:'+'a'*64
+        ref='gcr.io/distroless/cc-debian13@'+digest
+        claim={'critical':{'type':'cosign container image signature','image':{'docker-manifest-digest':digest}}}
+        self.assertEqual(validate_claims([claim],ref),1)
+        for bad in ([],{},[dict(claim,critical={'type':'other','image':{'docker-manifest-digest':digest}})]):
+            with self.assertRaises(ValueError):validate_claims(bad,ref)
+        with self.assertRaises(ValueError):validate_claims([claim],ref[:-1]+'b')
     def test_cargo_build_inventory_binding(self):
         from cargo_build_inventory import PREFIX,build_inventory
         server={'id':'path+file:///src/crates/rustcache-server#0.1.8','name':'rustcache-server','version':'0.1.8','source':None}
