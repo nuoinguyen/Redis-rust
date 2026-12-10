@@ -1,8 +1,8 @@
 //! Opt-in experimental adaptive storage. Not wired to the server or a stable disk format.
 use anyhow::{ensure,Result};
-use redb::{Database,ReadableTable,ReadableTableMetadata,TableDefinition};
-use std::{collections::BTreeMap,fs::{self,OpenOptions},path::Path,sync::Arc};
-use rustcache_storage::Integrity;
+use redb::{Database,ReadableTable,ReadableTableMetadata,TableDefinition,WriteTransaction};
+use std::{cell::Cell,collections::BTreeMap,fs::{self,OpenOptions},path::Path,sync::Arc};
+use rustcache_storage::{EntryMeta,Integrity,Projection,Stage};
 const HEAD:TableDefinition<&[u8],&[u8]>=TableDefinition::new("experimental_head");
 const DATA:TableDefinition<&[u8],&[u8]>=TableDefinition::new("experimental_data");
 const TTL:TableDefinition<&[u8],u8>=TableDefinition::new("experimental_ttl");
@@ -44,35 +44,40 @@ fn init(db:&Database,chunk:usize)->Result<()>{
      m.insert(USED,0)?;m.insert(FORMAT,VERSION)?;m.insert(CHUNK_SIZE,chunk as u64)?;m.insert(INLINE_LIMIT,INLINE as u64)?;}
     tx.commit()?;Ok(())
 }
-// Fresh transaction, net quota preflight before mutations. Each key is
-// unique in Changes; abort on every error. No mixed V1/V2 support.
-fn apply(db:&Database,chunk:usize,quota:u64,changes:&Changes,commit:bool)->Result<bool>{
-    ensure!(chunk>0,"invalid chunk size");
-    let tx=db.begin_write()?;
-    {
-        let mut h=tx.open_table(HEAD)?;let mut d=tx.open_table(DATA)?;
-        let mut ttl_index=tx.open_table(TTL)?;let mut m=tx.open_table(META)?;
-        let before=m.get(USED)?.ok_or_else(||anyhow::anyhow!("missing quota"))?.value();
-        let mut after=before;
-        for (id,new) in changes{
-            ensure!(id.len()<=4096,"key too large");
-            if let Some(old)=h.get(id.as_slice())?{
-                let (_,len)=header(old.value())?;
-                after=after.checked_sub(charge(id,len)).ok_or_else(||anyhow::anyhow!("quota underflow"))?;
-            }
-            if let Some(v)=new{
-                ensure!(v.bytes.len()<=MAX,"value too large");
-                after=after.checked_add(charge(id,v.bytes.len())).ok_or_else(||anyhow::anyhow!("quota overflow"))?;
-            }
+// Projection reads the current write snapshot, including earlier stages.
+fn project(tx:&WriteTransaction,changes:&Changes)->Result<Projection>{
+    let h=tx.open_table(HEAD)?;let m=tx.open_table(META)?;
+    let before=m.get(USED)?.ok_or_else(||anyhow::anyhow!("missing quota"))?.value();
+    let(mut removed,mut added)=(0u64,0u64);
+    for(id,new) in changes{
+        ensure!(id.len()<=4096,"key too large");
+        if let Some(old)=h.get(id.as_slice())?{
+            let(_,len)=header(old.value())?;
+            removed=removed.checked_add(charge(id,len)).ok_or_else(||anyhow::anyhow!("quota overflow"))?;
         }
-        if after>quota&&after>before{return Ok(false);}
+        if let Some(v)=new{
+            ensure!(v.bytes.len()<=MAX,"value too large");
+            added=added.checked_add(charge(id,v.bytes.len())).ok_or_else(||anyhow::anyhow!("quota overflow"))?;
+        }
+    }
+    let after=before.checked_sub(removed).and_then(|v|v.checked_add(added))
+        .ok_or_else(||anyhow::anyhow!("invalid quota projection"))?;
+    Ok(Projection{before,after})
+}
+fn stage(tx:&WriteTransaction,chunk:usize,quota:u64,changes:&Changes)->Result<Stage>{
+    ensure!(chunk>0,"invalid chunk size");
+    let projection=project(tx,changes)?;
+    if !projection.fits(quota){return Ok(Stage::QuotaRejected);}
+    {
+        let mut h=tx.open_table(HEAD)?;let mut d=tx.open_table(DATA)?;let mut ttl_index=tx.open_table(TTL)?;let mut m=tx.open_table(META)?;
         for (id,new) in changes{
             let old=h.get(id.as_slice())?.map(|v|header(v.value())).transpose()?;
             if let Some((expiry,len))=old{
                 if expiry!=0{ensure!(ttl_index.remove(ttl(id,expiry).as_slice())?.is_some(),"missing ttl row");}
                 // Remove all old parts on shrink/delete; no orphan tails.
                 for j in 0..parts(len,chunk){
-                    ensure!(d.remove(part(id,j).as_slice())?.is_some(),"missing old chunk");
+                    let removed=d.remove(part(id,j).as_slice())?.ok_or_else(||anyhow::anyhow!("missing old chunk"))?;
+                    ensure!(removed.value().len()==(len-j*chunk).min(chunk),"invalid old chunk length");
                 }
                 h.remove(id.as_slice())?;
             }
@@ -87,9 +92,67 @@ fn apply(db:&Database,chunk:usize,quota:u64,changes:&Changes,commit:bool)->Resul
                 if v.expiry!=0{ttl_index.insert(ttl(id,v.expiry).as_slice(),0)?;}
             }
         }
-        m.insert(USED,after)?;
+        m.insert(USED,projection.after)?;
     }
-    if commit{tx.commit()?;}else{tx.abort()?;}Ok(true)
+    Ok(Stage::Applied)
+}
+fn apply(db:&Database,chunk:usize,quota:u64,changes:&Changes,commit:bool)->Result<bool>{
+    let tx=ExperimentalTransaction{tx:db.begin_write()?,chunk,poisoned:Cell::new(false)};
+    if tx.stage(quota,changes)?==Stage::QuotaRejected{return Ok(false);}
+    if commit{tx.commit()?;}else{tx.abort()?;}
+    Ok(true)
+}
+
+/// One writer snapshot; errors poison the whole transaction, quota
+/// rejection is recoverable. Dropping or aborting rolls back all stages.
+pub struct ExperimentalTransaction{
+    tx:WriteTransaction,chunk:usize,poisoned:Cell<bool>,
+}
+impl ExperimentalTransaction{
+    fn usable(&self)->Result<()>{ensure!(!self.poisoned.get(),"transaction poisoned");Ok(())}
+    fn checked<T>(&self,op:impl FnOnce()->Result<T>)->Result<T>{
+        self.usable()?;
+        self.poisoned.set(true);
+        let result=op();
+        if result.is_ok(){self.poisoned.set(false);}
+        result
+    }
+    pub fn project(&self,changes:&Changes)->Result<Projection>{self.checked(||project(&self.tx,changes))}
+    pub fn stage(&self,quota:u64,changes:&Changes)->Result<Stage>{self.checked(||stage(&self.tx,self.chunk,quota,changes))}
+    pub fn metadata(&self,id:&[u8])->Result<Option<EntryMeta>>{
+        self.checked(||{
+            ensure!(id.len()<=4096,"key too large");
+            let h=self.tx.open_table(HEAD)?;
+            let result=h.get(id)?.map(|row|->Result<EntryMeta>{
+                let(expiry,len)=header(row.value())?;
+                Ok(EntryMeta{expires_ms:(expiry!=0).then_some(expiry),logical_bytes:charge(id,len)})
+            }).transpose()?;
+            Ok(result)
+        })
+    }
+    pub fn change_expiry(&self,id:&[u8],expected:(u64,usize),expiry:u64)->Result<bool>{
+        self.checked(||{
+            ensure!(id.len()<=4096,"key too large");
+            let mut h=self.tx.open_table(HEAD)?;let mut t=self.tx.open_table(TTL)?;
+            let mut raw={
+                let Some(old)=h.get(id)? else{return Ok(false);};
+                if header(old.value())?!=expected{return Ok(false);}
+                old.value().to_vec()
+            };
+            if expected.0!=0{
+                let index=ttl(id,expected.0);
+                ensure!(t.get(index.as_slice())?.is_some(),"missing expiry index");
+                if expected.0!=expiry{t.remove(index.as_slice())?;}
+            }
+            if expected.0==expiry{return Ok(true);}
+            if expiry!=0{t.insert(ttl(id,expiry).as_slice(),0)?;}
+            raw[..8].copy_from_slice(&expiry.to_be_bytes());h.insert(id,raw.as_slice())?;
+            Ok(true)
+        })
+    }
+    pub fn abort(self)->Result<()>{self.tx.abort()?;Ok(())}
+    /// A commit error may have an ambiguous durability outcome.
+    pub fn commit(self)->Result<()>{self.usable()?;self.tx.commit()?;Ok(())}
 }
 #[cfg(test)]
 fn verify(db:&Database,chunk:usize,model:&Model)->Result<()>{
@@ -207,30 +270,20 @@ impl ExperimentalDisk{
             chunk
         };Ok(Self{db,chunk})
     }
+    pub fn begin(&self)->Result<ExperimentalTransaction>{
+        Ok(ExperimentalTransaction{tx:self.db.begin_write()?,chunk:self.chunk,poisoned:Cell::new(false)})
+    }
     pub fn apply(&self,quota:u64,changes:&Changes)->Result<bool>{
         apply(&self.db,self.chunk,quota,changes,true)
     }
     pub fn read_many(&self,keys:&[&[u8]],now:u64,budget:usize)->Result<ReadResult>{
         read_many(&self.db,self.chunk,keys,now,budget)
     }
-    /// Compare-and-set expiry, including the index, without materializing
-    /// large values. Expected expiry and length prevent stale metadata
-    /// decisions; caller still needs a key lock for higher-level semantics.
+    /// Metadata CAS; expiry and length alone are not a unique value identity.
+    /// For read/modify/write, inspect metadata inside begin() instead.
     pub fn change_expiry(&self,id:&[u8],expected:(u64,usize),expiry:u64)->Result<bool>{
-        ensure!(id.len()<=4096,"key too large");
-        let tx=self.db.begin_write()?;
-        {
-            let mut h=tx.open_table(HEAD)?;let mut t=tx.open_table(TTL)?;
-            let mut raw={
-                let Some(old)=h.get(id)? else{return Ok(false);};
-                if header(old.value())?!=expected{return Ok(false);}
-                if expected.0==expiry{return Ok(true);}
-                old.value().to_vec()
-            };
-            if expected.0!=0{ensure!(t.remove(ttl(id,expected.0).as_slice())?.is_some(),"missing expiry index");}
-            if expiry!=0{t.insert(ttl(id,expiry).as_slice(),0)?;}
-            raw[..8].copy_from_slice(&expiry.to_be_bytes());h.insert(id,raw.as_slice())?;
-        }
+        let tx=self.begin()?;
+        if !tx.change_expiry(id,expected,expiry)?{return Ok(false);}
         tx.commit()?;Ok(true)
     }
     /// Remove at most limit expired records in one write transaction.
@@ -307,6 +360,99 @@ impl ExperimentalDisk{
 #[cfg(test)]
 mod tests{
 use super::*;
+
+#[test]
+fn staged_write_snapshot_quota_and_poisoning()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-stage-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let path=root.0.join("v2.redb");
+    let chunk=60*1024;
+    let disk=ExperimentalDisk::create(&path,8*1024*1024,chunk)?;
+    let put=Changes::from([(b"a".to_vec(),Some(value(chunk+1,1,100)))]);
+    let quota=charge(b"a",chunk+1);
+    let tx=disk.begin()?;
+    assert_eq!(tx.project(&put)?,Projection{before:0,after:quota});
+    assert_eq!(tx.stage(quota-1,&put)?,Stage::QuotaRejected);
+    assert_eq!(tx.stage(quota,&put)?,Stage::Applied);
+    assert_eq!(tx.project(&put)?,Projection{before:quota,after:quota});
+    assert_eq!(tx.metadata(b"a")?,Some(EntryMeta{expires_ms:Some(100),logical_bytes:quota}));
+    ensure!(tx.change_expiry(b"a",(100,chunk+1),200)?,"stage expiry");
+    ensure!(!tx.change_expiry(b"a",(100,chunk+1),300)?,"stale metadata");
+    ensure!(disk.read_many(&[b"a"],0,chunk+1)?[0].is_none(),"uncommitted visibility");
+    tx.commit()?;
+    ensure!(disk.read_many(&[b"a"],0,chunk+1)?[0].as_ref().unwrap().expiry==200,"commit visibility");
+    let replace=Changes::from([(b"a".to_vec(),Some(value(1,2,0)))]);
+    let tx=disk.begin()?;
+    assert_eq!(tx.stage(quota,&replace)?,Stage::Applied);
+    ensure!(tx.stage(quota,&Changes::from([(vec![0;4097],None)])).is_err(),"invalid stage accepted");
+    ensure!(tx.project(&replace).is_err(),"poisoned projection");
+    ensure!(tx.commit().is_err(),"poisoned commit");
+    ensure!(disk.verify()?.logical_bytes==quota,"rollback quota");
+    let tx=disk.begin()?;
+    assert_eq!(tx.stage(quota,&replace)?,Stage::Applied);
+    tx.abort()?;
+    ensure!(disk.verify()?.logical_bytes==quota,"explicit abort");
+    let tx=disk.begin()?;
+    assert_eq!(tx.stage(quota,&replace)?,Stage::Applied);
+    drop(tx);
+    ensure!(disk.verify()?.logical_bytes==quota,"drop abort");
+    let tx=disk.begin()?;
+    assert_eq!(tx.stage(quota+32,&Changes::from([(b"b".to_vec(),Some(value(1,3,0)))]))?,Stage::Applied);
+    {let mut d=tx.tx.open_table(DATA)?;d.remove(part(b"a",1).as_slice())?;}
+    ensure!(tx.stage(quota,&replace).is_err(),"missing chunk accepted");
+    ensure!(tx.commit().is_err(),"partial mutation committed");
+    ensure!(disk.verify()?.entries==1,"earlier stage leaked");
+    ensure!(disk.read_many(&[b"a"],0,chunk+1)?[0].as_ref().unwrap().bytes==put.get(b"a".as_slice()).unwrap().as_ref().unwrap().bytes,"rollback payload");
+    Ok(())
+}
+
+#[test]
+fn concurrent_writers_and_atomic_snapshot_reads()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-concurrent-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let path=root.0.join("v2.redb");
+    let disk=ExperimentalDisk::create(&path,8*1024*1024,60*1024)?;
+    let quota=4*1024*1024;
+    let make=|n:u64|Changes::from([
+        (b"a".to_vec(),Some(value(65*1024,n as u8,n))),
+        (b"b".to_vec(),Some(value(16,n as u8,n))),
+    ]);
+    ensure!(disk.apply(quota,&make(1))?,"seed");
+    std::thread::scope(|scope|->Result<()>{
+        let mut writers=Vec::new();
+        for _ in 0..2{
+            writers.push(scope.spawn(||->Result<()>{
+                for _ in 0..16{
+                    let tx=disk.begin()?;
+                    let next=tx.metadata(b"a")?.unwrap().expires_ms.unwrap()+1;
+                    assert_eq!(tx.stage(quota,&make(next))?,Stage::Applied);
+                    tx.commit()?;
+                }
+                Ok(())
+            }));
+        }
+        let reader=scope.spawn(||->Result<()>{
+            for _ in 0..64{
+                let rows=disk.read_many(&[b"a",b"b"],0,65*1024+16)?;
+                let a=rows[0].as_ref().unwrap();let b=rows[1].as_ref().unwrap();
+                ensure!(a.expiry==b.expiry&&a.bytes[..16]==b.bytes[..],"torn snapshot");
+                ensure!(a.bytes[0]==a.expiry as u8,"payload and metadata mismatch");
+                std::thread::yield_now();
+            }
+            Ok(())
+        });
+        for w in writers{w.join().map_err(|_|anyhow::anyhow!("writer panic"))??;}
+        reader.join().map_err(|_|anyhow::anyhow!("reader panic"))??;
+        Ok(())
+    })?;
+    ensure!(disk.verify()?.entries==2,"entry count");
+    ensure!(disk.read_many(&[b"a",b"b"],0,65*1024+16)?.iter().all(|v|v.as_ref().unwrap().expiry==33),"lost update");
+    drop(disk);
+    let reopened=ExperimentalDisk::open(&path,8*1024*1024)?;
+    ensure!(reopened.verify()?.logical_bytes==charge(b"a",65*1024)+charge(b"b",16),"reopened quota");
+    ensure!(reopened.read_many(&[b"a",b"b"],0,65*1024+16)?.iter().all(|v|v.as_ref().unwrap().expiry==33),"reopened value");
+    Ok(())
+}
 
 #[test]
 fn inline_header_and_bounded_expiry_atomic_cleanup()->Result<()>{
