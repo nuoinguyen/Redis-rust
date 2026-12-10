@@ -16,8 +16,24 @@ async fn shutdown_signal() {
     { let _ = tokio::signal::ctrl_c().await; }
 }
 
+#[cfg(all(target_os="linux",feature="experimental-v2"))]
+mod runtime_probe;
+
+fn main() -> Result<()> {
+    #[cfg(all(target_os="linux",feature="experimental-v2"))]
+    {
+        let mut args=env::args_os().skip(1);
+        if args.next().as_deref()==Some(std::ffi::OsStr::new("--runtime-probe")){
+            let probe=args.next().context("runtime probe requires one operation")?;
+            if args.next().is_some(){bail!("runtime probe accepts one operation");}
+            return runtime_probe::run(probe.to_str().context("invalid probe operation")?);
+        }
+    }
+    app()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn app() -> Result<()> {
     let loader=rustcache_config::Loader::load()?;
     let path=loader.path()?;
     let format=loader.storage_format()?;

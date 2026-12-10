@@ -24,6 +24,8 @@ jobs:
         run: cargo test --locked -p rustcache-disk --features experimental-v2 experimental_v2::tests -- --nocapture
       - name: Experimental V2 hybrid cache memory and admission contract
         run: cargo test --locked -p rustcache-hybrid --features experimental-v2 v2_integration_tests -- --nocapture
+      - name: V2 fixed-scope native telemetry unit tests
+        run: cargo test --locked -p rustcache-server --features experimental-v2 runtime_probe::tests
       - name: Controlled transaction crash boundary evidence
         run: cargo test --locked -p rustcache-disk --test crash_boundary -- --nocapture
       - run: cargo build --locked

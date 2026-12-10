@@ -58,8 +58,8 @@ def run(args):
         assert inspect(cid)['Image']==image_id,'unexpected running image'
         port=wait_ready(cid)
         assert info(port).get('storage_format_version',1)==(2 if fmt=='v2' else 1)
-        report['initial_memory']=accounting(cid);check_accounting(report['initial_memory'],256*MIB,4*MIB)
-        report['initial_disk']=disk_accounting(cid);save()
+        report['initial_memory']=accounting(cid,native=fmt=='v2');check_accounting(report['initial_memory'],256*MIB,4*MIB)
+        report['initial_disk']=disk_accounting(cid,native=fmt=='v2');save()
         if report['initial_disk']['filesystem_available_bytes']<1024*MIB:raise RuntimeError('insufficient disposable volume headroom')
         with connect(port) as c:
             assert c.cmd('SET','shared-count','0')==b'OK'
@@ -113,8 +113,8 @@ def run(args):
                     done,pending=concurrent.futures.wait(pending,timeout=30,return_when=concurrent.futures.FIRST_EXCEPTION)
                     for future in done:future.result()
                     if pending:
-                        sample=accounting(cid)
-                        disk=disk_accounting(cid)
+                        sample=accounting(cid,native=fmt=='v2')
+                        disk=disk_accounting(cid,native=fmt=='v2')
                         with progress_lock:
                             completed_rounds=list(progress)
                         report['periodic_memory'].append({'elapsed_seconds':time.monotonic()-begin,**sample,
@@ -134,8 +134,8 @@ def run(args):
         assert 1<=after['active_request_peak']<=4
         assert after['group_writes']>before['group_writes']
         assert after['storage_commit_uncertain']==0
-        report['before_kill_memory']=accounting(cid)
-        report['before_kill_disk']=disk_accounting(cid);save()
+        report['before_kill_memory']=accounting(cid,native=fmt=='v2')
+        report['before_kill_disk']=disk_accounting(cid,native=fmt=='v2');save()
         check_accounting(report['before_kill_memory'],256*MIB,4*MIB)
         # All workers have completed; no unknown in-flight write is retried.
         docker('kill','--signal','KILL',cid)
@@ -157,9 +157,9 @@ def run(args):
                 assert c.cmd('GET',f'expire:{i}') is None
         report['verified_records']=checked
         assert checked==1+WORKERS*(KEYS+3)
-        report['after_restart_memory']=accounting(cid);save()
+        report['after_restart_memory']=accounting(cid,native=fmt=='v2');save()
         check_accounting(report['after_restart_memory'],256*MIB,4*MIB)
-        report['after_restart_disk']=disk_accounting(cid)
+        report['after_restart_disk']=disk_accounting(cid,native=fmt=='v2')
         docker('stop','--time','30',cid)
         state=inspect(cid)['State'];assert state['ExitCode']==0 and not state['OOMKilled'],state
         report['complete']=True

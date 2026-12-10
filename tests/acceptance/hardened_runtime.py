@@ -53,7 +53,8 @@ def run(image,output,storage_format='v1'):
             require(mounts['/run/secrets/rustcache_password']['RW'] is False,'secret mount writable')
             require(mounts['/data']['RW'] is True and mounts['/data']['Type']=='volume','data volume missing')
             require(all(m['HostIp']=='127.0.0.1' for m in state['NetworkSettings']['Ports']['6380/tcp']),'non-loopback exposure')
-            status=dict(line.split(':',1) for line in docker('exec',cid,'cat','/proc/1/status').splitlines() if ':' in line)
+            status_raw=(docker('exec',cid,'rustcache','--runtime-probe','pid1-status') if storage_format=='v2' else docker('exec',cid,'cat','/proc/1/status'))
+            status=dict(line.split(':',1) for line in status_raw.splitlines() if ':' in line)
             require(int(status['Uid'].split()[1])==10001,'effective UID mismatch')
             require(int(status['CapEff'].strip(),16)==0 and status['NoNewPrivs'].strip()=='1','process privileges mismatch')
             payload=b'\x00z'*524288

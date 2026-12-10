@@ -24,7 +24,23 @@ def latency_summary(samples):
         return ordered[(len(ordered)*percent+99)//100-1]
     return {'count':len(ordered),'p50_ms':q(50),'p95_ms':q(95),'p99_ms':q(99),'max_ms':ordered[-1]}
 
-def accounting(cid):
+def native_fields(cid,operation):
+    raw=docker('exec',cid,'rustcache','--runtime-probe',operation)
+    result={}
+    for line in raw.splitlines():
+        key,value=line.split('=',1)
+        if key in result or not value.isascii() or not value.isdecimal():
+            raise ValueError('invalid native telemetry field')
+        result[key]=int(value)
+    return result
+
+def accounting(cid,native=False):
+    if native:
+        fields=native_fields(cid,'memory')
+        events={k.removeprefix('event.'):fields.pop(k) for k in list(fields) if k.startswith('event.')}
+        if set(fields)!=set(('peak_bytes','current_bytes','limit_bytes','swap_limit_bytes')) or not {'oom','oom_kill'}<=events.keys():
+            raise ValueError('incomplete native memory telemetry')
+        return dict(fields,events=events)
     def read(name):return docker('exec',cid,'cat','/sys/fs/cgroup/'+name)
     return {'peak_bytes':int(read('memory.peak')),
             'current_bytes':int(read('memory.current')),
@@ -32,7 +48,12 @@ def accounting(cid):
             'swap_limit_bytes':int(read('memory.swap.max')),
             'events':{k:int(v) for k,v in (line.split() for line in read('memory.events').splitlines())}}
 
-def disk_accounting(cid):
+def disk_accounting(cid,native=False):
+    if native:
+        fields=native_fields(cid,'disk')
+        if set(fields)!=set(('file_length_bytes','allocated_file_bytes','filesystem_available_bytes')):
+            raise ValueError('incomplete native disk telemetry')
+        return fields
     # st_size is apparent file length; st_blocks counts allocated blocks.
     # Neither measures cumulative device writes or flash write amplification.
     size,blocks,block_bytes=map(int,docker('exec',cid,'stat','-c','%s %b %B','/data/rustcache.redb').split())
@@ -95,7 +116,7 @@ def run(args):
         # Optional accounting; devices may represent virtual/layered storage.
         # Never interpret these counters as NAND write amplification.
         try:
-            raw=docker('exec',cid,'cat','/sys/fs/cgroup/io.stat')
+            raw=(docker('exec',cid,'rustcache','--runtime-probe','io') if fmt=='v2' else docker('exec',cid,'cat','/sys/fs/cgroup/io.stat'))
             return {parts[0]:{k:int(v) for k,v in (field.split('=',1) for field in parts[1:])}
                     for parts in (line.split() for line in raw.splitlines()) if parts}
         except (subprocess.CalledProcessError,ValueError,OSError):
@@ -163,14 +184,14 @@ def run(args):
         host=inspect(cid)['HostConfig']
         assert host['Memory']==memory*MIB and host['MemorySwap']==memory*MIB
         # Refuse unsafe low disk headroom; no writes outside disposable volume.
-        report['disk_initial']=disk_accounting(cid)
+        report['disk_initial']=disk_accounting(cid,native=fmt=='v2')
         # BB15 observed apparent file length ~4x payload. A conservative 5x
         # provisioning floor is a test policy, not a redb allocation guarantee.
         required=(dataset*5+256)*MIB
         report['required_free_bytes']=required;save()
         if report['disk_initial']['filesystem_available_bytes']<required:
             raise RuntimeError('insufficient isolated volume free space for database and recovery')
-        report['initial']=accounting(cid);save()
+        report['initial']=accounting(cid,native=fmt=='v2');save()
         check_accounting(report['initial'],memory*MIB,tolerance)
         report['io_before_write']=io_snapshot();save()
         start=time.monotonic()
@@ -185,7 +206,7 @@ def run(args):
                 assert reply==b'OK',(i,reply)
                 report['acknowledged_records']=i+1
                 if (i+1)%256==0:
-                    sample=accounting(cid)
+                    sample=accounting(cid,native=fmt=='v2')
                     report['write_checkpoints'].append({'records':i+1,'elapsed_seconds':time.monotonic()-start,'memory':sample})
                     save();check_accounting(sample,memory*MIB,tolerance)
             info=verify_budget(c)
@@ -200,17 +221,17 @@ def run(args):
         report['write_latency']=latency_summary(write_lat)
         del write_lat
         report['io_after_write']=io_snapshot()
-        report['disk_after_write']=disk_accounting(cid)
+        report['disk_after_write']=disk_accounting(cid,native=fmt=='v2')
         report['disk_after_write']['file_length_to_logical_ratio']=report['disk_after_write']['file_length_bytes']/report['logical_bytes']
         report['disk_after_write']['allocated_to_logical_ratio']=report['disk_after_write']['allocated_file_bytes']/report['logical_bytes']
         report['acknowledged_records']=dataset
-        report['before_restart']=accounting(cid);save()
+        report['before_restart']=accounting(cid,native=fmt=='v2');save()
         check_accounting(report['before_restart'],memory*MIB,tolerance)
         stop()
         docker('start',cid);port=wait_ready(cid)
         assert inspect(cid)['Image']==image_id,'unexpected restarted image'
         with connect(port) as c:verify_before=verify_budget(c)
-        report['restart_initial']=accounting(cid);save()
+        report['restart_initial']=accounting(cid,native=fmt=='v2');save()
         check_accounting(report['restart_initial'],memory*MIB,tolerance)
         report['io_before_verify']=io_snapshot();save()
         start=time.monotonic()
@@ -228,7 +249,7 @@ def run(args):
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.clients) as pool:
             for lat in pool.map(verify,range(args.clients)):
                 report['verified_records']+=len(lat);read_lat.extend(lat)
-                sample=accounting(cid)
+                sample=accounting(cid,native=fmt=='v2')
                 report['read_checkpoints'].append({'records':report['verified_records'],'memory':sample})
                 save();check_accounting(sample,memory*MIB,tolerance)
         report['read_latency']=latency_summary(read_lat)
@@ -241,8 +262,8 @@ def run(args):
         assert report['verified_records']==dataset
         report['verify_seconds']=time.monotonic()-start
         report['io_after_verify']=io_snapshot()
-        report['disk_after_restart']=disk_accounting(cid)
-        report['after_restart']=accounting(cid);save()
+        report['disk_after_restart']=disk_accounting(cid,native=fmt=='v2')
+        report['after_restart']=accounting(cid,native=fmt=='v2');save()
         check_accounting(report['after_restart'],memory*MIB,tolerance)
         stop()
         offline_verify()

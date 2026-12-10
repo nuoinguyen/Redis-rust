@@ -371,6 +371,7 @@ name = "rustcache-server"
 version = "0.1.8"
 dependencies = [
  "anyhow",
+ "libc",
  "rustcache-config",
  "rustcache-core",
  "rustcache-disk",

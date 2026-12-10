@@ -20,5 +20,8 @@ rustcache-memory.workspace = true
 rustcache-expiration.workspace = true
 rustcache-metrics.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
+
 [features]
-experimental-v2 = ["rustcache-disk/experimental-v2", "rustcache-hybrid/experimental-v2"]
+experimental-v2 = ["rustcache-disk/experimental-v2", "rustcache-hybrid/experimental-v2", "dep:libc"]
