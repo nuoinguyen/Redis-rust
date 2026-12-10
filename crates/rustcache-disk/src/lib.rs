@@ -134,8 +134,8 @@ fn mutate_borrowed<'a>(quota:u64,tx:&WriteTransaction,changes:impl IntoIterator<
             if unchanged {continue;}
             let new_expiry=new.and_then(|e|e.expires_ms);
             if old_expiry!=new_expiry {
-                if let Some(ts)=old_expiry {let ik=expiry_key(ts,k);index.remove(ik)?;}
-                if let Some(ts)=new_expiry {let ik=expiry_key(ts,k);index.insert(ik,0u8)?;}
+                if let Some(ts)=old_expiry {let ik=expiry_key(ts,k);index.remove(ik.as_slice())?;}
+                if let Some(ts)=new_expiry {let ik=expiry_key(ts,k);index.insert(ik.as_slice(),0u8)?;}
             }
             if let Some(e)=new {
                 // Write the existing v1 encoding directly into redb's reserved
