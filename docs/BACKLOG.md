@@ -118,3 +118,7 @@ BB18 follow-up: enforce dispatch-scope argument lifetime and test cancellation o
 ## BB19 increment
 
 Configurable absolute response deadline, response timeout metric, explicit receive/argument lifetime cleanup, and bounded mixed workload + drained SIGKILL recovery CI gate. Long soak, in-flight crash/power loss, 20 GiB/2 GiB and NVMe remain open. BB18 cancellation regression unit/smoke and release build passed before this change; full CI requires separate evidence.
+
+## BB20 increment
+
+Disk transaction error latch enforced inside adapter, deterministic subprocess SIGKILL at staged-before-commit and committed-before-ack boundaries, verification of exact payloads, TTL index and logical quota, explicit CI evidence. BB19 full CI passed (13698 mixed operations, 77/77 records, zero OOM). Power loss and kill inside redb commit remain unverified; full-scale/NVMe and 30-minute soak remain open.

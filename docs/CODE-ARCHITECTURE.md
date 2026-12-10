@@ -145,3 +145,7 @@ Config computes optional total planning envelope and active slot count. Network 
 ## BB19 slow consumer boundary
 
 Network uses a configurable whole-response deadline, closes a partially written stream on expiry and records response_timeouts. Read/idle timeout remains independent. Request receive allocation is declared after its lease to ensure reverse drop ordering; blocking command drops transient args before its lease. Group queue ownership unchanged. A response timeout does not roll back a committed mutation. No storage format or dependency changes.
+
+## BB20 transaction failure boundary
+
+DiskTransaction marks itself failed before each operation and clears the latch only on successful return. Stage::QuotaRejected is a non-mutating success outcome; any other operation error or unwinding panic leaves the latch set. Commit refuses poisoned transactions; dropping aborts staged state. No change to redb durability or disk format. Test-only subprocess fixtures stop at fully staged/uncommitted and fully committed/pre-ack boundaries; production server has no crash trigger. Exact values, quota and expiry index checked after actual SIGKILL.

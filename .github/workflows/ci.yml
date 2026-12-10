@@ -11,6 +11,8 @@ jobs:
       - run: cargo metadata --no-deps --format-version 1
       - run: cargo metadata --locked --format-version 1
       - run: cargo test --locked --workspace
+      - name: Controlled transaction crash boundary evidence
+        run: cargo test --locked -p rustcache-disk --test crash_boundary -- --nocapture
       - run: cargo build --locked
       - run: python3 -m compileall -q tests benches
       - run: python3 tests/smoke.py

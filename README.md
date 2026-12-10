@@ -118,3 +118,7 @@ Optional sampled pressure now suppresses L1 promotion/publication and sweeps exp
 ## BB19 sustained workload and response deadline
 
 `RUSTCACHE_RESPONSE_TIMEOUT_MS` (100–120000, default 30000) bounds full response transmission; timeout closes the stream and increments response_timeouts. Clients must not blindly retry writes after lost responses. CI mixed workload uses four workers, 1 MiB values, adaptive grouped 64 KiB writes, MSET/MGET, TTL, shared INCR and 256 MiB cgroup. It verifies all final acknowledged state after a drained SIGKILL, not during an in-flight commit or power loss. See docs/BIG-BATCH-19.md.
+
+## BB20 crash boundaries
+
+Storage adapter refuses commit after a failed transaction operation, even if a caller catches the error. CI uses test-only child processes to stage multiple changes, kill before commit or after commit before acknowledgement, reopen redb and verify exact values, TTL index and quota. These are controlled transaction boundaries, not power-loss or a deterministic kill inside redb's commit implementation. See docs/BIG-BATCH-20.md.

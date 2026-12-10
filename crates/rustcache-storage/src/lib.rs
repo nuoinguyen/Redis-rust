@@ -50,7 +50,9 @@ impl Projection {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Integrity {pub entries:u64,pub ttl_entries:u64,pub logical_bytes:u64}
 /// Quota rejection stages no changes. All other errors require aborting the
-/// entire transaction; no caller may commit a partially failed request.
+/// entire transaction; implementations must reject commit after an operation
+/// error, even if a caller accidentally catches the error. QuotaRejected is
+/// not an error and permits further staging.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Stage {Applied,QuotaRejected}
 /// One write snapshot. Dropping without commit aborts. Commit consumes self;

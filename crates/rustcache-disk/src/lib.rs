@@ -1,5 +1,5 @@
 use anyhow::{anyhow,bail,Result};
-use std::collections::BTreeMap;
+use std::{cell::Cell,collections::BTreeMap};
 use redb::{Database,ReadableTable,TableDefinition,WriteTransaction};
 use rustcache_storage::{Backend,Entry,EntryMeta,ExpiryCandidate,Integrity,Mutations,Projection,Stage,Transaction};
 use rustcache_expiration::expiry_key;
@@ -223,13 +223,30 @@ fn project<'a>(tx:&WriteTransaction,changes:impl IntoIterator<Item=(&'a [u8],Opt
 }
 /// Opaque redb adapter: table handles and encoded values never escape.
 pub struct Disk { db:Database }
-pub struct DiskTransaction { tx:WriteTransaction }
+pub struct DiskTransaction { tx:WriteTransaction, failed:Cell<bool> }
+impl DiskTransaction {
+    fn ensure_usable(&self)->Result<()> {
+        if self.failed.get(){bail!("transaction aborted by previous operation failure");}
+        Ok(())
+    }
+    // A non-quota error may occur after partial staging. Latch failure inside
+    // the adapter, so even a caller that mistakenly catches it cannot commit.
+    fn checked<T>(&self,op:impl FnOnce()->Result<T>)->Result<T>{
+        self.ensure_usable()?;
+        // Mark failed before entering the operation so a caught panic cannot
+        // turn a partially executed mutation into a committable transaction.
+        self.failed.set(true);
+        let result=op();
+        if result.is_ok(){self.failed.set(false);}
+        result
+    }
+}
 impl Disk {
     pub fn open(path:&str,page_cache:usize)->Result<Self>{Ok(Self{db:open(path,page_cache)?})}
 }
 impl Backend for Disk {
     type Tx=DiskTransaction;
-    fn begin(&self)->Result<Self::Tx>{Ok(DiskTransaction{tx:self.db.begin_write()?})}
+    fn begin(&self)->Result<Self::Tx>{Ok(DiskTransaction{tx:self.db.begin_write()?,failed:Cell::new(false)})}
     fn read(&self,key:&[u8])->Result<Option<Entry>>{read_entry(&self.db,key)}
     fn logical_bytes(&self)->Result<u64>{logical_bytes(&self.db)}
     fn verify(&self)->Result<Integrity>{verify_schema(&self.db)}
@@ -260,16 +277,17 @@ impl Backend for Disk {
 }
 impl Transaction for DiskTransaction {
     fn project(&self,changes:&Mutations)->Result<Projection> {
-        project(&self.tx,changes.iter().map(|(k,v)|(k.as_slice(),v.as_ref())))
+        self.checked(||project(&self.tx,changes.iter().map(|(k,v)|(k.as_slice(),v.as_ref()))))
     }
     fn project_entry(&self,key:&[u8],entry:&Entry)->Result<Projection>{
-        project(&self.tx,[(key,Some(entry))])
+        self.checked(||project(&self.tx,[(key,Some(entry))]))
     }
     fn visit_window(&self,cursor:Option<&[u8]>,limit:usize,mut visit:impl FnMut(&[u8],EntryMeta)->Result<()>)->Result<(Option<Vec<u8>>,usize)>{
-        visit_eviction_window(&self.tx,cursor,limit,|k,v|visit(k,metadata(k,v)?))
+        self.checked(||visit_eviction_window(&self.tx,cursor,limit,|k,v|visit(k,metadata(k,v)?)))
     }
-    fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>{mutate(quota,&self.tx,changes)}
+    fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>{self.checked(||mutate(quota,&self.tx,changes))}
     fn prune_expired(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
+        self.checked(||{
         let mut changes=BTreeMap::new();let mut dirty=false;
         {
             let table=self.tx.open_table(TABLE)?;
@@ -289,13 +307,43 @@ impl Transaction for DiskTransaction {
             dirty=true;
         }
         Ok((changes.into_keys().collect(),dirty))
+        })
     }
-    fn commit(self)->Result<()>{self.tx.commit()?;Ok(())}
+    fn commit(self)->Result<()>{self.ensure_usable()?;self.tx.commit()?;Ok(())}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_stage_cannot_commit_preceding_or_partial_mutations()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-poison-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let db=Disk::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024)?;
+            let entry=Entry::decode(b"\0\0\0\0\0\0\0\0value")?;
+            let put=BTreeMap::from([(b"key".to_vec(),Some(entry))]);
+            let tx=db.begin()?;
+            assert_eq!(tx.stage(1,&put)?,Stage::QuotaRejected);
+            assert_eq!(tx.stage(1024,&put)?,Stage::Applied);
+            // Inject inconsistent metadata in the uncommitted transaction.
+            {let mut meta=tx.tx.open_table(META)?;meta.insert(USED,0)?;}
+            let del=BTreeMap::from([(b"key".to_vec(),None)]);
+            assert!(tx.stage(1024,&del).is_err());
+            assert!(tx.stage(1024,&put).is_err());
+            assert!(tx.commit().is_err());
+            assert!(db.read(b"key")?.is_none());
+            assert_eq!(db.verify()?.logical_bytes,0);
+            let tx=db.begin()?;assert_eq!(tx.stage(1024,&put)?,Stage::Applied);
+            // Visitor failures also poison the transaction.
+            assert!(tx.visit_window(None,1,|_,_|bail!("injected visitor failure")).is_err());
+            assert!(tx.commit().is_err());
+            assert!(db.read(b"key")?.is_none());
+            let tx=db.begin()?;assert_eq!(tx.stage(1024,&put)?,Stage::Applied);tx.commit()?;
+            assert_eq!(db.verify()?.entries,1);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
     #[test]
     fn identical_writes_and_ttl_index_transitions()->Result<()> {
         let path=std::env::temp_dir().join(format!("rustcache-identical-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
