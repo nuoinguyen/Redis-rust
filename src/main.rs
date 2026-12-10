@@ -4,6 +4,7 @@ mod storage;
 mod metrics;
 mod pressure;
 mod frequency;
+mod group;
 
 use anyhow::{bail, Context, Result};
 use bytes::BytesMut;
@@ -31,7 +32,7 @@ async fn shutdown_signal() {
 fn setting<T: std::str::FromStr>(name: &str, fallback: &str) -> Result<T> {
     env::var(name).unwrap_or_else(|_| fallback.to_owned()).parse().map_err(|_| anyhow::anyhow!("invalid {name}"))
 }
-async fn connection(mut socket: TcpStream, store: Arc<storage::Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration) -> Result<()> {
+async fn connection(mut socket: TcpStream, store: Arc<storage::Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration, group:Option<group::Group>) -> Result<()> {
     socket.set_nodelay(true)?;
     let mut buffer = BytesMut::with_capacity(8192);
     let mut input = [0u8; 8192];
@@ -75,6 +76,8 @@ async fn connection(mut socket: TcpStream, store: Arc<storage::Store>, work: Arc
             }
         } else if store.pressure.rejects(if cmd==b"PING" && args.len()>1 && args[1].len()>4096 {b"ECHO"} else {cmd.as_slice()}) {
             Reply::Error("BUSY memory pressure; retry later".into())
+        } else if group.as_ref().is_some_and(|_|group::Group::eligible(&args)) {
+            group.as_ref().expect("group enabled").submit(args).await
         } else {
             match work.clone().try_acquire_owned() {
                 Ok(permit) => { let store=store.clone(); tokio::task::spawn_blocking(move || { let _permit=permit; command::execute(&store,&args) }).await? }
@@ -136,7 +139,10 @@ async fn main() -> Result<()> {
     if lfu {storage.frequency=Some(frequency::Frequency::new());}
     storage.pressure=pressure::Pressure::new(source,high,low)?;
     storage.pressure.sample().context("initial memory sample")?;
+    let group_us:u64=setting("RUSTCACHE_GROUP_COMMIT_US","0")?;
+    if group_us>10000 || (group_us>0 && (eviction || physical_mb!=0)) {bail!("group commit requires 1–10000 us, noeviction and disabled physical high-water");}
     let store=Arc::new(storage);
+    let (group,group_task)=if group_us>0 {let (g,t)=group::Group::start(store.clone(),Duration::from_micros(group_us));(Some(g),Some(t))}else{(None,None)};
     let pressure_task=if store.pressure.enabled(){
         let store=store.clone();
         Some(tokio::spawn(async move{
@@ -173,8 +179,8 @@ async fn main() -> Result<()> {
             result=listener.accept()=>{
                 let (socket,_)=result?;
                 if let Ok(slot)=slots.clone().try_acquire_owned(){
-                    let (store,work,password)=(store.clone(),work.clone(),password.clone());
-                    clients.spawn(async move {let _slot=slot; if let Err(e)=connection(socket,store,work,password,frame_timeout).await {eprintln!("connection closed: {e}");}});
+                    let (store,work,password,group)=(store.clone(),work.clone(),password.clone(),group.clone());
+                    clients.spawn(async move {let _slot=slot; if let Err(e)=connection(socket,store,work,password,frame_timeout,group).await {eprintln!("connection closed: {e}");}});
                 }
             }
             _=clients.join_next(), if !clients.is_empty()=>{},
@@ -187,5 +193,8 @@ async fn main() -> Result<()> {
     let _ = cleaner.await;
     drop(listener);
     if timeout(Duration::from_secs(5),async {while clients.join_next().await.is_some() {}}).await.is_err() {clients.abort_all(); while clients.join_next().await.is_some() {}}
+    // Closing the last sender drains admitted writes before exiting.
+    drop(group);
+    if let Some(task)=group_task {task.await?;}
     Ok(())
 }

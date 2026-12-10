@@ -33,7 +33,7 @@ impl Entry {
 pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64 }
 fn expiry_key(ts: u64, key: &[u8]) -> Vec<u8> { let mut b=ts.to_be_bytes().to_vec(); b.extend_from_slice(key); b }
 #[derive(Default)]
-struct Metrics { hits: AtomicU64, misses: AtomicU64, expired: AtomicU64, rejected: AtomicU64, evicted: AtomicU64, physical_rejected: AtomicU64, writer_acquires: AtomicU64, writer_wait_ns: AtomicU64, writer_wait_max_ns: AtomicU64, commit_attempts: AtomicU64, commit_errors: AtomicU64, commit_ns: AtomicU64, commit_max_ns: AtomicU64 }
+struct Metrics { hits: AtomicU64, misses: AtomicU64, expired: AtomicU64, rejected: AtomicU64, evicted: AtomicU64, physical_rejected: AtomicU64, writer_acquires: AtomicU64, writer_wait_ns: AtomicU64, writer_wait_max_ns: AtomicU64, commit_attempts: AtomicU64, commit_errors: AtomicU64, commit_ns: AtomicU64, commit_max_ns: AtomicU64, group_commits: AtomicU64, group_writes: AtomicU64, group_rejections: AtomicU64 }
 pub struct Store {
     db: Database,
     cache: Option<Cache<Vec<u8>, Arc<Entry>>>,
@@ -288,6 +288,56 @@ impl Store {
         }
         Ok(result)
     }
+    // Only unconditional SET without options is eligible. A shared transaction
+    // observes requests in queue order. Quota rejection is decided before
+    // mutating the request; unexpected storage errors abort the whole group.
+    pub(crate) fn group_set(&self, requests:&[(Vec<u8>,Bytes)]) -> Result<Vec<bool>> {
+        if self.eviction || self.physical_high_water!=0 {bail!("group commit incompatible with eviction or physical guard");}
+        if requests.is_empty() || requests.len()>64 {bail!("invalid group size");}
+        if requests.iter().any(|(k,v)|k.len()>4096 || v.len()>256*1024) {bail!("invalid grouped SET size");}
+        let _guards=self.lock_keys(requests.iter().map(|(k,_)|k.as_slice()))?;
+        let _writer=self.lock_writer()?;
+        self.ensure_healthy()?;
+        let tx=self.db.begin_write()?;
+        let mut results=Vec::with_capacity(requests.len());
+        let mut publish=BTreeMap::new();
+        let mut accepted=0u64;
+        for (key,value) in requests {
+            let entry=Entry{value:value.clone(),expires_ms:None};
+            let fits={
+                let table=tx.open_table(TABLE)?;
+                let meta=tx.open_table(META)?;
+                let before=meta.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
+                let old=table.get(key.as_slice())?;
+                let old_size=if let Some(raw)=old {Entry::expiry(raw.value())?;(key.len()+raw.value().len()) as u64}else{0};
+                let after=before.checked_sub(old_size).and_then(|n|n.checked_add(entry.size(key))).ok_or_else(||anyhow!("quota accounting overflow"))?;
+                after<=self.quota || after<=before
+            };
+            if !fits {
+                self.metrics.rejected.fetch_add(1,Ordering::Relaxed);
+                self.metrics.group_rejections.fetch_add(1,Ordering::Relaxed);
+                results.push(false);
+                continue;
+            }
+            // mutate updates entries, expiry and quota together; a later request
+            // reads those uncommitted changes from this same transaction.
+            let change=BTreeMap::from([(key.clone(),Some(entry.clone()))]);
+            self.mutate(&tx,&change)?;
+            publish.insert(key.clone(),entry);
+            accepted+=1;
+            results.push(true);
+        }
+        if accepted>0 {
+            self.commit_measured(tx)?;
+            // Hold every affected shard until the final value is published.
+            if let Some(cache)=&self.cache {
+                for (key,entry) in publish {cache.insert(key,Arc::new(entry));}
+            }
+            self.metrics.group_commits.fetch_add(1,Ordering::Relaxed);
+            self.metrics.group_writes.fetch_add(accepted,Ordering::Relaxed);
+        }
+        Ok(results)
+    }
     pub fn mset(&self, pairs:&[Vec<u8>]) -> Result<()> {
         if pairs.is_empty() || pairs.len()%2!=0 {bail!("invalid key/value pairs");}
         let _guards=self.lock_for_mutation(pairs.chunks_exact(2).map(|p|p[0].as_slice()))?;
@@ -373,6 +423,7 @@ impl Store {
             ("lfu_tracking_bytes","gauge",""),
             ("writer_acquires","counter","_total"),("writer_wait_ns","counter","_total"),("writer_wait_max_ns","gauge",""),
             ("commit_attempts","counter","_total"),("commit_errors","counter","_total"),("commit_ns","counter","_total"),("commit_max_ns","gauge",""),
+            ("group_commits","counter","_total"),("group_writes","counter","_total"),("group_rejections","counter","_total"),
         ] {
             let prefix=format!("{key}:");
             if let Some(value)=info.lines().find_map(|line| line.strip_prefix(&prefix)) {
@@ -394,7 +445,8 @@ impl Store {
         for (name,counter) in [
             ("writer_acquires",&self.metrics.writer_acquires),("writer_wait_ns",&self.metrics.writer_wait_ns),
             ("writer_wait_max_ns",&self.metrics.writer_wait_max_ns),("commit_attempts",&self.metrics.commit_attempts),
-            ("commit_errors",&self.metrics.commit_errors),("commit_ns",&self.metrics.commit_ns),("commit_max_ns",&self.metrics.commit_max_ns)
+            ("commit_errors",&self.metrics.commit_errors),("commit_ns",&self.metrics.commit_ns),("commit_max_ns",&self.metrics.commit_max_ns),
+            ("group_commits",&self.metrics.group_commits),("group_writes",&self.metrics.group_writes),("group_rejections",&self.metrics.group_rejections)
         ] {output.push_str(&format!("{name}:{}\r\n",counter.load(Ordering::Relaxed)));}
         Ok(output.into_bytes())
     }
@@ -457,6 +509,25 @@ pub fn maintenance(path:&str,compact:bool)->Result<()> {
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+    #[test]
+    fn group_quota_rejection_and_duplicate_keys() -> Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-group-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()> {
+            let store=Store::open(path.to_str().ok_or_else(||anyhow!("bad path"))?,8*1024*1024,1024*1024,32,0,false)?;
+            store.apply(b"a",|_,now|Ok(Change::Put(Entry{value:Bytes::from_static(b"old"),expires_ms:Some(now+60000)},())))?;
+            let writes=vec![(b"a".to_vec(),Bytes::from_static(b"new")),(b"b".to_vec(),Bytes::from(vec![0;30])),
+                (b"a".to_vec(),Bytes::from_static(b"last")),(b"c".to_vec(),Bytes::from_static(b"x"))];
+            assert_eq!(store.group_set(&writes)?,vec![true,false,true,true]);
+            assert_eq!(store.inspect(b"a",|e,_|Ok(e.map(|e|(e.value.clone(),e.expires_ms))))?,Some((Bytes::from_static(b"last"),None)));
+            assert_eq!(store.inspect(b"b",|e,_|Ok(e.is_none()))?,true);
+            assert_eq!(verify_schema(&store.db)?.logical_bytes,23);
+            assert_eq!(store.metrics.group_commits.load(Ordering::Relaxed),1);
+            assert_eq!(store.metrics.group_writes.load(Ordering::Relaxed),3);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);
+        result
+    }
     #[test]
     fn detects_stale_index_and_quota_and_cleanup_preserves_live_value() -> Result<()> {
         let path=std::env::temp_dir().join(format!("rustcache-integrity-{}-{}.redb",std::process::id(),now_ms()));

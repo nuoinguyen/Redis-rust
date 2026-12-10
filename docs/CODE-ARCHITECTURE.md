@@ -97,3 +97,7 @@ pressure.rs samples an operator-configured memory.current-like file, keeps atomi
 ## v0.1.6 contract delta
 
 Entry.value is immutable Bytes (on-disk format unchanged). SharedBulk owns a reference-counted payload so GET/MGET release shard locks without a per-reply payload clone; final wire encode copies bytes. MSET takes alternating parsed key/value buffers by reference. frequency.rs implements fixed-size approximate LFU with periodic aging; optional eviction preserves transaction and lock invariants. Candidate scan remains bounded and storage-order biased.
+
+## v0.1.7 contract delta
+
+Optional group.rs scheduler owns a bounded mpsc queue and oneshot response per request. Only unconditional small SET is eligible, noeviction with physical guard disabled. Store::group_set obtains ordered affected shards and writer gate, evaluates quota per request against uncommitted sequential state, commits once, then publishes final L1 values before responding. Unexpected storage errors abort the transaction; ambiguous commit is fail-closed. Other commands preserve existing contracts. Queue window is a collection bound, not end-to-end latency guarantee. Shutdown drains admitted group writes.

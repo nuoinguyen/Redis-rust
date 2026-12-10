@@ -269,10 +269,45 @@ def lfu_test(path):
     finally:p.kill();p.wait()
     print('bounded approximate LFU: PASS')
 
+def group_commit_test(path):
+    opts={'RUSTCACHE_GROUP_COMMIT_US':'5000'}
+    p,port=start(path,'hybrid',2,opts)
+    try:
+        def writer(n):
+            with Client(port) as c:
+                assert c.cmd('AUTH','test-only')==b'OK'
+                for i in range(12):
+                    key=f'group:{n}:{i}'
+                    assert c.cmd('SET',key,'value')==b'OK'
+                    assert c.cmd('GET',key)==b'value'
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(writer,range(8)))
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            info=dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
+            assert int(info[b'group_writes'])==96
+            assert 0<int(info[b'group_commits'])<=96
+            assert c.cmd('SET','condition','x','NX')==b'OK'
+            assert c.cmd('SET','condition','y','NX') is None
+            assert c.cmd('MSET','a','1','b','2')==b'OK'
+            assert c.cmd('MGET','a','b')==[b'1',b'2']
+        p.terminate();assert p.wait(timeout=30)==0
+    finally:
+        if p.poll() is None:p.kill();p.wait()
+    p,port=start(path,'disk',2,opts)
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            for n in range(8):
+                for i in range(12):assert c.cmd('GET',f'group:{n}:{i}')==b'value'
+    finally:p.kill();p.wait()
+    print('group commit concurrency and restart: PASS')
+
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as temp:
         for mode in ('disk','hybrid'):run(pathlib.Path(temp)/f'{mode}.redb',mode)
         quota_test(pathlib.Path(temp)/'quota.redb')
+        group_commit_test(pathlib.Path(temp)/'group.redb')
         eviction_test(pathlib.Path(temp)/'eviction.redb')
         lfu_test(pathlib.Path(temp)/'lfu.redb')
         metrics_test(pathlib.Path(temp)/'metrics.redb')
