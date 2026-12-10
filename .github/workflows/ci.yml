@@ -11,6 +11,8 @@ jobs:
       - run: cargo metadata --no-deps --format-version 1
       - run: cargo metadata --locked --format-version 1
       - run: cargo test --locked --workspace
+      - name: Experimental storage layout allocation probe
+        run: cargo test --locked -p rustcache-disk --test allocation_layout_probe -- --nocapture
       - name: Controlled transaction crash boundary evidence
         run: cargo test --locked -p rustcache-disk --test crash_boundary -- --nocapture
       - run: cargo build --locked

@@ -1,7 +1,7 @@
 """Audit the runtime OS packages of one freshly built exact-candidate image.
 No production image deployment, advisory ignores or automatic approval.
 """
-import argparse,datetime,hashlib,json,os,pathlib,re,subprocess,tempfile,uuid
+import argparse,datetime,hashlib,json,os,pathlib,re,subprocess,tarfile,tempfile,uuid
 VERSION='0.76.2'
 SEVERITIES=('UNKNOWN','LOW','MEDIUM','HIGH','CRITICAL')
 def require(ok,msg):
@@ -13,10 +13,36 @@ def digest(path):
     with path.open('rb') as src:
         while block:=src.read(1024*1024):h.update(block)
     return h.hexdigest()
-def validate_scan(raw,image_id):
+def archive_identity(path,image,sha):
+    # Docker's runtime ID and the config digest need not be identical
+    # across image stores. Bind the actual saved config to the inspected
+    # ordered filesystem layers, user and candidate label.
+    with tarfile.open(path,'r:*') as tar:
+        def member(name):
+            item=tar.getmember(name)
+            require(item.isfile() and item.size<=16*1024*1024,'invalid archive metadata')
+            with tar.extractfile(item) as src:return src.read()
+        manifest=json.loads(member('manifest.json'))
+        require(isinstance(manifest,list) and len(manifest)==1,'archive must contain one image')
+        raw=member(manifest[0]['Config'])
+        config=json.loads(raw)
+        diff=config['rootfs']['diff_ids']
+        require(isinstance(diff,list) and bool(diff) and diff==image['RootFS']['Layers'],'archive layers mismatch')
+        require(len(manifest[0]['Layers'])==len(diff),'archive layer count mismatch')
+        require(config['config']['Labels']['org.opencontainers.image.revision']==sha,'archive candidate mismatch')
+        require(config['config']['User']=='10001','archive user mismatch')
+        require(config['os']==image['Os'] and config['architecture']==image['Architecture'],'archive platform mismatch')
+    return {'config_id':'sha256:'+hashlib.sha256(raw).hexdigest(),'diff_ids':diff}
+def validate_scan(raw,image_id,archive=None):
     require(raw['SchemaVersion']==2,'unsupported scan schema')
     require(raw['ArtifactType']=='container_image','not container image report')
-    meta=raw['Metadata'];require(meta['ImageID']==image_id,'scanned image ID mismatch')
+    meta=raw['Metadata']
+    scanned=meta['ImageID']
+    accepted={image_id} if archive is None else {image_id,archive['config_id']}
+    require(scanned in accepted,'scanned image ID mismatch: '+str(scanned))
+    if archive is not None:
+        require(meta['DiffIDs']==archive['diff_ids'],'scanned image layers mismatch')
+        require(meta['ImageConfig']['rootfs']['diff_ids']==archive['diff_ids'],'scanned config layers mismatch')
     require(meta['OS']['Family']=='debian','unexpected or missing runtime OS')
     require(meta['OS'].get('EOSL',False) is False,'end-of-support OS')
     results=raw['Results'];require(isinstance(results,list),'invalid results')
@@ -75,6 +101,7 @@ def run(candidate,sha,scanner,output):
             report.update(image_id=image_id,os=image['Os'],architecture=image['Architecture'])
             subprocess.run(['docker','save','-o',str(archive),image_id],check=True,timeout=120)
             report['image_archive_sha256']=digest(archive)
+            report['archive_identity']=archive_identity(archive,image,sha)
             prefix=[str(scanner),'--cache-dir',str(cache),'image']
             with (output/'scan.stderr.log').open('wb') as err:
                 subprocess.run(prefix+['--download-db-only'],cwd=root,env=env,stdout=err,stderr=subprocess.STDOUT,check=True,timeout=300)
@@ -91,7 +118,9 @@ def run(candidate,sha,scanner,output):
             require(digest(archive)==report['image_archive_sha256'],'image archive changed')
             require(digest(candidate/'Cargo.lock')==report['lock_sha256'],'lock changed')
             report['scan_sha256']=digest(output/'scan.json')
-            report.update(validate_scan(json.loads((output/'scan.json').read_bytes()),image_id))
+            raw=json.loads((output/'scan.json').read_bytes())
+            report['scanned_image_id']=raw.get('Metadata',{}).get('ImageID')
+            report.update(validate_scan(raw,image_id,report['archive_identity']))
             report['complete']=True
     except Exception as exc:
         report.update(status='ERROR',complete=False,error=str(exc))

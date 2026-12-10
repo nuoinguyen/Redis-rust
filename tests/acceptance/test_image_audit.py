@@ -1,5 +1,5 @@
-import copy,datetime,unittest
-from image_audit import validate_scan,validate_db
+import copy,datetime,hashlib,io,json,pathlib,tarfile,tempfile,unittest
+from image_audit import validate_scan,validate_db,archive_identity
 class ImageAuditTests(unittest.TestCase):
     def test_scan(self):
         image='sha256:'+'a'*64
@@ -12,6 +12,26 @@ class ImageAuditTests(unittest.TestCase):
                        lambda y:y['Results'][0].update(Packages=[]),lambda y:y['Metadata']['OS'].update(EOSL=True)):
             y=copy.deepcopy(x);change(y)
             with self.assertRaises(ValueError):validate_scan(y,image)
+    def test_archive_config_identity(self):
+        sha='a'*40;layer='sha256:'+'b'*64;image_id='sha256:'+'c'*64
+        config={'rootfs':{'diff_ids':[layer]},'config':{'User':'10001','Labels':{'org.opencontainers.image.revision':sha}},
+                'os':'linux','architecture':'amd64'}
+        raw=json.dumps(config).encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            path=pathlib.Path(tmp)/'image.tar'
+            with tarfile.open(path,'w') as tar:
+                for name,data in [('manifest.json',json.dumps([{'Config':'config.json','Layers':['layer.tar']}]).encode()),('config.json',raw)]:
+                    item=tarfile.TarInfo(name);item.size=len(data);tar.addfile(item,io.BytesIO(data))
+            image={'RootFS':{'Layers':[layer]},'Os':'linux','Architecture':'amd64'}
+            archive=archive_identity(path,image,sha)
+            self.assertEqual(archive['config_id'],'sha256:'+hashlib.sha256(raw).hexdigest())
+            x={'SchemaVersion':2,'ArtifactType':'container_image','Metadata':{'ImageID':archive['config_id'],
+                'DiffIDs':[layer],'ImageConfig':config,'OS':{'Family':'debian'}},
+                'Results':[{'Class':'os-pkgs','Packages':[{'Name':'libc6'}]}]}
+            self.assertEqual(validate_scan(x,image_id,archive)['status'],'PASS')
+            x['Metadata']['DiffIDs']=['wrong']
+            with self.assertRaises(ValueError):validate_scan(x,image_id,archive)
+            with self.assertRaises(ValueError):archive_identity(path,image,'b'*40)
     def test_database_freshness(self):
         now=datetime.datetime(2026,12,10,tzinfo=datetime.timezone.utc)
         self.assertEqual(validate_db({'UpdatedAt':now.isoformat()},now),0)
