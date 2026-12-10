@@ -73,6 +73,40 @@ fn update_expiry(db:&Database,chunk:usize,i:usize,expiry:u64,commit:bool)->Resul
     }
     if commit{tx.commit()?;}else{tx.abort()?;} Ok(())
 }
+fn read_value(db:&Database,chunk:usize,i:usize)->Result<Vec<u8>>{
+    let tx=db.begin_read()?;
+    if chunk==0{
+        let t=tx.open_table(V1)?;let v=t.get(key(i).as_slice())?.unwrap();
+        return Ok(v.value()[8..].to_vec());
+    }
+    let h=tx.open_table(HEADER)?;let meta=h.get(key(i).as_slice())?.unwrap();
+    let len=usize::try_from(u64::from_be_bytes(meta.value()[8..].try_into()?))?;
+    ensure!(len==SIZE,"unexpected value size");
+    let t=tx.open_table(CHUNKS)?;let mut out=Vec::with_capacity(len);
+    for j in 0..len.div_ceil(chunk){
+        let v=t.get(chunk_key(i,j).as_slice())?.unwrap();
+        ensure!(v.value().len()==(len-j*chunk).min(chunk),"chunk length mismatch");
+        out.extend_from_slice(v.value());
+    }
+    Ok(out)
+}
+fn read_probe(db:&Database,chunk:usize)->Result<()>{
+    let mut times=Vec::new();
+    // 128 sequential snapshot reads, deterministic cyclic access, payload
+    // reconstruction included; validation/generation outside timed span.
+    for j in 0..128{
+        let i=(j*7)%N;
+        let expected=payload(i,1);
+        let start=Instant::now();
+        let actual=read_value(db,chunk,i)?;
+        times.push(start.elapsed().as_secs_f64()*1000.0);
+        ensure!(actual==expected,"read probe mismatch");
+    }
+    times.sort_by(f64::total_cmp);
+    let mean=times.iter().sum::<f64>()/times.len() as f64;
+    println!("layout_read chunk_bytes={chunk} count=128 mean_ms={mean:.6} p50_ms={:.6} p99_ms={:.6} max_ms={:.6}",times[63],times[126],times[127]);
+    Ok(())
+}
 fn measure(path:&Path,chunk:usize,phase:&str,elapsed:f64)->Result<()>{
     let meta=fs::metadata(path)?;let allocated=meta.blocks()*512;
     let logical=(N*(SIZE+16)) as u64;
@@ -104,5 +138,6 @@ fn compare_single_entry_and_chunked_layout()->Result<()>{
         let db=Database::builder().set_cache_size(8*1024*1024).open(&path)?;
         verify(&db,chunk,1,2)?;
         measure(&path,chunk,"reopen",0.0)?;
+        read_probe(&db,chunk)?;
     } Ok(())
 }
