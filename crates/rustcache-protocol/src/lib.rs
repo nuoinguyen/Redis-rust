@@ -21,32 +21,58 @@ impl Reply {
     pub fn wire_segments(self)->Vec<Bytes>{
         if self.encoded_len()<=8192 {return vec![Bytes::from(self.encode())];}
         let mut segments=Vec::new();
-        self.segment(&mut segments);
+        let mut scratch=Vec::new();
+        self.segment(&mut segments,&mut scratch);
+        Self::flush_segment(&mut segments,&mut scratch);
         segments
     }
-    fn segment(self,out:&mut Vec<Bytes>){
+    fn flush_segment(out:&mut Vec<Bytes>,scratch:&mut Vec<u8>){
+        if !scratch.is_empty(){out.push(Bytes::from(std::mem::take(scratch)));}
+    }
+    fn reserve_segment(out:&mut Vec<Bytes>,scratch:&mut Vec<u8>,additional:usize){
+        if scratch.len().saturating_add(additional)>8192{Self::flush_segment(out,scratch);}
+    }
+    fn segment(self,out:&mut Vec<Bytes>,scratch:&mut Vec<u8>){
         match self {
             Self::Array(items)=>{
-                out.push(Bytes::from(format!("*{}\r\n",items.len())));
-                for item in items {item.segment(out);}
+                Self::reserve_segment(out,scratch,Self::digits(items.len())+3);
+                write!(scratch,"*{}\r\n",items.len()).expect("Vec write cannot fail");
+                for item in items {item.segment(out,scratch);}
             }
-            Self::SharedBulk(v)=>Self::bulk_segments(v,out),
-            Self::Bulk(Some(v))=>Self::bulk_segments(Bytes::from(v),out),
-            other=>out.push(Bytes::from(other.encode())),
+            Self::SharedBulk(v) if v.len().saturating_add(Self::digits(v.len())+5)>8192=>Self::bulk_segments(v,out,scratch),
+            Self::Bulk(Some(v)) if v.len().saturating_add(Self::digits(v.len())+5)>8192=>Self::bulk_segments(Bytes::from(v),out,scratch),
+            other=>{
+                let size=other.encoded_len();
+                if size>8192{
+                    Self::flush_segment(out,scratch);
+                    out.push(Bytes::from(other.encode()));
+                }else{
+                    Self::reserve_segment(out,scratch,size);
+                    other.append(scratch);
+                }
+            }
         }
     }
-    fn bulk_segments(v:Bytes,out:&mut Vec<Bytes>){
-        out.push(Bytes::from(format!("${}\r\n",v.len())));
-        if !v.is_empty(){out.push(v);}
-        out.push(Bytes::from_static(b"\r\n"));
+    fn bulk_segments(v:Bytes,out:&mut Vec<Bytes>,scratch:&mut Vec<u8>){
+        Self::reserve_segment(out,scratch,Self::digits(v.len())+3);
+        write!(scratch,"${}\r\n",v.len()).expect("Vec write cannot fail");
+        Self::flush_segment(out,scratch);
+        out.push(v);
+        scratch.extend_from_slice(b"\r\n");
     }
     fn digits(mut n:usize)->usize {
         let mut count=1;while n>=10 {n/=10;count+=1;}count
     }
+    fn signed_digits(n:i64)->usize{
+        let mut magnitude=n.unsigned_abs();
+        let mut count=if n<0{2}else{1};
+        while magnitude>=10{magnitude/=10;count+=1;}
+        count
+    }
     fn encoded_len(&self)->usize {
         match self {
             Self::Simple(s)|Self::Error(s)=>s.len()+3,
-            Self::Integer(n)=>n.to_string().len()+3,
+            Self::Integer(n)=>Self::signed_digits(*n)+3,
             Self::Bulk(None)=>5,
             Self::Bulk(Some(v))=>Self::digits(v.len())+v.len()+5,
             Self::SharedBulk(v)=>Self::digits(v.len())+v.len()+5,
@@ -183,6 +209,35 @@ mod tests {
         assert!(segments.iter().any(|s|s.as_ptr()==ptr));
         let actual:Vec<u8>=segments.iter().flat_map(|s|s.iter().copied()).collect();
         assert_eq!(actual,Reply::Array(vec![Reply::SharedBulk(payload),Reply::Bulk(None),Reply::Integer(-7)]).encode());
+    }
+    #[test] fn coalesced_response_segments_preserve_wire_and_ownership(){
+        fn make(payload:&Bytes)->Reply{
+            let mut items:Vec<_>=(0..128).map(|i|Reply::Array(vec![Reply::Integer(i),Reply::Bulk(None),Reply::SharedBulk(Bytes::from_static(b"abc"))])).collect();
+            items.push(Reply::SharedBulk(payload.clone()));
+            items.push(Reply::Bulk(Some(vec![0;8192])));
+            items.push(Reply::Bulk(Some(vec![3;8193])));
+            items.push(Reply::SharedBulk(payload.clone()));
+            items.push(Reply::Integer(i64::MIN));
+            Reply::Array(items)
+        }
+        let payload=Bytes::from(vec![42;65536]);
+        let segments=make(&payload).wire_segments();
+        assert_eq!(segments.iter().filter(|s|s.as_ptr()==payload.as_ptr()).count(),2);
+        assert!(segments.len()<16);
+        assert_eq!(segments.iter().flat_map(|s|s.iter().copied()).collect::<Vec<_>>(),make(&payload).encode());
+    }
+    #[test] fn small_segments_and_integer_bounds(){
+        for n in [i64::MIN,i64::MAX,-100,-1,0,1,100]{
+            let reply=Reply::Integer(n);let len=reply.encoded_len();assert_eq!(len,reply.encode().len());
+        }
+        let make=||Reply::Array((0..128).map(|_|Reply::Bulk(Some(vec![5;256]))).collect());
+        let segments=make().wire_segments();
+        assert!(segments.iter().all(|s|s.len()<=8192));assert!(segments.len()<8);
+        assert_eq!(segments.iter().flat_map(|s|s.iter().copied()).collect::<Vec<_>>(),make().encode());
+        for size in [8183,8184,8191,8192,8193,8194]{
+            let make=||Reply::SharedBulk(Bytes::from(vec![0;size]));
+            assert_eq!(make().wire_segments().iter().flat_map(|s|s.iter().copied()).collect::<Vec<_>>(),make().encode());
+        }
     }
     #[test] fn shared_request_slices_preserve_pipeline_and_binary_data(){
         let mut buffer=BytesMut::from(&b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4\r\na\0bc\r\n*1\r\n$4\r\nPING\r\n"[..]);
