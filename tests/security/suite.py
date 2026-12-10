@@ -1,0 +1,40 @@
+from support import *
+
+def pressure_and_frame_test(root):
+    sample=root/'memory.current'
+    sample.write_text('1048576')
+    p,port=start(root/'pressure.redb','hybrid',16,{
+        'RUSTCACHE_MEMORY_SAMPLE_FILE':str(sample),'RUSTCACHE_MEMORY_HIGH_MB':'4',
+        'RUSTCACHE_MEMORY_LOW_MB':'2','RUSTCACHE_FRAME_TIMEOUT_MS':'400'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('SET','victim','value')==b'OK'
+            def wait_state(expected):
+                for _ in range(100):
+                    if b'memory_pressure_blocked:'+str(expected).encode() in c.cmd('INFO'):return
+                    time.sleep(.05)
+                raise AssertionError('pressure state did not change')
+            sample.write_text(str(5*1024*1024));wait_state(1)
+            assert c.cmd('SET','blocked','no')[0]=='error'
+            assert c.cmd('GET','victim')[0]=='error'
+            assert c.cmd('PING')==b'PONG'
+            assert c.cmd('DEL','victim')==1
+            sample.write_text(str(3*1024*1024));time.sleep(.5);wait_state(1)
+            sample.write_text(str(2*1024*1024));wait_state(0)
+            assert c.cmd('GET','blocked') is None
+            assert c.cmd('SET','ok','yes')==b'OK'
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            c.s.sendall(c.frame(b'a'*20)[:-21])
+            time.sleep(.15);c.s.sendall(b'b')
+            time.sleep(.15);c.s.sendall(b'c')
+            time.sleep(.35)
+            try:assert c.s.recv(1)==b''
+            except ConnectionResetError:pass
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('GET','ok')==b'yes'
+    finally:p.kill();p.wait()
+    print('memory pressure and frame deadline: PASS')
+

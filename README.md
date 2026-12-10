@@ -72,3 +72,7 @@ Writer/commit telemetry exposes cumulative and maximum wait/commit nanoseconds, 
 ## v0.1.7 experimental group commit
 
 Set `RUSTCACHE_GROUP_COMMIT_US=1000` to enable a bounded queue for unconditional SET with no options, keys <=4 KiB and values <=256 KiB. Default 0 disables the feature. Window up to 10000 us; queue 32, batch <=16 requests and <=2 MiB key/value bytes. Requires noeviction and disabled physical high-water guard (otherwise startup rejects configuration). Other commands use the existing path. FIFO within each group; no global ordering across overlapping connections. Per-client order is preserved. Each accepted request is acknowledged only after the shared transaction commits; quota rejections are isolated; unexpected transaction failure aborts the group or reports an uncertain commit. Disconnected clients may still have admitted writes committed. No relaxed durability, no measured throughput claim. Observe group_commits/group_writes/group_rejections and writer timings.
+
+## v0.1.8 workspace alignment
+
+The 13-crate workspace uses `cargo build --workspace`, `cargo run -p rustcache-server --release`, and preserves the rustcache binary name. Optional `RUSTCACHE_CONFIG=deploy/rustcache.toml` loads validated flat TOML settings with environment overrides; password stays environment-only. Canonical deployment files are under deploy/; root Dockerfile and compose.yaml remain compatibility copies. Existing test commands are preserved; implementations are grouped by domain. See [workspace migration](docs/BIG-BATCH-09.md).

@@ -13,3 +13,8 @@ Baseline source: v0.1.3, commit [72a06fa](https://github.com/nuoinguyen/Redis-ru
 | [BIG-BATCH-02.md](BIG-BATCH-02.md), [03](BIG-BATCH-03.md), [04](BIG-BATCH-04.md) | Nhật ký các batch trước |
 
 Các tài liệu kiến trúc phân biệt AS-IS (đã có code) và TO-BE (đề xuất). Không dùng tài liệu làm bằng chứng thay cho kiểm thử.
+
+- [Workspace alignment](BIG-BATCH-09.md)
+- [Command compatibility](command-compatibility.md)
+- [Benchmark](benchmark.md)
+- [Acceptance report](acceptance-report.md)

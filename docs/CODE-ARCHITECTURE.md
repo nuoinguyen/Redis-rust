@@ -101,3 +101,7 @@ Entry.value is immutable Bytes (on-disk format unchanged). SharedBulk owns a ref
 ## v0.1.7 contract delta
 
 Optional group.rs scheduler owns a bounded mpsc queue and oneshot response per request. Only unconditional small SET is eligible, noeviction with physical guard disabled. Store::group_set obtains ordered affected shards and writer gate, evaluates quota per request against uncommitted sequential state, commits once, then publishes final L1 values before responding. Unexpected storage errors abort the transaction; ambiguous commit is fail-closed. Other commands preserve existing contracts. Queue window is a collection bound, not end-to-end latency guarantee. Shutdown drains admitted group writes.
+
+## v0.1.8 workspace alignment (supersedes historical single-crate layout)
+
+13 members: server (composition), protocol (RESP), network (connection), command (generic Engine dispatch), core (group scheduler), storage (Entry/Change/Engine contract), disk (redb schema/mutation/maintenance), memory (Moka, frequency, pressure), hybrid (atomic coordination and locking), expiration (clock/index encoding/cleaner scheduling), security (authentication), config (environment/TOML), metrics (counters and callback HTTP). Disk exports transaction handles to hybrid for multi-key, eviction and group semantics; full opaque backend replacement is not claimed. Existing on-disk format and lock order preserved by design. See BIG-BATCH-09.md.

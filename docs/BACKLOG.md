@@ -60,3 +60,7 @@ BB07 follow-up: writer wait and commit timing instrumentation implemented; isola
 ## v0.1.7 increment
 
 BB08-A: optional bounded group commit for small unconditional SET implemented; unit quota/duplicate-key and concurrent restart smoke added. Comparative throughput, real ENOSPC/cgroup and broader group command semantics remain open. Group commit disabled by default and incompatible with eviction/physical high-water for now. No claim of full zero-copy or complete acceptance.
+
+## BB09 architecture alignment (v0.1.8)
+
+Implemented 13 workspace crates with real source, generic storage contract and acyclic dependency design; grouped tests, deployment and benchmark runners. Workspace CI/regression and committed generated Cargo.lock verification required. Performance and physical fault gates remain open.
