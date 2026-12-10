@@ -17,9 +17,12 @@ impl Entry {
         out.extend_from_slice(&self.value); out
     }
     fn decode(bytes: &[u8]) -> Result<Self> {
+        Ok(Self { expires_ms: Self::expiry(bytes)?, value: bytes[8..].to_vec() })
+    }
+    fn expiry(bytes: &[u8]) -> Result<Option<u64>> {
         if bytes.len() < 8 { bail!("invalid stored entry"); }
         let exp = u64::from_be_bytes(bytes[..8].try_into()?);
-        Ok(Self { value: bytes[8..].to_vec(), expires_ms: (exp != 0).then_some(exp) })
+        Ok((exp != 0).then_some(exp))
     }
     fn live(&self, now: u64) -> bool { self.expires_ms.map_or(true, |e| e > now) }
     fn size(&self, key: &[u8]) -> u64 { (8 + key.len() + self.value.len()) as u64 }
@@ -53,9 +56,9 @@ impl Store {
             if !initialized {
                 let mut total=0u64;
                 for row in t.iter()? {
-                    let (k,v)=row?; let e=Entry::decode(v.value())?;
-                    total=total.checked_add(e.size(k.value())).ok_or_else(|| anyhow!("size overflow"))?;
-                    if let Some(ts)=e.expires_ms { let ik=expiry_key(ts,k.value()); index.insert(ik.as_slice(),0u8)?; }
+                    let (k,v)=row?; let expiry=Entry::expiry(v.value())?;
+                    total=total.checked_add((k.value().len()+v.value().len()) as u64).ok_or_else(|| anyhow!("size overflow"))?;
+                    if let Some(ts)=expiry { let ik=expiry_key(ts,k.value()); index.insert(ik.as_slice(),0u8)?; }
                 }
                 meta.insert(USED,total)?;
             }
@@ -100,14 +103,16 @@ impl Store {
         let mut total=before;
         // Account for net change before mutating the database; updates are all-or-nothing.
         for (k,new) in changes {
-            let old=table.get(k.as_slice())?.map(|v|Entry::decode(v.value())).transpose()?;
-            if let Some(e)=old { total=total.checked_sub(e.size(k)).ok_or_else(||anyhow!("quota underflow"))?; }
+            if let Some(old)=table.get(k.as_slice())? {
+                Entry::expiry(old.value())?;
+                total=total.checked_sub((k.len()+old.value().len()) as u64).ok_or_else(||anyhow!("quota underflow"))?;
+            }
             if let Some(e)=new { total=total.checked_add(e.size(k)).ok_or_else(||anyhow!("quota overflow"))?; }
         }
         if total>self.quota && total>before { self.metrics.rejected.fetch_add(1,Ordering::Relaxed); bail!("logical disk quota exceeded"); }
         for (k,new) in changes {
-            let old=table.get(k.as_slice())?.map(|v|Entry::decode(v.value())).transpose()?;
-            if let Some(ts)=old.and_then(|e|e.expires_ms) { let ik=expiry_key(ts,k); index.remove(ik.as_slice())?; }
+            let old_expiry=table.get(k.as_slice())?.map(|v|Entry::expiry(v.value())).transpose()?.flatten();
+            if let Some(ts)=old_expiry { let ik=expiry_key(ts,k); index.remove(ik.as_slice())?; }
             if let Some(e)=new {
                 let raw=e.encode(); table.insert(k.as_slice(),raw.as_slice())?;
                 if let Some(ts)=e.expires_ms { let ik=expiry_key(ts,k); index.insert(ik.as_slice(),0u8)?; }
@@ -163,6 +168,15 @@ impl Store {
         if let Some(c)=&self.cache { for (k,v) in changes { if let Some(e)=v {c.insert(k,Arc::new(e));} else {c.invalidate(&k);} } }
         Ok(())
     }
+    // Read-only operations cannot introduce eviction victims. Do not acquire all
+    // shards, even when the eviction policy is enabled. Expired keys are logically
+    // absent; physical removal is left to the background cleaner.
+    pub fn inspect<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<T>) -> Result<T> {
+        let _guard=self.lock_keys([key])?;
+        let entry=self.read(key)?;
+        let now=now_ms();
+        f(entry.as_deref().filter(|e|e.live(now)),now)
+    }
     pub fn apply<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<Change<T>>) -> Result<T> {
         let _guard=self.lock_for_mutation([key])?;
         let old=self.read(key)?; let now=now_ms();
@@ -208,13 +222,34 @@ impl Store {
         let now=now_ms();
         let keys={let tx=self.db.begin_read()?; let t=tx.open_table(EXPIRY)?; let mut keys=Vec::new();
             for row in t.iter()?.take(limit) { let (k,_)=row?; let raw=k.value(); if raw.len()<8 {bail!("invalid TTL index");}
-                let ts=u64::from_be_bytes(raw[..8].try_into()?); if ts>now {break;} keys.push(raw[8..].to_vec()); }
+                let ts=u64::from_be_bytes(raw[..8].try_into()?); if ts>now {break;} keys.push((ts,raw[8..].to_vec())); }
             keys};
         // Lock affected shards in sorted order and batch deletes in one transaction.
-        let _guards=self.lock_keys(keys.iter().map(Vec::as_slice))?;
+        let _guards=self.lock_keys(keys.iter().map(|(_,key)|key.as_slice()))?;
+        if keys.is_empty() {return Ok(0);}
         let now=now_ms(); let mut changes=BTreeMap::new();
-        for key in &keys { if self.read(key)?.is_some_and(|e|!e.live(now)) {changes.insert(key.clone(),None);} }
-        let count=changes.len(); self.commit_changes(changes)?;
+        let tx=self.db.begin_write()?;
+        {
+            let table=tx.open_table(TABLE)?;
+            let mut index=tx.open_table(EXPIRY)?;
+            for (candidate,key) in &keys {
+                let expiry=table.get(key.as_slice())?.map(|v|Entry::expiry(v.value())).transpose()?.flatten();
+                if expiry==Some(*candidate) && *candidate<=now {
+                    changes.insert(key.clone(),None);
+                } else if expiry!=Some(*candidate) {
+                    // Remove stale index rows so they cannot starve subsequent
+                    // candidates. Never delete a live or newly rescheduled entry.
+                    let stale=expiry_key(*candidate,key);
+                    index.remove(stale.as_slice())?;
+                }
+            }
+        }
+        self.mutate(&tx,&changes)?;
+        tx.commit()?;
+        if let Some(cache)=&self.cache {
+            for key in changes.keys() {cache.invalidate(key);}
+        }
+        let count=changes.len();
         self.metrics.expired.fetch_add(count as u64,Ordering::Relaxed); Ok(count)
     }
     pub fn prometheus(&self) -> Result<String> {
@@ -242,5 +277,88 @@ impl Store {
         let physical=std::fs::metadata(&self.path)?.len();
         let (entries,weight)=self.cache.as_ref().map(|c|(c.entry_count(),c.weighted_size())).unwrap_or((0,0));
         Ok(format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\nphysical_file_bytes:{physical}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed)).into_bytes())
+    }
+}
+
+#[derive(Debug,PartialEq,Eq)]
+struct Integrity { entries:u64, ttl_entries:u64, logical_bytes:u64 }
+
+fn verify_schema(db:&Database)->Result<Integrity> {
+    let tx=db.begin_read()?;
+    let table=tx.open_table(TABLE)?;
+    let index=tx.open_table(EXPIRY)?;
+    let meta=tx.open_table(META)?;
+    let mut report=Integrity{entries:0,ttl_entries:0,logical_bytes:0};
+    for row in table.iter()? {
+        let (key,raw)=row?;
+        let expires=Entry::expiry(raw.value())?;
+        report.entries=report.entries.checked_add(1).ok_or_else(||anyhow!("entry count overflow"))?;
+        report.logical_bytes=report.logical_bytes.checked_add((key.value().len()+raw.value().len()) as u64).ok_or_else(||anyhow!("size overflow"))?;
+        if let Some(ts)=expires {
+            let ik=expiry_key(ts,key.value());
+            if index.get(ik.as_slice())?.is_none() {bail!("missing expiry index row");}
+            report.ttl_entries+=1;
+        }
+    }
+    let mut indexed=0u64;
+    for row in index.iter()? {
+        let (ik,_)=row?;
+        let raw=ik.value();
+        if raw.len()<8 {bail!("invalid expiry index key");}
+        let ts=u64::from_be_bytes(raw[..8].try_into()?);
+        let entry=table.get(&raw[8..])?.ok_or_else(||anyhow!("orphan expiry index row"))?;
+        if Entry::expiry(entry.value())?!=Some(ts) {bail!("stale expiry index row");}
+        indexed+=1;
+    }
+    if indexed!=report.ttl_entries {bail!("expiry index count mismatch");}
+    let recorded=meta.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
+    if recorded!=report.logical_bytes {bail!("logical quota metadata mismatch: recorded={recorded}, actual={}",report.logical_bytes);}
+    Ok(report)
+}
+
+// Maintenance is an offline operation on an existing file. redb owns its
+// exclusive database lock for the entire verification / compaction session.
+pub fn maintenance(path:&str,compact:bool)->Result<()> {
+    let before=std::fs::metadata(path)?.len();
+    let mut db=Database::open(path)?;
+    let expected=verify_schema(&db)?;
+    if compact {
+        let changed=db.compact()?;
+        let actual=verify_schema(&db)?;
+        if actual!=expected {bail!("integrity summary changed during compaction");}
+        println!("compacted={changed}");
+    }
+    let after=std::fs::metadata(path)?.len();
+    println!("integrity=ok entries={} ttl_entries={} logical_bytes={} file_before_bytes={before} file_after_bytes={after}",
+        expected.entries,expected.ttl_entries,expected.logical_bytes);
+    Ok(())
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+    #[test]
+    fn detects_stale_index_and_quota_and_cleanup_preserves_live_value() -> Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-integrity-{}-{}.redb",std::process::id(),now_ms()));
+        let name=path.to_str().ok_or_else(||anyhow!("invalid temporary path"))?;
+        let result=(||->Result<()> {
+            let store=Store::open(name,8*1024*1024,0,1024*1024,0,false)?;
+            store.apply(b"key",|_,_|Ok(Change::Put(Entry{value:b"value".to_vec(),expires_ms:None},())))?;
+            assert_eq!(verify_schema(&store.db)?.logical_bytes,16);
+            let tx=store.db.begin_write()?;
+            {let mut index=tx.open_table(EXPIRY)?; let key=expiry_key(1,b"key"); index.insert(key.as_slice(),0u8)?;}
+            tx.commit()?;
+            assert!(verify_schema(&store.db).is_err());
+            assert_eq!(store.cleanup_expired(8)?,0);
+            assert_eq!(store.inspect(b"key",|e,_|Ok(e.map(|x|x.value.clone())))?,Some(b"value".to_vec()));
+            assert_eq!(verify_schema(&store.db)?.ttl_entries,0);
+            let tx=store.db.begin_write()?;
+            {let mut meta=tx.open_table(META)?;meta.insert(USED,0)?;}
+            tx.commit()?;
+            assert!(verify_schema(&store.db).is_err());
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);
+        result
     }
 }

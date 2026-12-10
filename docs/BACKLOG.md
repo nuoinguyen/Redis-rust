@@ -40,3 +40,7 @@ flowchart TD
 ```
 
 A/B/C can develop independently where files/contracts do not conflict. Lead resolves shared storage changes and integrates once; D prepares test harness early but final acceptance depends on A/B/C. Keep master unchanged. No feature expansion, no automatic merge. Physical quotas use deployment controls unless engine proof justifies stronger in-process guard.
+
+## BB05 increment (v0.1.4)
+
+A2/A3: offline compaction and application-level schema verification implemented; backup/ENOSPC and runtime verification still required. B2: pure read path no longer acquires all shards in eviction mode; no throughput claim without benchmark. C1: differential test harness implemented, execution pending. Other gates remain open.

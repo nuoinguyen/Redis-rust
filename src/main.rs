@@ -82,6 +82,13 @@ async fn connection(mut socket: TcpStream, store: Arc<storage::Store>, work: Arc
 async fn main() -> Result<()> {
     let addr: std::net::SocketAddr=setting("RUSTCACHE_ADDR","127.0.0.1:6380")?;
     let path=env::var("RUSTCACHE_DB").unwrap_or_else(|_| "rustcache.redb".into());
+    let args:Vec<_>=env::args().skip(1).collect();
+    match args.as_slice() {
+        []=>{},
+        [flag] if flag=="--check"=>return storage::maintenance(&path,false),
+        [flag] if flag=="--compact"=>return storage::maintenance(&path,true),
+        _=>bail!("usage: rustcache [--check | --compact]"),
+    }
     let page:usize=setting("RUSTCACHE_PAGE_CACHE_MB","64")?;
     let hot:u64=setting("RUSTCACHE_HOT_CACHE_MB","128")?;
     let mode=env::var("RUSTCACHE_MODE").unwrap_or_else(|_| "hybrid".into());

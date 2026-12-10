@@ -85,3 +85,7 @@ Storage abstraction must expose atomic multi-key writes, conditional mutations, 
 
 ## Build and review
 Use cargo fmt --check, cargo clippy, cargo test --workspace, cargo build --release, python3 tests/smoke.py; CI currently runs tests, debug/release builds and smoke tests, not every proposed gate. Add missing checks as a separate code batch. Keep changes in develop; record commit SHA and actual results.
+
+## v0.1.4 contract delta
+
+Store::inspect is a pure read under one shard, returning only live entries. GET/TYPE/TTL/PTTL no longer physically delete expired keys. Cleaner reads expiry headers directly under shard locks, removes stale index rows and commits valid expiry deletions before L1 invalidation. Offline maintenance uses redb exclusive open, two-way expiry consistency and quota verification, with optional compact; no online API.

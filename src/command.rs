@@ -83,14 +83,31 @@ fn execute_inner(store: &Store, args: &[Vec<u8>]) -> Result<Reply> {
     if argc < 2 { bail!("wrong number of arguments"); }
     let key = &args[1];
     if key.len() > MAX_KEY { bail!("key too large"); }
-    // All storage access occurs in Store::apply under the same shard lock.
+    // Pure reads use only the affected shard, even with eviction enabled.
+    if matches!(cmd.as_slice(), b"GET" | b"TYPE" | b"TTL" | b"PTTL") {
+        arity(2)?;
+        return store.inspect(key, |old,now| {
+            Ok(match cmd.as_slice() {
+                b"GET" => Reply::Bulk(old.map(|e|e.value.clone())),
+                b"TYPE" => Reply::Simple(if old.is_some() {"string"} else {"none"}.into()),
+                _ => {
+                    let n=match old {
+                        None=>-2,
+                        Some(e)=>match e.expires_ms {
+                            None=>-1,
+                            Some(t)=>{let d=t.saturating_sub(now);if cmd==b"TTL" {((d+500)/1000) as i64} else {d as i64}}
+                        }
+                    };
+                    Reply::Integer(n)
+                }
+            })
+        });
+    }
+    // Mutations hold shard locks through commit and L1 publication.
     store.apply(key, |old, now| {
         let keep = |r| Ok(Change::Keep(r));
         let int = |n| Reply::Integer(n);
         match cmd.as_slice() {
-            b"GET" => { arity(2)?; keep(Reply::Bulk(old.map(|e| e.value.clone()))) }
-            b"TYPE" => { arity(2)?; keep(Reply::Simple(if old.is_some() {"string"} else {"none"}.into())) }
-            b"TTL" | b"PTTL" => { arity(2)?; let n = match old { None => -2, Some(e) => match e.expires_ms { None => -1, Some(t) => { let d = t.saturating_sub(now); if cmd == b"TTL" { ((d+500)/1000) as i64 } else { d as i64 } } } }; keep(int(n)) }
             b"PERSIST" => { arity(2)?; if let Some(e) = old.filter(|e| e.expires_ms.is_some()) { let mut e = e.clone(); e.expires_ms=None; Ok(Change::Put(e,int(1))) } else { keep(int(0)) } }
             b"EXPIRE" | b"PEXPIRE" => { arity(3)?; let n=integer(&args[2])?; if let Some(e)=old { if n <= 0 { return Ok(Change::Delete(int(1))); } let mut e=e.clone(); e.expires_ms=Some(expires(now,&args[2],if cmd==b"EXPIRE" {1000} else {1})?); Ok(Change::Put(e,int(1))) } else { keep(int(0)) } }
             b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {

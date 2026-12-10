@@ -46,3 +46,9 @@ Use a dedicated branch, run GitHub Actions and review build evidence before merg
 - `RUSTCACHE_PHYSICAL_HIGH_WATER_MB=0` disables the soft pre-write file-length guard. Positive values reject puts once current file length reaches the threshold; commits can overshoot, deletes can also allocate pages, and no hard physical capacity or compaction is promised. Use an OS filesystem quota and leave recovery headroom.
 - `RUSTCACHE_METRICS_ADDR=127.0.0.1:9091` enables a bounded loopback-only HTTP /metrics endpoint. It is disabled by default.
 - `python3 tests/benchmark.py --port 6380 --clients 8 --operations 10000` runs an opt-in latency/throughput workload against an isolated cache. Set password via environment if needed; eviction can affect unrelated keys, so never run on a shared instance.
+
+## Batch 05 — integrity and read-path hardening (v0.1.4)
+
+- GET/TYPE/TTL/PTTL use a single shard even when disk eviction is enabled; expired pure reads return nil/-2 without synchronous deletion. The background TTL cleaner removes expired entries and stale index rows without materializing their values or populating L1.
+- Offline maintenance (stop server, take and verify a backup on a separate volume, leave free disk headroom): `RUSTCACHE_DB=/path/to/existing.redb rustcache --check` verifies entry/expiry/meta consistency; `rustcache --compact` with the same environment verifies before and after redb compaction. No auto-repair of application metadata and no online compaction; file shrinking is not guaranteed. redb open can perform its own crash recovery.
+- `python3 tests/differential.py` compares the supported RESP2 subset against a temporary local redis-server (required on PATH).
