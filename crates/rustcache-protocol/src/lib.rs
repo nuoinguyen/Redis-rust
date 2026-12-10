@@ -16,6 +16,30 @@ impl Reply {
         self.append(&mut out);
         out
     }
+    /// For large replies, keep payloads in separate immutable buffers.
+    /// Small replies use the existing compact contiguous representation.
+    pub fn wire_segments(self)->Vec<Bytes>{
+        if self.encoded_len()<=8192 {return vec![Bytes::from(self.encode())];}
+        let mut segments=Vec::new();
+        self.segment(&mut segments);
+        segments
+    }
+    fn segment(self,out:&mut Vec<Bytes>){
+        match self {
+            Self::Array(items)=>{
+                out.push(Bytes::from(format!("*{}\r\n",items.len())));
+                for item in items {item.segment(out);}
+            }
+            Self::SharedBulk(v)=>Self::bulk_segments(v,out),
+            Self::Bulk(Some(v))=>Self::bulk_segments(Bytes::from(v),out),
+            other=>out.push(Bytes::from(other.encode())),
+        }
+    }
+    fn bulk_segments(v:Bytes,out:&mut Vec<Bytes>){
+        out.push(Bytes::from(format!("${}\r\n",v.len())));
+        if !v.is_empty(){out.push(v);}
+        out.push(Bytes::from_static(b"\r\n"));
+    }
     fn digits(mut n:usize)->usize {
         let mut count=1;while n>=10 {n/=10;count+=1;}count
     }
@@ -61,24 +85,52 @@ fn number(buf: &[u8], at: usize, prefix: u8) -> Result<Option<(usize, usize)>, &
     Ok(Some((n, at+1+end+2)))
 }
 
-// Decode one RESP2 command. No allocation of payloads until a full frame is present.
-pub fn decode(buf: &mut BytesMut) -> Result<Option<Vec<Vec<u8>>>, &'static str> {
-    let Some((count, mut at)) = number(buf, 0, b'*')? else { return Ok(None); };
-    if count == 0 || count > MAX_ARGS { return Err("invalid argument count"); }
-    let mut ranges=[(0usize,0usize);MAX_ARGS];
-    for range in ranges.iter_mut().take(count) {
-        let Some((len, start)) = number(buf, at, b'$')? else { return Ok(None); };
-        let end = start.checked_add(len).ok_or("length overflow")?;
-        at = end.checked_add(2).ok_or("length overflow")?;
-        if at > MAX_FRAME { return Err("request too large"); }
-        if at > buf.len() { return Ok(None); }
-        if &buf[end..at] != b"\r\n" { return Err("invalid bulk terminator"); }
-        *range=(start,end);
+/// Per-connection incremental decoder. Offsets are relative to the current
+/// unconsumed frame; callers may append but must not otherwise mutate the buffer.
+pub struct Decoder {
+    count: Option<usize>,
+    at: usize,
+    completed: usize,
+    ranges: [(usize,usize);MAX_ARGS],
+    pending: Option<(usize,usize,usize)>,
+}
+impl Default for Decoder {
+    fn default()->Self {Self{count:None,at:0,completed:0,ranges:[(0,0);MAX_ARGS],pending:None}}
+}
+impl Decoder {
+    pub fn decode(&mut self,buf:&mut BytesMut)->Result<Option<Vec<Vec<u8>>>, &'static str>{
+        if self.count.is_none() {
+            let Some((count,at))=number(buf,0,b'*')? else{return Ok(None)};
+            if count==0 || count>MAX_ARGS {return Err("invalid argument count");}
+            self.count=Some(count);self.at=at;
+        }
+        let count=self.count.expect("count initialized");
+        while self.completed<count {
+            let (start,end,next)=match self.pending {
+                Some(p)=>p,
+                None=>{
+                    let Some((len,start))=number(buf,self.at,b'$')? else{return Ok(None)};
+                    if self.completed==0 && len>64 {return Err("command name too long");}
+                    let end=start.checked_add(len).ok_or("length overflow")?;
+                    let next=end.checked_add(2).ok_or("length overflow")?;
+                    if next>MAX_FRAME{return Err("request too large");}
+                    let p=(start,end,next);self.pending=Some(p);p
+                }
+            };
+            if next>buf.len(){return Ok(None);}
+            if &buf[end..next]!=b"\r\n"{return Err("invalid bulk terminator");}
+            self.ranges[self.completed]=(start,end);
+            self.completed+=1;self.at=next;self.pending=None;
+        }
+        let args=self.ranges[..count].iter().map(|&(s,e)|buf[s..e].to_vec()).collect();
+        buf.advance(self.at);
+        self.count=None;self.at=0;self.completed=0;self.pending=None;
+        Ok(Some(args))
     }
-    if ranges[0].1-ranges[0].0 > 64 { return Err("command name too long"); }
-    let args = ranges[..count].iter().map(|&(start,end)| buf[start..end].to_vec()).collect();
-    buf.advance(at);
-    Ok(Some(args))
+}
+/// Stateless compatibility helper for callers that do not retain decoder state.
+pub fn decode(buf:&mut BytesMut)->Result<Option<Vec<Vec<u8>>>, &'static str>{
+    Decoder::default().decode(buf)
 }
 
 #[cfg(test)]
@@ -102,6 +154,28 @@ mod tests {
         let bytes=Bytes::from_static(b"a\0b");
         assert_eq!(Reply::shared_bulk(Some(bytes)).encode(),b"$3\r\na\0b\r\n");
         assert_eq!(Reply::shared_bulk(None).encode(),b"$-1\r\n");
+    }
+    #[test] fn incremental_byte_fragments_and_pipeline() {
+        let wire=b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4\r\na\0bc\r\n*1\r\n$4\r\nPING\r\n";
+        let mut buffer=BytesMut::new();let mut decoder=Decoder::default();let mut frames=Vec::new();
+        for byte in wire {buffer.extend_from_slice(&[*byte]);if let Some(frame)=decoder.decode(&mut buffer).unwrap(){frames.push(frame);}}
+        assert_eq!(frames,vec![vec![b"SET".to_vec(),b"k".to_vec(),b"a\0bc".to_vec()],vec![b"PING".to_vec()]]);
+        assert!(buffer.is_empty());
+    }
+    #[test] fn incremental_retains_completed_args() {
+        let mut buffer=BytesMut::from(&b"*2\r\n$3\r\nGET\r\n$5\r\na"[..]);
+        let mut decoder=Decoder::default();
+        assert!(decoder.decode(&mut buffer).unwrap().is_none());
+        assert_eq!(decoder.completed,1);assert!(decoder.pending.is_some());
+        buffer.extend_from_slice(b"bcde\r\n");
+        assert_eq!(decoder.decode(&mut buffer).unwrap().unwrap()[1],b"abcde");
+    }
+    #[test] fn segmented_response_preserves_bytes_and_shared_payload() {
+        let payload=Bytes::from(vec![42;16384]);let ptr=payload.as_ptr();
+        let segments=Reply::Array(vec![Reply::SharedBulk(payload.clone()),Reply::Bulk(None),Reply::Integer(-7)]).wire_segments();
+        assert!(segments.iter().any(|s|s.as_ptr()==ptr));
+        let actual:Vec<u8>=segments.iter().flat_map(|s|s.iter().copied()).collect();
+        assert_eq!(actual,Reply::Array(vec![Reply::SharedBulk(payload),Reply::Bulk(None),Reply::Integer(-7)]).encode());
     }
     #[test] fn malformed_and_oversize() {
         for input in [b"*1\r\n$999999999999\r\n".as_slice(), b"*1\r\n$1\r\nxZZ", b"*-1\r\n"] {

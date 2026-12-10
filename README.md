@@ -76,3 +76,7 @@ Set `RUSTCACHE_GROUP_COMMIT_US=1000` to enable a bounded queue for unconditional
 ## v0.1.8 workspace alignment
 
 The 13-crate workspace uses `cargo build --workspace`, `cargo run -p rustcache-server --release`, and preserves the rustcache binary name. Optional `RUSTCACHE_CONFIG=deploy/rustcache.toml` loads validated flat TOML settings with environment overrides; password stays environment-only. Canonical deployment files are under deploy/; root Dockerfile and compose.yaml remain compatibility copies. Existing test commands are preserved; implementations are grouped by domain. See [workspace migration](docs/BIG-BATCH-09.md).
+
+## BB10 network and reproducible build
+
+Incremental RESP decoder retains completed argument offsets and pending bulk boundaries between TCP reads. Large replies use segmented immutable buffers and bounded vectored writes; request payloads still copy into Vec for current command contracts. Small replies use contiguous encoding. Cargo.lock is committed from actual CI-generated output; use cargo build --locked --workspace. No measured throughput claim.

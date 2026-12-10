@@ -105,3 +105,7 @@ Optional group.rs scheduler owns a bounded mpsc queue and oneshot response per r
 ## v0.1.8 workspace alignment (supersedes historical single-crate layout)
 
 13 members: server (composition), protocol (RESP), network (connection), command (generic Engine dispatch), core (group scheduler), storage (Entry/Change/Engine contract), disk (redb schema/mutation/maintenance), memory (Moka, frequency, pressure), hybrid (atomic coordination and locking), expiration (clock/index encoding/cleaner scheduling), security (authentication), config (environment/TOML), metrics (counters and callback HTTP). Disk exports transaction handles to hybrid for multi-key, eviction and group semantics; full opaque backend replacement is not claimed. Existing on-disk format and lock order preserved by design. See BIG-BATCH-09.md.
+
+## BB10 protocol/network delta
+
+Decoder is connection-local; buffer is append-only until one full frame is consumed, and offsets reset on successful decode. Large reply segments retain immutable Bytes payloads until bounded vectored writes complete. Short writes advance segment and byte offsets; timeout covers the full reply. Small responses use compact encoding. Command contract remains Vec-based. Cargo.lock pinned via actual CI output, builds use --locked.

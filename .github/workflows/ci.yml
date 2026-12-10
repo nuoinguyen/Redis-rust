@@ -9,14 +9,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo metadata --no-deps --format-version 1
-      - name: Generate reproducible dependency lock
-        run: |
-          cargo generate-lockfile
-          echo LOCKFILE_BEGIN
-          cat Cargo.lock
-          echo LOCKFILE_END
-      - run: cargo test --workspace
-      - run: cargo build
+      - run: cargo metadata --locked --format-version 1
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked
       - run: python3 -m compileall -q tests benches
       - run: python3 tests/smoke.py
       - name: Install Redis reference server
@@ -27,7 +22,7 @@ jobs:
           fi
           redis-server --version
       - run: python3 tests/differential.py
-      - run: cargo build --release -p rustcache-server
+      - run: cargo build --locked --release -p rustcache-server
       - run: docker build -f deploy/Dockerfile -t rustcache:ci .
       - uses: actions/upload-artifact@v4
         with:

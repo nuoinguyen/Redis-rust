@@ -1,21 +1,46 @@
 use anyhow::{bail,Result};
-use bytes::BytesMut;
-use rustcache_protocol::{decode,Reply,MAX_FRAME};
+use bytes::{Bytes,BytesMut};
+use std::io::{self,IoSlice};
+use rustcache_protocol::{Decoder,Reply,MAX_FRAME};
 use rustcache_hybrid::Store;
 use rustcache_core::Group;
 use std::{sync::Arc,time::Duration};
-use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::TcpStream,sync::Semaphore,time::{timeout,timeout_at,Instant}};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt,AsyncWrite},net::TcpStream,sync::Semaphore,time::{timeout,timeout_at,Instant}};
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Handle short vectored writes and fallback writers. At most 64 slices per call.
+async fn write_segments<W:AsyncWrite+Unpin>(writer:&mut W,segments:&[Bytes])->io::Result<()> {
+    let mut index=0;let mut offset=0;
+    while index<segments.len(){
+        if offset==segments[index].len(){index+=1;offset=0;continue;}
+        let mut slices=[IoSlice::new(&[]);64];
+        slices[0]=IoSlice::new(&segments[index][offset..]);
+        let mut count=1;
+        for part in segments.iter().skip(index+1).take(63){
+            slices[count]=IoSlice::new(part);count+=1;
+        }
+        let written=writer.write_vectored(&slices[..count]).await?;
+        if written==0 {return Err(io::Error::new(io::ErrorKind::WriteZero,"response write stalled"));}
+        let mut left=written;
+        while index<segments.len(){
+            let available=segments[index].len()-offset;
+            if left<available {offset+=left;break;}
+            left-=available;index+=1;offset=0;
+            if left==0 {break;}
+        }
+    }
+    Ok(())
+}
 pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration, group:Option<Group>) -> Result<()> {
     socket.set_nodelay(true)?;
     let mut buffer = BytesMut::with_capacity(8192);
+    let mut decoder=Decoder::default();
     let mut input = [0u8; 8192];
     let mut authorized = password.is_none();
     let mut frame_started:Option<Instant>=None;
     let mut client_name: Option<Vec<u8>> = None;
     let mut client_info: [Option<Vec<u8>>; 2] = [None,None];
     loop {
-        let args = match decode(&mut buffer) {
+        let args = match decoder.decode(&mut buffer) {
             Ok(Some(a)) => {frame_started=None;a},
             Ok(None) => {
                 if buffer.len() >= MAX_FRAME { bail!("frame limit exceeded"); }
@@ -53,8 +78,25 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
                 Err(_) => Reply::Error("BUSY server overloaded".into()),
             }
         };
-        timeout(IO_TIMEOUT,socket.write_all(&reply.encode())).await??;
+        let segments=reply.wire_segments();
+        timeout(IO_TIMEOUT,write_segments(&mut socket,&segments)).await??;
         if quit { return Ok(()); }
         if buffer.is_empty() && buffer.capacity() > 64 * 1024 { buffer = BytesMut::with_capacity(8192); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn partial_and_nonvectored_writes_preserve_order(){
+        // Tiny duplex capacity forces repeated short writes; DuplexStream can
+        // use the default non-vectored fallback.
+        let (mut tx,mut rx)=tokio::io::duplex(7);
+        let parts=vec![Bytes::from_static(b"header"),Bytes::from(vec![42;32768]),Bytes::from_static(b"\r\n")];
+        let expected:Vec<u8>=parts.iter().flat_map(|s|s.iter().copied()).collect();
+        let task=tokio::spawn(async move {write_segments(&mut tx,&parts).await.unwrap();});
+        let mut received=Vec::new();rx.read_to_end(&mut received).await.unwrap();
+        task.await.unwrap();assert_eq!(received,expected);
     }
 }

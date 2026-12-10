@@ -64,3 +64,7 @@ BB08-A: optional bounded group commit for small unconditional SET implemented; u
 ## BB09 architecture alignment (v0.1.8)
 
 Implemented 13 workspace crates with real source, generic storage contract and acyclic dependency design; grouped tests, deployment and benchmark runners. Workspace CI/regression and committed generated Cargo.lock verification required. Performance and physical fault gates remain open.
+
+## BB10 increment
+
+B: stateful incremental RESP parser and segmented large-response I/O with partial-write regression. Reproducible dependency lock committed from BB09 CI output. Full request zero-copy and hardware performance acceptance remain open.
