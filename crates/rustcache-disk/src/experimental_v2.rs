@@ -31,7 +31,7 @@ fn ttl(id:&[u8],expiry:u64)->Vec<u8>{
 fn header(raw:&[u8])->Result<(u64,usize)>{
     ensure!(raw.len()>=16,"invalid header size");
     let expiry=u64::from_be_bytes(raw[..8].try_into()?);
-    let len=usize::try_from(u64::from_be_bytes(raw[8..].try_into()?))?;
+    let len=usize::try_from(u64::from_be_bytes(raw[8..16].try_into()?))?;
     ensure!(len<=MAX,"invalid value length");
     ensure!(raw.len()==16+if len<=INLINE{len}else{0},"invalid inline length");
     Ok((expiry,len))
@@ -52,7 +52,7 @@ fn apply(db:&Database,chunk:usize,quota:u64,changes:&Changes,commit:bool)->Resul
     {
         let mut h=tx.open_table(HEAD)?;let mut d=tx.open_table(DATA)?;
         let mut ttl_index=tx.open_table(TTL)?;let mut m=tx.open_table(META)?;
-        let before=m.get(USED)?.unwrap().value();
+        let before=m.get(USED)?.ok_or_else(||anyhow::anyhow!("missing quota"))?.value();
         let mut after=before;
         for (id,new) in changes{
             ensure!(id.len()<=4096,"key too large");
@@ -233,6 +233,53 @@ impl ExperimentalDisk{
         }
         tx.commit()?;Ok(true)
     }
+    /// Remove at most limit expired records in one write transaction.
+    /// Select and delete under the same writer lock: no stale candidate can
+    /// remove a renewed key. Missing or inconsistent index/chunk rows abort
+    /// the whole batch, rather than silently repairing a corrupted database.
+    /// The count cap bounds the key list and transaction work, not disk I/O.
+    pub fn prune_expired(&self,now:u64,limit:usize)->Result<usize>{
+        ensure!(limit<=4096,"expiry batch too large");
+        if limit==0{return Ok(0);}
+        let tx=self.db.begin_write()?;
+        let count;
+        {
+            let mut h=tx.open_table(HEAD)?;
+            let mut d=tx.open_table(DATA)?;
+            let mut t=tx.open_table(TTL)?;
+            let mut m=tx.open_table(META)?;
+            let mut used=m.get(USED)?.ok_or_else(||anyhow::anyhow!("missing quota"))?.value();
+            let mut candidates=Vec::new();
+            for row in t.iter()?.take(limit){
+                let(k,_)=row?;
+                let raw=k.value();
+                ensure!((8..=4104).contains(&raw.len()),"invalid expiry index key");
+                let expiry=u64::from_be_bytes(raw[..8].try_into()?);
+                ensure!(expiry!=0,"invalid zero expiry index");
+                if expiry>now{break;}
+                candidates.push((expiry,raw[8..].to_vec()));
+            }
+            count=candidates.len();
+            for (expiry,id) in candidates{
+                let (actual,len)={
+                    let row=h.get(id.as_slice())?.ok_or_else(||anyhow::anyhow!("orphan expiry index"))?;
+                    header(row.value())?
+                };
+                ensure!(actual==expiry,"stale expiry index");
+                for j in 0..parts(len,self.chunk){
+                    let p=part(&id,j);
+                    let removed=d.remove(p.as_slice())?.ok_or_else(||anyhow::anyhow!("missing expired chunk"))?;
+                    ensure!(removed.value().len()==(len-j*self.chunk).min(self.chunk),"invalid expired chunk length");
+                }
+                ensure!(h.remove(id.as_slice())?.is_some(),"missing expired header");
+                ensure!(t.remove(ttl(&id,expiry).as_slice())?.is_some(),"missing expiry index");
+                used=used.checked_sub(charge(&id,len)).ok_or_else(||anyhow::anyhow!("quota underflow"))?;
+            }
+            if count!=0{m.insert(USED,used)?;}
+        }
+        if count!=0{tx.commit()?;}else{tx.abort()?;}
+        Ok(count)
+    }
     /// Validate all expected chunk and index records and reject orphan rows.
     /// No payload materialization; checks structural integrity, not a
     /// cryptographic checksum of user payload bytes.
@@ -260,6 +307,62 @@ impl ExperimentalDisk{
 #[cfg(test)]
 mod tests{
 use super::*;
+
+#[test]
+fn inline_header_and_bounded_expiry_atomic_cleanup()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-prune-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let path=root.0.join("v2.redb");
+    let chunk=60*1024;
+    let quota=8*1024*1024;
+    let disk=ExperimentalDisk::create(&path,8*1024*1024,chunk)?;
+    let changes=Changes::from([
+        (b"a".to_vec(),Some(value(1,1,10))),
+        (b"b".to_vec(),Some(value(chunk+1,2,10))),
+        (b"c".to_vec(),Some(value(INLINE,3,20))),
+        (b"d".to_vec(),Some(value(0,4,0))),
+        (b"e".to_vec(),Some(value(INLINE+1,5,10))),
+    ]);
+    ensure!(disk.apply(quota,&changes)?,"seed");
+    let before=disk.verify()?;
+    ensure!(before.entries==5&&before.ttl_entries==4,"seed integrity");
+    ensure!(disk.prune_expired(9,10)?==0&&disk.prune_expired(10,0)?==0,"early or empty cleanup");
+    ensure!(disk.prune_expired(10,4097).is_err(),"unbounded cleanup");
+    ensure!(disk.change_expiry(b"e",(10,INLINE+1),30)?,"renew");
+    ensure!(disk.prune_expired(10,1)?==1,"first limited cleanup");
+    ensure!(disk.verify()?.logical_bytes==before.logical_bytes-charge(b"a",1),"inline quota");
+    ensure!(disk.prune_expired(10,10)?==1,"chunk cleanup");
+    let after=disk.verify()?;
+    ensure!(after.entries==3&&after.ttl_entries==2,"bounded count");
+    ensure!(after.logical_bytes==before.logical_bytes-charge(b"a",1)-charge(b"b",chunk+1),"chunk quota");
+    let live=disk.read_many(&[b"c",b"d",b"e"],10,2*INLINE+1)?;
+    for (row,id) in live.iter().zip([b"c",b"d",b"e"]){
+        let original=changes.get(id.as_slice()).unwrap().as_ref().unwrap();
+        ensure!(row.as_ref().unwrap().bytes==original.bytes,"live payload changed");
+    }
+    drop(disk);
+    let disk=ExperimentalDisk::open(&path,8*1024*1024)?;
+    ensure!(disk.verify()?==after,"reopen integrity");
+    ensure!(disk.prune_expired(20,10)?==1,"expiry equality");
+    ensure!(disk.prune_expired(30,10)?==1,"renewed expiry");
+    ensure!(disk.verify()?.entries==1&&disk.verify()?.ttl_entries==0&&disk.verify()?.logical_bytes==charge(b"d",0),"final accounting");
+    // Inject a missing chunk in the second expired key. The first deletion
+    // must roll back along with all quota and index mutations.
+    ensure!(disk.apply(quota,&Changes::from([
+        (b"x".to_vec(),Some(value(1,6,40))),
+        (b"y".to_vec(),Some(value(chunk+1,7,40))),
+    ]))?,"rollback seed");
+    let tx=disk.db.begin_write()?;
+    {let mut d=tx.open_table(DATA)?;d.remove(part(b"y",1).as_slice())?;}
+    tx.commit()?;
+    ensure!(disk.prune_expired(40,2).is_err(),"corruption accepted");
+    let tx=disk.db.begin_read()?;
+    let h=tx.open_table(HEAD)?;let t=tx.open_table(TTL)?;let m=tx.open_table(META)?;
+    ensure!(h.get(b"x".as_slice())?.is_some()&&h.get(b"y".as_slice())?.is_some(),"partial header deletion");
+    ensure!(t.len()?==2,"partial index deletion");
+    ensure!(m.get(USED)?.unwrap().value()==charge(b"d",0)+charge(b"x",1)+charge(b"y",chunk+1),"partial quota mutation");
+    Ok(())
+}
 use crate::Disk;
 use rustcache_storage::{Backend,Entry,Mutations,Stage,Transaction};
 use std::path::PathBuf;
