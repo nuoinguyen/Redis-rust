@@ -24,6 +24,7 @@ jobs:
       - run: python3 tests/acceptance/test_evidence.py
       - run: python3 tests/acceptance/test_storage_evidence.py
       - run: python3 tests/acceptance/test_release_gate.py
+      - run: python3 tests/acceptance/test_v2_release_gate.py
       - run: python3 tests/acceptance/test_dependency_audit.py
       - run: python3 tests/acceptance/test_image_audit.py
       - name: Offline backup and restore regression
@@ -180,6 +181,14 @@ jobs:
         with:
           name: comparative-baseline
           path: benchmark-results.json
+          if-no-files-found: ignore
+      - name: Validate exact-SHA V2 scaled evidence
+        run: python3 tests/acceptance/v2_release_gate.py --sha "$GITHUB_SHA" --development . --scaled-only --output v2-development-acceptance.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-development-acceptance
+          path: v2-development-acceptance.json
           if-no-files-found: ignore
       - name: Validate exact-SHA development evidence
         run: python3 tests/acceptance/evidence.py --sha "$GITHUB_SHA"
