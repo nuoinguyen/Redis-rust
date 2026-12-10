@@ -147,8 +147,8 @@ pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Sto
         if buffer.is_empty() {
             // split/freeze may leave a small tail of a large backing allocation.
             // Drop both response slices and the receive tail before admission release.
+            // wire_segments consumes Reply; segments own the remaining payload.
             drop(segments);
-            drop(reply);
             buffer=BytesMut::new();
             lease=None;
         }
