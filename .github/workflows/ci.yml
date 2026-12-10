@@ -56,6 +56,15 @@ jobs:
       - run: docker build -f deploy/Dockerfile -t rustcache:ci .
       - name: Docker runtime and restart acceptance
         run: python3 tests/container_runtime.py --image rustcache:ci
+      - name: Hardened Compose secret and runtime regression
+        timeout-minutes: 5
+        run: python3 tests/acceptance/hardened_runtime.py --image rustcache:ci
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hardened-runtime-evidence
+          path: hardened-runtime-results.json
+          if-no-files-found: ignore
       - name: Isolated filesystem ENOSPC recovery
         run: bash tests/recovery/run_enospc.sh
       - name: Dataset larger than cgroup memory

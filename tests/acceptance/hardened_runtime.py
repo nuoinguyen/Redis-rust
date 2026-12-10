@@ -1,0 +1,86 @@
+"""Exercise the actual opt-in Compose profile in an isolated project.
+Scaled fixture, not production security or full-scale hardware acceptance.
+"""
+import argparse,json,os,pathlib,subprocess,sys,tempfile,uuid
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
+from support import Client
+from integration.container_runtime import inspect,wait_ready,docker,MIB
+
+ROOT=pathlib.Path(__file__).resolve().parents[2]
+def require(ok,msg):
+    if not ok:raise ValueError(msg)
+def run(image,output):
+    report={'sha':os.getenv('GITHUB_SHA','local'),'complete':False,'scope':'isolated hardened Compose regression'}
+    def save():
+        tmp=output.with_suffix('.tmp');tmp.write_text(json.dumps(report,indent=2)+'\n');tmp.replace(output)
+    save()
+    with tempfile.TemporaryDirectory(prefix='rustcache-secret-') as temp:
+        secret=pathlib.Path(temp)/'password'
+        # Private host directory, disposable test-only credential; allow
+        # non-root container to read bind-mounted file. Production: UID
+        # ownership and mode 0400 (or controlled group) are required.
+        secret.write_bytes(b'test-only\n');secret.chmod(0o444)
+        project='rc-secure-'+uuid.uuid4().hex[:12]
+        env={k:v for k,v in os.environ.items() if not k.startswith(('RUSTCACHE_','COMPOSE_'))}
+        env.update(RUSTCACHE_IMAGE=image,RUSTCACHE_SECRET_FILE=str(secret),
+                   RUSTCACHE_HOST_PORT='0',RUSTCACHE_QUOTA_MB='32',RUSTCACHE_RESERVE_MB='1')
+        prefix=['docker','compose','-p',project,'-f',str(ROOT/'deploy/docker-compose.hardened.yml')]
+        def compose(*args,timeout=120):
+            return subprocess.check_output([*prefix,*args],env=env,cwd=ROOT,text=True,stderr=subprocess.STDOUT,timeout=timeout).strip()
+        try:
+            image_id=json.loads(docker('image','inspect',image))[0]['Id']
+            compose('up','-d','--no-build','--pull','never')
+            cid=compose('ps','-q','rustcache')
+            require(bool(cid),'container missing')
+            port=wait_ready(cid);state=inspect(cid);host=state['HostConfig']
+            require(state['Image']==image_id,'wrong image')
+            require(state['Config']['User']=='10001','wrong runtime UID')
+            require(host['ReadonlyRootfs'] is True,'root filesystem writable')
+            require(host['Memory']==host['MemorySwap']==2048*MIB,'memory/swap limit mismatch')
+            require(host['NanoCpus']==4_000_000_000 and host['PidsLimit']==128,'CPU/PID limit mismatch')
+            require('ALL' in host['CapDrop'],'capabilities not dropped')
+            require(any(s.split(':')[0]=='no-new-privileges' for s in host['SecurityOpt']),'no-new-privileges missing')
+            settings=dict(s.split('=',1) for s in state['Config']['Env'])
+            require('RUSTCACHE_PASSWORD' not in settings,'password in environment')
+            require(settings['RUSTCACHE_PASSWORD_FILE']=='/run/secrets/rustcache_password','wrong secret path')
+            mounts={m['Destination']:m for m in state['Mounts']}
+            require(mounts['/run/secrets/rustcache_password']['RW'] is False,'secret mount writable')
+            require(mounts['/data']['RW'] is True and mounts['/data']['Type']=='volume','data volume missing')
+            require(all(m['HostIp']=='127.0.0.1' for m in state['NetworkSettings']['Ports']['6380/tcp']),'non-loopback exposure')
+            status=dict(line.split(':',1) for line in docker('exec',cid,'cat','/proc/1/status').splitlines() if ':' in line)
+            require(int(status['Uid'].split()[1])==10001,'effective UID mismatch')
+            require(int(status['CapEff'].strip(),16)==0 and status['NoNewPrivs'].strip()=='1','process privileges mismatch')
+            payload=b'\x00z'*524288
+            with Client(port) as c:
+                require(c.cmd('GET','binary')[0]=='error','unauthenticated access')
+                require(c.cmd('AUTH','wrong')[0]=='error','wrong password accepted')
+                require(c.cmd('AUTH','test-only')==b'OK','secret authentication failed')
+                info=dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
+                for k,v in {'planned_memory_mb':544,'memory_budget_mb':2048,'request_slot_limit':8,
+                            'disk_reserve_bytes':MIB}.items():
+                    require(int(info[k.encode()])==v,'effective setting mismatch: '+k)
+                require(c.cmd('SET','binary',payload)==b'OK','binary write failed')
+                require(c.cmd('SET','ttl','ok','EX',600)==b'OK','TTL write failed')
+            compose('stop','-t','30','rustcache')
+            stopped=inspect(cid)['State']
+            require(stopped['ExitCode']==0 and not stopped['OOMKilled'],'unclean shutdown')
+            compose('start','rustcache');port=wait_ready(cid)
+            with Client(port) as c:
+                require(c.cmd('AUTH','test-only')==b'OK','restart authentication failed')
+                require(c.cmd('GET','binary')==payload,'binary recovery failed')
+                require(c.cmd('GET','ttl')==b'ok' and 0<c.cmd('TTL','ttl')<=600,'TTL recovery failed')
+            report.update(image_id=image_id,verified_records=2,read_only_root=True,secret_read_only=True,
+                          password_in_environment=False,uid=10001,memory_limit_bytes=2048*MIB,
+                          memory_plan_mib=544,active_slots=8,host_binding='127.0.0.1',complete=True)
+        except Exception as exc:
+            report['error']=str(exc);raise
+        finally:
+            try:compose('down','-v','--remove-orphans',timeout=120)
+            except Exception as exc:report['cleanup_error']=str(exc);report['complete']=False
+            save()
+    print(json.dumps(report,indent=2))
+    return 0 if report['complete'] else 1
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--image',required=True)
+    p.add_argument('--output',type=pathlib.Path,default=pathlib.Path('hardened-runtime-results.json'))
+    a=p.parse_args();raise SystemExit(run(a.image,a.output))
