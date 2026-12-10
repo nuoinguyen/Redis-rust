@@ -91,6 +91,8 @@ def original_runtime_base(recipe):
     # Reject multiple Debian stages or an unknown runtime rather than guess.
     matches=[]
     for line in recipe.splitlines():
+        if line.split()==['FROM','gcr.io/distroless/cc-debian13:debug-nonroot']:
+            matches.append('distroless-cc-debian13-debug-nonroot')
         fields=line.split()
         if len(fields)>=2 and fields[0]=='FROM' and fields[1].startswith('debian:'):
             require(len(fields)==2,'unexpected candidate runtime stage')
@@ -101,6 +103,7 @@ def original_runtime_base(recipe):
     return matches[0]
 def upgraded_recipe(original,runtime_base='bookworm'):
     base=original_runtime_base(original)
+    require(base in ('bookworm','trixie'),'APT upgrade variant requires Debian slim')
     require(runtime_base in ('bookworm','trixie'),'unsupported runtime base')
     lines=original.splitlines(keepends=True)
     index=next(i for i,line in enumerate(lines) if line.split()==['FROM','debian:'+base+'-slim'])
@@ -167,6 +170,7 @@ def run(candidate,sha,scanner,output,runtime_upgrade=False,runtime_base='bookwor
             recipe=original
             base=original_runtime_base(original.read_text())
             require(runtime_upgrade or runtime_base in ('bookworm',base),'runtime base requires upgrade variant')
+            require(not runtime_upgrade or base in ('bookworm','trixie'),'APT upgrade variant requires Debian slim')
             if not runtime_upgrade:runtime_base=base
             report['runtime_variant']=('debian-security-upgrade' if runtime_base=='bookworm' else 'debian-trixie-security-upgrade') if runtime_upgrade else 'original'
             report['runtime_base']=runtime_base

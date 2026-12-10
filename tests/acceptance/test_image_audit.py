@@ -27,6 +27,11 @@ class ImageAuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):original_runtime_base('FROM debian:trixie-slim AS extra\n')
         with self.assertRaises(ValueError):original_runtime_base('FROM debian:bookworm-slim\nFROM debian:unknown\n')
         self.assertIn('FROM debian:bookworm-slim\n',upgraded_recipe('FROM  debian:trixie-slim  \r\nUSER 10001\n'))
+    def test_distroless_experiment_recipe(self):
+        recipe='FROM rust:1-bookworm AS build\nFROM gcr.io/distroless/cc-debian13:debug-nonroot\nUSER 10001\n'
+        self.assertEqual(original_runtime_base(recipe),'distroless-cc-debian13-debug-nonroot')
+        with self.assertRaises(ValueError):upgraded_recipe(recipe,'trixie')
+        with self.assertRaises(ValueError):original_runtime_base(recipe+'FROM debian:trixie-slim\n')
     def test_upgrade_recipe(self):
         original='FROM rust:1-bookworm AS build\nFROM debian:bookworm-slim\nUSER 10001\n'
         patched=upgraded_recipe(original)

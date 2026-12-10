@@ -1,16 +1,18 @@
-# Experimental image only. Default Dockerfile and V1 release remain unchanged.
+# Isolated runtime experiment; do not promote without independent review.
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --locked --release -p rustcache-server --features experimental-v2
-FROM debian:trixie-slim
-# Patch the actual candidate runtime, not a separate scan-only image.
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*
-RUN useradd --system --uid 10001 rustcache && mkdir /data && chown 10001 /data
+# Debug variant supplies BusyBox for existing cgroup and disk telemetry.
+# The standard non-debug variant needs a separate telemetry design.
+FROM gcr.io/distroless/cc-debian13:debug-nonroot
+USER 0
+ENV PATH=/usr/local/bin:/usr/bin:/bin:/busybox
+RUN ["/busybox/sh", "-ec", "mkdir -p /data && chown 10001:10001 /data && chmod 0700 /data && printf 'rustcache:x:10001:10001:RustCache:/data:/sbin/nologin\\n' >> /etc/passwd && printf 'rustcache:x:10001:\\n' >> /etc/group"]
 COPY --from=build /src/target/release/rustcache /usr/local/bin/rustcache
 USER 10001
 ENV RUSTCACHE_ADDR=0.0.0.0:6380 RUSTCACHE_DB=/data/rustcache.redb RUSTCACHE_STORAGE_FORMAT=v2
 EXPOSE 6380
 VOLUME ["/data"]
-ENTRYPOINT ["rustcache"]
+ENTRYPOINT ["/usr/local/bin/rustcache"]
