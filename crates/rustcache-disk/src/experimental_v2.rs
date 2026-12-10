@@ -1,4 +1,4 @@
-//! Opt-in experimental adaptive storage. Not wired to the server or a stable disk format.
+//! Opt-in experimental adaptive storage. Not a stable disk format.
 use anyhow::{ensure,Result};
 use redb::{Database,ReadableTable,ReadableTableMetadata,TableDefinition,WriteTransaction};
 use std::{cell::Cell,collections::BTreeMap,fs::{self,OpenOptions},path::Path,sync::Arc};
@@ -24,6 +24,17 @@ fn part(id:&[u8],index:usize)->Vec<u8>{
     // Prefix length disambiguates variable binary keys and chunk ordinals.
     let mut k=Vec::with_capacity(6+id.len());k.extend_from_slice(&(id.len() as u16).to_be_bytes());
     k.extend_from_slice(id);k.extend_from_slice(&(index as u32).to_be_bytes());k
+}
+// One allocation per chunked key, not per chunk. The encoding remains
+// byte-for-byte compatible with the persisted V2 format.
+struct PartKey(Vec<u8>);
+impl PartKey{
+    fn new(id:&[u8])->Self{Self(part(id,0))}
+    fn at(&mut self,index:usize)->&[u8]{
+        let end=self.0.len();
+        self.0[end-4..].copy_from_slice(&(index as u32).to_be_bytes());
+        &self.0
+    }
 }
 fn ttl(id:&[u8],expiry:u64)->Vec<u8>{
     let mut k=Vec::with_capacity(8+id.len());k.extend_from_slice(&expiry.to_be_bytes());k.extend_from_slice(id);k
@@ -95,15 +106,17 @@ fn stage_counted<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl Int
             let new_parts=parts(new_len,chunk);
             // Verify each old chunk before replacing or deleting it. A
             // missing or malformed chunk is never silently overwritten.
-            for j in 0..old_parts.max(new_parts){
-                let p=part(id,j);
+            let count=old_parts.max(new_parts);
+            let mut key=(count!=0).then(||PartKey::new(id));
+            for j in 0..count{
+                let p=key.as_mut().expect("chunk key initialized").at(j);
                 let wanted=if j<new_parts{
                     let bytes=new.expect("nonempty chunked value").0;
                     let offset=j*chunk;
                     Some(&bytes[offset..(offset+chunk).min(bytes.len())])
                 }else{None};
                 let same={
-                    let previous=d.get(p.as_slice())?;
+                    let previous=d.get(p)?;
                     if j<old_parts{
                         let previous=previous.ok_or_else(||anyhow::anyhow!("missing old chunk"))?;
                         ensure!(previous.value().len()==(old_len-j*chunk).min(chunk),"invalid old chunk length");
@@ -116,10 +129,10 @@ fn stage_counted<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl Int
                 if same{stats.reused+=1;continue;}
                 match wanted{
                     Some(bytes)=>{
-                        d.insert(p.as_slice(),bytes)?;
+                        d.insert(p,bytes)?;
                         if j<old_parts{stats.replaced+=1;}else{stats.inserted+=1;}
                     }
-                    None=>{d.remove(p.as_slice())?;stats.removed+=1;}
+                    None=>{d.remove(p)?;stats.removed+=1;}
                 }
             }
             if old_expiry!=0{
@@ -131,12 +144,16 @@ fn stage_counted<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl Int
                 ensure!(t.insert(ttl(id,new_expiry).as_slice(),0)?.is_none(),"orphan destination ttl");
             }
             if let Some((bytes,expiry))=new{
-                let mut raw=Vec::with_capacity(16+if bytes.len()<=INLINE{bytes.len()}else{0});
-                raw.extend_from_slice(&expiry.to_be_bytes());
-                raw.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-                if bytes.len()<=INLINE{raw.extend_from_slice(bytes);}
-                let same=h.get(id)?.is_some_and(|v|v.value()==raw.as_slice());
-                if !same{h.insert(id,raw.as_slice())?;}
+                // Compare/encode the small header using bounded stack storage.
+                let mut raw=[0u8;16+INLINE];
+                raw[..8].copy_from_slice(&expiry.to_be_bytes());
+                raw[8..16].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+                let end=if bytes.len()<=INLINE{
+                    raw[16..16+bytes.len()].copy_from_slice(bytes);16+bytes.len()
+                }else{16};
+                let encoded=&raw[..end];
+                let same=h.get(id)?.is_some_and(|v|v.value()==encoded);
+                if !same{h.insert(id,encoded)?;}
             }else if old.is_some(){h.remove(id)?;}
         }
         if projection.after!=projection.before{m.insert(USED,projection.after)?;}
@@ -246,13 +263,16 @@ fn read_snapshot<T:Clone>(db:&Database,chunk:usize,keys:&[&[u8]],now:Option<u64>
     ensure!(chunk>0,"invalid chunk size");
     let tx=db.begin_read()?;
     let h=tx.open_table(HEAD)?;let d=tx.open_table(DATA)?;
-    let mut seen:BTreeMap<&[u8],(Option<T>,usize)>=BTreeMap::new();
-    let mut out=Vec::with_capacity(keys.len());let mut remaining=budget;
+    // GET avoids allocating a deduplication tree; MGET keeps only borrowed
+    // keys and output indices, not additional payload owners.
+    let mut seen:BTreeMap<&[u8],(usize,usize)>=BTreeMap::new();
+    let dedup=keys.len()>1;
+    let mut out:Vec<Option<T>>=Vec::with_capacity(keys.len());let mut remaining=budget;
     for &id in keys{
         ensure!(id.len()<=4096,"key too large");
-        if let Some((v,len))=seen.get(id){
-            remaining=remaining.checked_sub(*len).ok_or_else(||anyhow::anyhow!("response too large"))?;
-            out.push(v.clone());continue;
+        if let Some(&(index,len))=seen.get(id){
+            remaining=remaining.checked_sub(len).ok_or_else(||anyhow::anyhow!("response too large"))?;
+            out.push(out[index].clone());continue;
         }
         let mut charged=0;
         let value=if let Some(raw)=h.get(id)?{
@@ -262,16 +282,20 @@ fn read_snapshot<T:Clone>(db:&Database,chunk:usize,keys:&[&[u8]],now:Option<u64>
                 remaining=remaining.checked_sub(len).ok_or_else(||anyhow::anyhow!("response too large"))?;
                 let mut bytes=Vec::with_capacity(len);
                 if len<=INLINE{bytes.extend_from_slice(&raw.value()[16..]);}
-                else{for j in 0..parts(len,chunk){
-                    let p=part(id,j);let v=d.get(p.as_slice())?.ok_or_else(||anyhow::anyhow!("missing chunk"))?;
-                    let expected=(len-j*chunk).min(chunk);
-                    ensure!(v.value().len()==expected,"invalid chunk length");
-                    bytes.extend_from_slice(v.value());
-                }}
+                else{
+                    let mut key=PartKey::new(id);
+                    for j in 0..parts(len,chunk){
+                        let v=d.get(key.at(j))?.ok_or_else(||anyhow::anyhow!("missing chunk"))?;
+                        let expected=(len-j*chunk).min(chunk);
+                        ensure!(v.value().len()==expected,"invalid chunk length");
+                        bytes.extend_from_slice(v.value());
+                    }
+                }
                 Some(make(bytes,expiry))
             }
         }else{None};
-        seen.insert(id,(value.clone(),charged));out.push(value);
+        if dedup{seen.insert(id,(out.len(),charged));}
+        out.push(value);
     }
     Ok(out)
 }
@@ -362,8 +386,9 @@ fn migrate_v1_inner(source:&Path,destination:&Path,page_cache:usize,chunk:usize,
             if bytes.len()<=INLINE{
                 ensure!(&head.value()[16..]==bytes,"migrated inline mismatch");
             }else{
+                let mut key=PartKey::new(id);
                 for(j,part_bytes)in bytes.chunks(chunk).enumerate(){
-                    let p=part(id,j);let got=d.get(p.as_slice())?.ok_or_else(||anyhow::anyhow!("missing migrated chunk"))?;
+                    let got=d.get(key.at(j))?.ok_or_else(||anyhow::anyhow!("missing migrated chunk"))?;
                     ensure!(got.value()==part_bytes,"migrated chunk mismatch");
                 }
             }
@@ -532,9 +557,11 @@ impl ExperimentalDisk{
                     header(row.value())?
                 };
                 ensure!(actual==expiry,"stale expiry index");
-                for j in 0..parts(len,self.chunk){
-                    let p=part(&id,j);
-                    let removed=d.remove(p.as_slice())?.ok_or_else(||anyhow::anyhow!("missing expired chunk"))?;
+                let count=parts(len,self.chunk);
+                let mut key=(count!=0).then(||PartKey::new(&id));
+                for j in 0..count{
+                    let p=key.as_mut().expect("chunk key initialized").at(j);
+                    let removed=d.remove(p)?.ok_or_else(||anyhow::anyhow!("missing expired chunk"))?;
                     ensure!(removed.value().len()==(len-j*self.chunk).min(self.chunk),"invalid expired chunk length");
                 }
                 ensure!(h.remove(id.as_slice())?.is_some(),"missing expired header");
@@ -558,8 +585,10 @@ impl ExperimentalDisk{
             let(expiry,len)=header(v.value())?;
             count=count.checked_add(1).ok_or_else(||anyhow::anyhow!("entry count overflow"))?;
             logical=logical.checked_add(charge(id,len)).ok_or_else(||anyhow::anyhow!("quota overflow"))?;
-            for j in 0..parts(len,self.chunk){
-                let p=part(id,j);let v=d.get(p.as_slice())?.ok_or_else(||anyhow::anyhow!("missing chunk"))?;
+            let count_parts=parts(len,self.chunk);
+            let mut key=(count_parts!=0).then(||PartKey::new(id));
+            for j in 0..count_parts{
+                let v=d.get(key.as_mut().expect("chunk key initialized").at(j))?.ok_or_else(||anyhow::anyhow!("missing chunk"))?;
                 ensure!(v.value().len()==(len-j*self.chunk).min(self.chunk),"invalid chunk length");
                 chunks+=1;
             }
@@ -706,6 +735,42 @@ impl Transaction for ExperimentalTransaction{
 #[cfg(test)]
 mod tests{
 use super::*;
+
+#[test]
+fn reusable_chunk_key_matches_persisted_encoding(){
+    for id in [vec![],vec![0,255,0],vec![255;4096]]{
+        let mut key=PartKey::new(&id);
+        let ptr=key.0.as_ptr();
+        for j in [0,1,255,256,69,0]{
+            assert_eq!(key.at(j),part(&id,j).as_slice());
+            assert_eq!(key.0.as_ptr(),ptr);
+        }
+    }
+}
+
+#[test]
+fn large_value_single_and_duplicate_read_paths()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-readpath-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    for chunk in [60*1024,120*1024,240*1024]{
+        let path=root.0.join(format!("{chunk}.redb"));
+        let disk=ExperimentalDisk::create(&path,8*1024*1024,chunk)?;
+        let id=vec![255;4096];let v=value(MAX,7,100);
+        assert!(disk.apply(16*1024*1024,&Changes::from([(id.clone(),Some(v.clone())),(b"empty".to_vec(),Some(value(0,1,0)))]))?);
+        assert_eq!(disk.read_many(&[id.as_slice()],0,MAX)?[0].as_deref(),Some(&v));
+        assert!(disk.read_many(&[id.as_slice()],0,MAX-1).is_err());
+        let rows=disk.read_many(&[id.as_slice(),b"missing",b"empty",id.as_slice(),b"missing"],0,2*MAX)?;
+        assert!(Arc::ptr_eq(rows[0].as_ref().unwrap(),rows[3].as_ref().unwrap()));
+        assert!(rows[1].is_none()&&rows[4].is_none()&&rows[2].as_ref().unwrap().bytes.is_empty());
+        assert!(disk.read_many(&[id.as_slice(),id.as_slice()],0,2*MAX-1).is_err());
+        assert!(disk.read_many(&[id.as_slice()],100,0)?[0].is_none());
+        assert_eq!(disk.read(&id)?.unwrap().value.as_ref(),v.bytes.as_slice());
+        assert_eq!(disk.prune_expired(100,1)?,1);
+        assert_eq!(disk.verify()?.entries,1);
+    }
+    Ok(())
+}
+
 
 #[test]
 fn chunk_delta_writes_preserve_unchanged_pages()->Result<()>{
