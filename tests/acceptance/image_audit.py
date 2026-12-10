@@ -93,7 +93,7 @@ def original_runtime_base(recipe):
     for line in recipe.splitlines():
         if line.split()==['FROM','gcr.io/distroless/cc-debian13:debug-nonroot']:
             matches.append('distroless-cc-debian13-debug-nonroot')
-        if line.split()==['FROM','gcr.io/distroless/cc-debian13:nonroot']:
+        if len(line.split())==2 and re.fullmatch(r'gcr\.io/distroless/cc-debian13:nonroot(?:@sha256:[0-9a-f]{64})?',line.split()[1]) and line.split()[0]=='FROM':
             matches.append('distroless-cc-debian13-nonroot')
         fields=line.split()
         if len(fields)>=2 and fields[0]=='FROM' and fields[1].startswith('debian:'):
@@ -103,6 +103,18 @@ def original_runtime_base(recipe):
             matches.append(fields[1].split(':',1)[1].removesuffix('-slim'))
     require(len(matches)==1,'unexpected candidate runtime recipe')
     return matches[0]
+def pinned_nondebug_inputs(recipe):
+    """Validate literal, digest-pinned FROM references for shell-free experiment."""
+    stages=[line.split() for line in recipe.splitlines() if line.split()[:1]==['FROM']]
+    require(len(stages)==2,'expected two pinned image stages')
+    builder,runtime=stages
+    require(len(builder)==4 and builder[2:]==['AS','build'] and
+            re.fullmatch(r'rust:1-bookworm@sha256:[0-9a-f]{64}',builder[1]) is not None,
+            'unpinned or unexpected builder')
+    require(len(runtime)==2 and re.fullmatch(r'gcr\.io/distroless/cc-debian13:nonroot@sha256:[0-9a-f]{64}',runtime[1]) is not None,
+            'unpinned or unexpected runtime')
+    return {'builder':builder[1],'runtime':runtime[1]}
+
 def upgraded_recipe(original,runtime_base='bookworm'):
     base=original_runtime_base(original)
     require(base in ('bookworm','trixie'),'APT upgrade variant requires Debian slim')
@@ -176,6 +188,8 @@ def run(candidate,sha,scanner,output,runtime_upgrade=False,runtime_base='bookwor
             if not runtime_upgrade:runtime_base=base
             report['runtime_variant']=('debian-security-upgrade' if runtime_base=='bookworm' else 'debian-trixie-security-upgrade') if runtime_upgrade else 'original'
             report['runtime_base']=runtime_base
+            if base=='distroless-cc-debian13-nonroot':
+                report['pinned_base_images']=pinned_nondebug_inputs(original.read_text())
             if runtime_upgrade:
                 recipe=root/'Dockerfile'
                 recipe.write_text(upgraded_recipe(original.read_text(),runtime_base))

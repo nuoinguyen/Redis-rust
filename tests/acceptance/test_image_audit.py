@@ -60,6 +60,15 @@ class ImageAuditTests(unittest.TestCase):
         for name in DEBUG_TARGETS+SHELL_TARGETS:
             with self.assertRaises(ValueError):validate_components(dict(clean,**{name:{'present':True}}),True)
         with self.assertRaises(ValueError):validate_components(clean,False)
+    def test_pinned_nondebug_inputs(self):
+        from image_audit import pinned_nondebug_inputs
+        builder='rust:1-bookworm@sha256:'+'a'*64
+        runtime='gcr.io/distroless/cc-debian13:nonroot@sha256:'+'b'*64
+        recipe=f'FROM {builder} AS build\nFROM {runtime}\nUSER 10001\n'
+        self.assertEqual(pinned_nondebug_inputs(recipe),{'builder':builder,'runtime':runtime})
+        self.assertEqual(original_runtime_base(recipe),'distroless-cc-debian13-nonroot')
+        for bad in (recipe.replace('@sha256:'+'a'*64,''),recipe.replace('@sha256:'+'b'*64,''),recipe.replace('b'*64,'b'*63),recipe+'FROM debian:trixie-slim\n'):
+            with self.assertRaises(ValueError):pinned_nondebug_inputs(bad)
     def test_distroless_experiment_recipe(self):
         recipe='FROM rust:1-bookworm AS build\nFROM gcr.io/distroless/cc-debian13:debug-nonroot\nUSER 10001\n'
         self.assertEqual(original_runtime_base(recipe),'distroless-cc-debian13-debug-nonroot')
