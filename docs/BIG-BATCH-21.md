@@ -1,0 +1,3 @@
+# BB21 — config and authentication hardening
+
+BB20 full CI passed. Loader rejects invalid UTF-8 rather than silently applying defaults; pressure configuration validated before storage creation. Secret may come from one environment password or a bounded regular file, optionally removing one final LF/CRLF. No secret value in config errors or metrics. Per-connection consecutive failed AUTH limit default 5 (0 disables), reset on success, close after final error reply. Counters auth_failures and auth_limit_disconnects. Tests cover auth reset, re-auth failure, disconnect, subsequent connection, invalid/missing/conflicting config and no DB creation on invalid config. This is not a global brute-force defense or TLS implementation. No disk format change. Full CI required.

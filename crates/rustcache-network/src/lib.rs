@@ -56,7 +56,7 @@ impl RequestBudget {
         }
     }
 }
-pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group>, budget:Arc<RequestBudget>) -> Result<()> {
+pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group>, budget:Arc<RequestBudget>,auth_max_failures:u32) -> Result<()> {
     socket.set_nodelay(true)?;
     // On cancellation, drop receive allocation before the connection lease.
     let mut lease:Option<Arc<RequestLease>>=None;
@@ -64,6 +64,7 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
     let mut decoder=Decoder::default();
     let mut input = [0u8; 8192];
     let mut authorized = password.is_none();
+    let mut auth_failures=0u32;
     let mut frame_started:Option<Instant>=None;
     let mut client_name: Option<Vec<u8>> = None;
     let mut client_info: [Option<Vec<u8>>; 2] = [None,None];
@@ -100,7 +101,17 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
         let mut quit = false;
         let reply = if cmd == b"QUIT" && args.len()==1 { quit=true; Reply::Simple("OK".into()) }
         else if cmd == b"AUTH" {
-            rustcache_security::authenticate(password.as_deref().map(Vec::as_slice),&args,&mut authorized)
+            let reply=rustcache_security::authenticate(password.as_deref().map(Vec::as_slice),&args,&mut authorized);
+            if password.is_some(){
+                if matches!(&reply,Reply::Simple(_)){auth_failures=0;}
+                else{
+                    auth_failures=auth_failures.saturating_add(1);
+                    let close=auth_max_failures>0 && auth_failures>=auth_max_failures;
+                    store.note_auth_failure(close);
+                    if close {quit=true;}
+                }
+            }
+            reply
         } else if !authorized { Reply::Error("NOAUTH Authentication required".into()) }
         else if cmd == b"CLIENT" {
             match args.as_slice() {

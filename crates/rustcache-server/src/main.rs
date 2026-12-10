@@ -19,7 +19,7 @@ async fn shutdown_signal() {
 #[tokio::main]
 async fn main() -> Result<()> {
     let loader=rustcache_config::Loader::load()?;
-    let path=loader.path();
+    let path=loader.path()?;
     let args:Vec<_>=env::args().skip(1).collect();
     match args.as_slice() {
         []=>{},
@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
         [flag] if flag=="--storage-stats"=>return rustcache_disk::storage_stats(&path),
         _=>bail!("usage: rustcache [--check | --compact | --storage-stats]"),
     }
-    let rustcache_config::Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb}=loader.settings()?;
+    let rustcache_config::Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures}=loader.settings()?;
     let mut storage=Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?;
     storage.configure_disk_reserve(disk_reserve_bytes)?;
     if lfu {storage.frequency=Some(Frequency::new());}
@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
                 let (socket,_)=result?;
                 if let Ok(slot)=slots.clone().try_acquire_owned(){
                     let (store,work,password,group,budget)=(store.clone(),work.clone(),password.clone(),group.clone(),request_budget.clone());
-                    clients.spawn(async move {let _slot=slot; if let Err(e)=rustcache_network::connection(socket,store,work,password,frame_timeout,response_timeout,group,budget).await {eprintln!("connection closed: {e}");}});
+                    clients.spawn(async move {let _slot=slot; if let Err(e)=rustcache_network::connection(socket,store,work,password,frame_timeout,response_timeout,group,budget,auth_max_failures).await {eprintln!("connection closed: {e}");}});
                 }
             }
             _=clients.join_next(), if !clients.is_empty()=>{},

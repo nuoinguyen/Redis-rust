@@ -28,7 +28,9 @@ class Client:
 def start(path,mode,quota=16,extra=None):
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     env={**os.environ,'RUSTCACHE_ADDR':f'127.0.0.1:{port}','RUSTCACHE_DB':str(path),'RUSTCACHE_MODE':mode,'RUSTCACHE_PASSWORD':'test-only','RUSTCACHE_HOT_CACHE_MB':'1','RUSTCACHE_PAGE_CACHE_MB':'8','RUSTCACHE_LOGICAL_QUOTA_MB':str(quota),'RUSTCACHE_CLEANUP_MS':'50'}
-    env.update(extra or {})
+    for k,v in (extra or {}).items():
+        if v is None:env.pop(k,None)
+        else:env[k]=v
     p=subprocess.Popen([str(BIN)],env=env)
     for _ in range(100):
         if p.poll() is not None:raise RuntimeError(f'server exited {p.returncode}')

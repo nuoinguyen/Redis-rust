@@ -124,3 +124,7 @@ Configurable absolute response deadline, response timeout metric, explicit recei
 Disk transaction error latch enforced inside adapter, deterministic subprocess SIGKILL at staged-before-commit and committed-before-ack boundaries, verification of exact payloads, TTL index and logical quota, explicit CI evidence. BB19 full CI passed (13698 mixed operations, 77/77 records, zero OOM). Power loss and kill inside redb commit remain unverified; full-scale/NVMe and 30-minute soak remain open.
 
 BB20 follow-up: real server ambiguous acknowledgement test across three sizes and kill timings, verifies atomic MSET and TTL recovery plus subsequent write. Deterministic adapter boundaries complement this non-deterministic protocol experiment. Actual CI pending.
+
+## BB21 increment
+
+Fail-closed invalid UTF-8 config, early pressure validation, mutually exclusive direct/file password sources, bounded regular-file secret reads, per-connection AUTH failure disconnect and telemetry. No TLS or distributed rate limiting; use trusted network. BB20 full CI passed including three TCP crash trials. Full-scale dataset, NVMe and long soak remain separate gates.

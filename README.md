@@ -122,3 +122,7 @@ Optional sampled pressure now suppresses L1 promotion/publication and sweeps exp
 ## BB20 crash boundaries
 
 Storage adapter refuses commit after a failed transaction operation, even if a caller catches the error. CI uses test-only child processes to stage multiple changes, kill before commit or after commit before acknowledgement, reopen redb and verify exact values, TTL index and quota. These are controlled transaction boundaries, not power-loss or a deterministic kill inside redb's commit implementation. See docs/BIG-BATCH-20.md.
+
+## BB21 config and authentication
+
+Use either `RUSTCACHE_PASSWORD` or `RUSTCACHE_PASSWORD_FILE` (regular file, 1–4096 bytes after optional final LF/CRLF), never both. Password file path is supplied only via environment. Invalid UTF-8 environment settings fail closed. `RUSTCACHE_AUTH_MAX_FAILURES` defaults to 5 consecutive failed AUTH attempts per connection, resets on successful AUTH; 0 disables disconnect. This is not IP-based rate limiting; RESP transport is plaintext, use loopback/private trusted network or an external TLS proxy. Never expose unauthenticated or plaintext credentials on untrusted networks. See docs/BIG-BATCH-21.md.

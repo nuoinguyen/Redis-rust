@@ -1,4 +1,4 @@
-# RUSTCACHE_CONFIG=deploy/rustcache.toml; environment overrides; password only via environment.
+# RUSTCACHE_CONFIG=deploy/rustcache.toml; environment overrides; password via RUSTCACHE_PASSWORD or RUSTCACHE_PASSWORD_FILE environment.
 RUSTCACHE_ADDR = "127.0.0.1:6380"
 RUSTCACHE_DB = "rustcache.redb"
 RUSTCACHE_MODE = "hybrid"
@@ -22,3 +22,6 @@ RUSTCACHE_MEMORY_BUDGET_MB = 0
 
 # Absolute deadline for transmitting a complete response.
 RUSTCACHE_RESPONSE_TIMEOUT_MS = 30000
+
+# Failed AUTH attempts per connection; zero disables this limit.
+RUSTCACHE_AUTH_MAX_FAILURES = 5

@@ -82,3 +82,48 @@ def active_request_budget_test(path):
             assert idle.read()==b'PONG'
     finally:p.kill();p.wait()
     print('active request memory admission, timeout and pipeline: PASS')
+
+def authentication_config_test(root):
+    secret=root/'secret'
+    secret.write_bytes(b'test-only\r\n')
+    p,port=start(root/'auth-file.redb','disk',16,{
+        'RUSTCACHE_PASSWORD':None,'RUSTCACHE_PASSWORD_FILE':str(secret),'RUSTCACHE_AUTH_MAX_FAILURES':'3'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('GET','hidden')[0]=='error'
+            assert c.cmd('AUTH','bad')[0]=='error'
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('SET','hidden','ok')==b'OK'
+            assert c.cmd('AUTH','bad')[0]=='error'
+            assert c.cmd('GET','hidden')[0]=='error'
+            assert c.cmd('AUTH','bad')[0]=='error'
+            assert c.cmd('AUTH','bad')[0]=='error'
+            try:assert c.s.recv(1)==b''
+            except ConnectionResetError:pass
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('GET','hidden')==b'ok'
+            info=dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
+            assert int(info[b'auth_failures'])==4
+            assert int(info[b'auth_limit_disconnects'])==1
+            assert b'test-only' not in c.cmd('INFO')
+    finally:p.kill();p.wait()
+    # Bad configuration must fail before database creation. Sanitize inherited
+    # RustCache settings to make tests independent of the invoking shell.
+    env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
+    cases=[({'RUSTCACHE_PASSWORD':'direct','RUSTCACHE_PASSWORD_FILE':str(secret)},b'configure only one'),
+           ({'RUSTCACHE_PASSWORD_FILE':str(root/'missing-secret')},b'cannot open password file'),
+           ({'RUSTCACHE_PASSWORD_FILE':str(root)},b'password file must be regular'),
+           ({'RUSTCACHE_AUTH_MAX_FAILURES':'101'},b'invalid authentication failure limit'),
+           ({'RUSTCACHE_MEMORY_HIGH_MB':'1'},b'pressure thresholds require'),
+           ({'RUSTCACHE_ADDR':'0.0.0.0:6380'},b'password required')]
+    if os.name=='posix':
+        cases.extend([({'RUSTCACHE_MODE':os.fsdecode(b'\xff')},b'invalid UTF-8 in RUSTCACHE_MODE'),
+                      ({'RUSTCACHE_PASSWORD':os.fsdecode(b'\xff')},b'invalid UTF-8 in RUSTCACHE_PASSWORD')])
+    for i,(settings,error) in enumerate(cases):
+        path=root/f'invalid-config-{i}.redb'
+        result=subprocess.run([str(BIN)],env={**env,'RUSTCACHE_DB':str(path),**settings},
+                              capture_output=True,timeout=10)
+        assert result.returncode!=0 and error in result.stderr,result.stderr
+        assert not path.exists(),path
+    print('authentication secret file, attempt limit and fail-closed config: PASS')

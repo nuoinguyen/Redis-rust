@@ -149,3 +149,7 @@ Network uses a configurable whole-response deadline, closes a partially written 
 ## BB20 transaction failure boundary
 
 DiskTransaction marks itself failed before each operation and clears the latch only on successful return. Stage::QuotaRejected is a non-mutating success outcome; any other operation error or unwinding panic leaves the latch set. Commit refuses poisoned transactions; dropping aborts staged state. No change to redb durability or disk format. Test-only subprocess fixtures stop at fully staged/uncommitted and fully committed/pre-ack boundaries; production server has no crash trigger. Exact values, quota and expiry index checked after actual SIGKILL.
+
+## BB21 authentication and config hardening
+
+Loader distinguishes missing from malformed environment values and rejects invalid UTF-8 without echoing contents. Password comes from one environment variable or one regular secret file (bounded read, optional final LF/CRLF); never TOML. Invalid pressure thresholds reject before storage open. Network counts consecutive failed AUTH on each configured-password connection, resets on success, sends error and closes at configurable limit (default 5; 0 disables). INFO/Prometheus expose aggregate counters only. No IP-wide throttling, TLS, ACL or brute-force resistance across reconnects claimed.
