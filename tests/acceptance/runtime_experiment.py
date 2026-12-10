@@ -10,7 +10,13 @@ BASELINE={'candidate_sha':'89752f59c3bf602fb11e54d528321cd54b531c2e',
           'scan_sha256':'ae4b4d1e4f57e4899c31cfe539cb0d35e234b1091e6dc243799962844e539d08',
           'database_sha256':'59c9d4a8372b375037e49cbb8d12f8862ca1d539c07490352559d6eeb8c93d40',
           'os_packages':78,'findings':184,'high':46,'critical':0}
-TARGETS=('busybox/busybox','busybox/cat','busybox/stat','busybox/df','usr/local/bin/rustcache')
+EXECUTABLE='usr/local/bin/rustcache'
+DEBUG_TARGETS=('busybox/busybox','busybox/cat','busybox/stat','busybox/df')
+SHELL_TARGETS=tuple(f'{directory}/{name}' for directory in ('bin','usr/bin','sbin','usr/sbin','busybox')
+                    for name in ('sh','bash','dash','ash','ksh','zsh','busybox'))
+TARGETS=tuple(sorted(set((EXECUTABLE,)+DEBUG_TARGETS+SHELL_TARGETS)))
+SHELL_FREE='distroless-cc-debian13-nonroot'
+DEBUG='distroless-cc-debian13-debug-nonroot'
 def layer_inventory(layer,previous):
     removed=set();added={}
     for entry in layer:
@@ -34,10 +40,14 @@ def layer_inventory(layer,previous):
                     require(len(versions)==1,'ambiguous BusyBox embedded version')
                     row['embedded_version']=versions[0]
                 added[name]=row
-            else:
+            elif name in DEBUG_TARGETS:
                 require(entry.issym() and entry.linkname=='/busybox/busybox','unexpected telemetry applet')
                 added[name]={'symlink':entry.linkname}
-        elif any(t.startswith(name+'/') for t in TARGETS):
+            else:
+                # Presence, including a symlink or hardlink, is sufficient
+                # to reject a known shell path in the non-debug variant.
+                added[name]={'present':True}
+        elif any(t.startswith(name+'/') for t in (EXECUTABLE,)+DEBUG_TARGETS):
             require(entry.isdir(),'unsupported runtime ancestor replacement')
     for name in removed:previous.pop(name,None)
     previous.update(added)
@@ -60,12 +70,21 @@ def components(archive,summary):
                 equal('sha256:'+hashlib.file_digest(src,'sha256').hexdigest(),expected,'component layer hash')
             with tarfile.open(fileobj=outer.extractfile(name),mode='r|*') as layer:
                 layer_inventory(layer,rows)
-    equal(set(rows),set(TARGETS),'component coverage')
+    shell_free=summary['runtime_base']==SHELL_FREE
+    validate_components(rows,shell_free)
     return {'layer_digests_verified':len(layers),'components':rows,
-            'non_dpkg_component_review':'PENDING','scope':'static binary hashes and embedded version; not a BusyBox vulnerability scan'}
+            'known_shell_paths_absent':not any(k in rows for k in DEBUG_TARGETS+SHELL_TARGETS),
+            'non_dpkg_component_review':'PENDING','scope':'static known-path inventory, not exhaustive executable inventory or vulnerability scan'}
+
+def validate_components(rows,shell_free):
+    require(EXECUTABLE in rows,'missing RustCache executable')
+    if shell_free:
+        require(not any(k in rows for k in DEBUG_TARGETS+SHELL_TARGETS),'unexpected shell or BusyBox path')
+    else:
+        require(all(k in rows for k in DEBUG_TARGETS),'missing debug telemetry component')
 
 def comparison(summary):
-    equal(summary['runtime_base'],'distroless-cc-debian13-debug-nonroot','runtime experiment')
+    require(summary['runtime_base'] in (DEBUG,SHELL_FREE),'runtime experiment')
     actual={'candidate_sha':summary['candidate_sha'],'image_id':summary['image_id'],
             'scan_sha256':summary['scan_sha256'],'database_sha256':summary['database_sha256'],
             'os_packages':summary['os_packages'],'findings':summary['findings'],

@@ -56,6 +56,8 @@ def run(image,output,storage_format='v1'):
             status_raw=(docker('exec',cid,'rustcache','--runtime-probe','pid1-status') if storage_format=='v2' else docker('exec',cid,'cat','/proc/1/status'))
             status=dict(line.split(':',1) for line in status_raw.splitlines() if ':' in line)
             require(int(status['Uid'].split()[1])==10001,'effective UID mismatch')
+            if storage_format=='v2':
+                require(int(status['Gid'].split()[1])==10001,'effective GID mismatch')
             require(int(status['CapEff'].strip(),16)==0 and status['NoNewPrivs'].strip()=='1','process privileges mismatch')
             payload=b'\x00z'*524288
             with Client(port) as c:

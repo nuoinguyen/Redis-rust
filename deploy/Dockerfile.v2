@@ -1,17 +1,21 @@
-# Isolated runtime experiment; do not promote without independent review.
+# Isolated shell-free runtime experiment; no production promotion.
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --locked --release -p rustcache-server --features experimental-v2
-# Debug variant supplies BusyBox for existing cgroup and disk telemetry.
-# The standard non-debug variant needs a separate telemetry design.
-FROM gcr.io/distroless/cc-debian13:debug-nonroot
-USER 0
-ENV PATH=/usr/local/bin:/usr/bin:/bin:/busybox
-RUN ["/busybox/sh", "-ec", "mkdir -p /data && chown 10001:10001 /data && chmod 0700 /data && printf 'rustcache:x:10001:10001:RustCache:/data:/sbin/nologin\\n' >> /etc/passwd && printf 'rustcache:x:10001:\\n' >> /etc/group"]
+# Prepare explicit account and private data directory in the build stage.
+# No shell, package manager or RUN instruction in the final image.
+RUN mkdir -p /runtime/data && chmod 0700 /runtime/data \
+    && printf 'root:x:0:0:root:/root:/sbin/nologin\nrustcache:x:10001:10001:RustCache:/data:/sbin/nologin\n' > /runtime/passwd \
+    && printf 'root:x:0:\nrustcache:x:10001:\n' > /runtime/group
+FROM gcr.io/distroless/cc-debian13:nonroot
+COPY --from=build /runtime/passwd /etc/passwd
+COPY --from=build /runtime/group /etc/group
+COPY --from=build --chown=10001:10001 /runtime/data /data
 COPY --from=build /src/target/release/rustcache /usr/local/bin/rustcache
 USER 10001
+ENV PATH=/usr/local/bin:/usr/bin:/bin
 ENV RUSTCACHE_ADDR=0.0.0.0:6380 RUSTCACHE_DB=/data/rustcache.redb RUSTCACHE_STORAGE_FORMAT=v2
 EXPOSE 6380
 VOLUME ["/data"]

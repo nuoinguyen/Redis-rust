@@ -52,9 +52,18 @@ class ImageAuditTests(unittest.TestCase):
         self.assertNotIn('busybox/cat',rows)
         with self.assertRaises(ValueError):layer([('busybox/cat','/bin/other')],rows)
         with self.assertRaises(ValueError):layer([('busybox/busybox',b'bad')],rows)
+    def test_shell_free_inventory_rejects_known_shell_paths(self):
+        from runtime_experiment import validate_components,EXECUTABLE,DEBUG_TARGETS,SHELL_TARGETS
+        clean={EXECUTABLE:{'sha256':'a'*64,'bytes':123}}
+        validate_components(clean,True)
+        with self.assertRaises(ValueError):validate_components({},True)
+        for name in DEBUG_TARGETS+SHELL_TARGETS:
+            with self.assertRaises(ValueError):validate_components(dict(clean,**{name:{'present':True}}),True)
+        with self.assertRaises(ValueError):validate_components(clean,False)
     def test_distroless_experiment_recipe(self):
         recipe='FROM rust:1-bookworm AS build\nFROM gcr.io/distroless/cc-debian13:debug-nonroot\nUSER 10001\n'
         self.assertEqual(original_runtime_base(recipe),'distroless-cc-debian13-debug-nonroot')
+        self.assertEqual(original_runtime_base(recipe.replace(':debug-nonroot',':nonroot')),'distroless-cc-debian13-nonroot')
         with self.assertRaises(ValueError):upgraded_recipe(recipe,'trixie')
         with self.assertRaises(ValueError):original_runtime_base(recipe+'FROM debian:trixie-slim\n')
     def test_upgrade_recipe(self):

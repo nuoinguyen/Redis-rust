@@ -93,6 +93,8 @@ def original_runtime_base(recipe):
     for line in recipe.splitlines():
         if line.split()==['FROM','gcr.io/distroless/cc-debian13:debug-nonroot']:
             matches.append('distroless-cc-debian13-debug-nonroot')
+        if line.split()==['FROM','gcr.io/distroless/cc-debian13:nonroot']:
+            matches.append('distroless-cc-debian13-nonroot')
         fields=line.split()
         if len(fields)>=2 and fields[0]=='FROM' and fields[1].startswith('debian:'):
             require(len(fields)==2,'unexpected candidate runtime stage')
