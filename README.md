@@ -106,3 +106,7 @@ Optional sampled pressure now suppresses L1 promotion/publication and sweeps exp
 ## BB16 filesystem headroom
 
 `RUSTCACHE_DISK_RESERVE_MB` (default 0) enables Unix statvfs available-space admission before value-writing transactions. Requires available bytes >= configured reserve + incoming encoded key/value bytes; group batches are checked once conservatively before staging. Reads, DEL and TTL deletion remain available (may still require transaction space). Unsupported platforms or initial sample failure reject enabled configuration; subsequent sampling failure rejects value writes. This is not a physical reservation or guarantee against ENOSPC; external writers, quotas, redb allocation and copy-on-write overhead can exceed the estimate. Use filesystem quotas and independent recovery space. See docs/BIG-BATCH-16.md.
+
+## BB17 storage maintenance
+
+`rustcache --storage-stats` is an offline diagnostic (stop server first). `--compact` now reports page and filesystem allocation statistics before/after compaction. Identical payload+expiry writes and absent deletes skip unnecessary table mutations; unchanged TTL index rows are not rewritten. Existing durability and data format remain unchanged. See docs/BIG-BATCH-17.md.

@@ -96,12 +96,30 @@ fn mutate(quota:u64, tx:&WriteTransaction, changes:&Mutations) -> Result<Stage> 
         if total>quota && total>before { return Ok(Stage::QuotaRejected); }
         let mut raw=Vec::new();
         for (k,new) in changes {
-            let old_expiry=table.get(k.as_slice())?.map(|v|Entry::expiry(v.value())).transpose()?.flatten();
-            if let Some(ts)=old_expiry { let ik=expiry_key(ts,k); index.remove(ik.as_slice())?; }
+            // Compare against the current transaction snapshot, including prior
+            // stages in a group. Avoid rewriting identical entries or unchanged
+            // TTL index rows. Never skip a changed expiry or changed payload.
+            let (old_expiry,unchanged,exists)={
+                let old=table.get(k.as_slice())?;
+                match old {
+                    Some(old)=>{
+                        let bytes=old.value();
+                        let expiry=Entry::expiry(bytes)?;
+                        let same=new.as_ref().is_some_and(|e|e.expires_ms==expiry && e.value.as_ref()==&bytes[8..]);
+                        (expiry,same,true)
+                    }
+                    None=>(None,new.is_none(),false)
+                }
+            };
+            if unchanged {continue;}
+            let new_expiry=new.as_ref().and_then(|e|e.expires_ms);
+            if old_expiry!=new_expiry {
+                if let Some(ts)=old_expiry {let ik=expiry_key(ts,k);index.remove(ik.as_slice())?;}
+                if let Some(ts)=new_expiry {let ik=expiry_key(ts,k);index.insert(ik.as_slice(),0u8)?;}
+            }
             if let Some(e)=new {
-                e.encode_into(&mut raw); table.insert(k.as_slice(),raw.as_slice())?;
-                if let Some(ts)=e.expires_ms { let ik=expiry_key(ts,k); index.insert(ik.as_slice(),0u8)?; }
-            } else { table.remove(k.as_slice())?; }
+                e.encode_into(&mut raw);table.insert(k.as_slice(),raw.as_slice())?;
+            } else if exists {table.remove(k.as_slice())?;}
         }
         if total!=before {meta.insert(USED,total)?;}
         Ok(Stage::Applied)
@@ -140,6 +158,30 @@ fn verify_schema(db:&Database)->Result<Integrity> {
     Ok(report)
 }
 
+/// Offline diagnostic: redb statistics are obtained without committing the
+/// diagnostic transaction. Never call this on the live command/metrics path.
+fn report_storage(db:&Database,path:&str,phase:&str)->Result<()> {
+    let tx=db.begin_write()?;
+    let stats=tx.stats()?;
+    println!("storage_phase={phase} page_size={} allocated_pages={} leaf_pages={} branch_pages={} stored_bytes={} metadata_bytes={} fragmented_bytes={} tree_height={}",
+        stats.page_size(),stats.allocated_pages(),stats.leaf_pages(),stats.branch_pages(),stats.stored_bytes(),stats.metadata_bytes(),stats.fragmented_bytes(),stats.tree_height());
+    tx.abort()?;
+    let meta=std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let allocated=meta.blocks().checked_mul(512).ok_or_else(||anyhow!("allocated file size overflow"))?;
+        println!("storage_phase={phase} file_length_bytes={} allocated_file_bytes={allocated}",meta.len());
+    }
+    #[cfg(not(unix))]
+    println!("storage_phase={phase} file_length_bytes={} allocated_file_bytes=unavailable",meta.len());
+    Ok(())
+}
+pub fn storage_stats(path:&str)->Result<()> {
+    let db=Database::open(path)?;
+    report_storage(&db,path,"inspect")
+}
+
 // Maintenance is an offline operation on an existing file. redb owns its
 // exclusive database lock for the entire verification / compaction session.
 pub fn maintenance(path:&str,compact:bool)->Result<()> {
@@ -147,9 +189,11 @@ pub fn maintenance(path:&str,compact:bool)->Result<()> {
     let mut db=Database::open(path)?;
     let expected=verify_schema(&db)?;
     if compact {
+        report_storage(&db,path,"before")?;
         let changed=db.compact()?;
         let actual=verify_schema(&db)?;
         if actual!=expected {bail!("integrity summary changed during compaction");}
+        report_storage(&db,path,"after")?;
         println!("compacted={changed}");
     }
     let after=std::fs::metadata(path)?.len();
@@ -252,6 +296,40 @@ impl Transaction for DiskTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identical_writes_and_ttl_index_transitions()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-identical-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let db=Disk::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024)?;
+            let now=rustcache_expiration::now_ms();
+            let make=|ttl:u64,value:&[u8]|->Result<Entry>{
+                let mut raw=ttl.to_be_bytes().to_vec();raw.extend_from_slice(value);Entry::decode(&raw)
+            };
+            let first=make(now+60000,b"same")?;
+            let same= BTreeMap::from([(b"key".to_vec(),Some(first.clone()))]);
+            let tx=db.begin()?;
+            assert_eq!(tx.stage(1024,&same)?,Stage::Applied);
+            assert_eq!(tx.stage(1024,&same)?,Stage::Applied);
+            tx.commit()?;
+            assert_eq!(db.verify()?,Integrity{entries:1,ttl_entries:1,logical_bytes:15});
+            let tx=db.begin()?;
+            let replace=BTreeMap::from([(b"key".to_vec(),Some(make(now+60000,b"diff")?))]);
+            assert_eq!(tx.stage(1024,&replace)?,Stage::Applied);tx.commit()?;
+            assert_eq!(db.read(b"key")?.unwrap().value.as_ref(),b"diff");
+            assert_eq!(db.verify()?.ttl_entries,1);
+            let tx=db.begin()?;
+            let extend=BTreeMap::from([(b"key".to_vec(),Some(make(now+120000,b"diff")?))]);
+            assert_eq!(tx.stage(1024,&extend)?,Stage::Applied);tx.commit()?;
+            assert_eq!(db.read(b"key")?.unwrap().expires_ms,Some(now+120000));
+            let tx=db.begin()?;
+            let clear=BTreeMap::from([(b"key".to_vec(),Some(make(0,b"diff")?)),(b"absent".to_vec(),None)]);
+            assert_eq!(tx.stage(1024,&clear)?,Stage::Applied);tx.commit()?;
+            assert_eq!(db.verify()?.ttl_entries,0);
+            assert_eq!(db.verify()?.logical_bytes,15);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
     #[test]
     fn backend_staging_rollback_and_cleanup_contract()->Result<()> {
         let path=std::env::temp_dir().join(format!("rustcache-contract-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));

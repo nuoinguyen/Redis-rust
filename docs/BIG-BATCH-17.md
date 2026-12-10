@@ -1,0 +1,3 @@
+# BB17 — storage churn and offline diagnostics
+
+Identical value and expiry writes bypass entries/index updates, absent deletes bypass removal, and changed payload with unchanged expiry keeps the TTL index. Quota projection still precedes staging, commits are not skipped, cache publication remains post-commit. Offline stats uses redb transaction stats and aborts the diagnostic transaction; compaction reports before/after stats and checks logical integrity summary. Heavy scans are intentionally not in INFO. Unix allocated bytes from st_blocks; no device write-amplification claim. Regression covers repeated staging, same-size changed value, changed/cleared expiry, absent delete and maintenance CLI. Full-scale and hardware acceptance remain open.

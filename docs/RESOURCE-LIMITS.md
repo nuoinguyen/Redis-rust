@@ -51,3 +51,7 @@ Set RUSTCACHE_DISK_RESERVE_MB on supported Unix to preserve best-effort free hea
 ### Updated stress provisioning and storage accounting (BB16)
 
 Supersedes the earlier 3x headroom recommendation for dataset_stress.py. BB15 observed apparent file length ~4x logical bytes. The runner now requires free volume bytes >= 5 * payload bytes + 256 MiB, a conservative test policy rather than a capacity guarantee. For 20 GiB this is 100 GiB + 256 MiB free. It records file length, allocated blocks and filesystem available space before writes, after writes and after restart. Sparse file length is not necessarily physical allocation; neither metric is device/flash write amplification. CI 48504770796 passed scaled dataset stress; full-scale still NOT_RUN.
+
+## BB17 offline storage diagnostics
+
+Stop the server first, then `RUSTCACHE_DB=/path/to/file.redb rustcache --storage-stats` or `--compact`. Reports redb page size, allocated/leaf/branch pages, stored/metadata/fragmented bytes and file length; Unix allocated bytes are st_blocks * 512. Redb fragmentation statistics are engine-defined, not a promise of reclaimable disk space. Compaction may need extra free space and time; retain a verified backup before maintenance. No automatic online compaction or guaranteed reduction. Identical writes skip page/index updates but still follow durable transaction acknowledgement.

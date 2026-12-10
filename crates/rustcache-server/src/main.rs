@@ -25,7 +25,8 @@ async fn main() -> Result<()> {
         []=>{},
         [flag] if flag=="--check"=>return rustcache_disk::maintenance(&path,false),
         [flag] if flag=="--compact"=>return rustcache_disk::maintenance(&path,true),
-        _=>bail!("usage: rustcache [--check | --compact]"),
+        [flag] if flag=="--storage-stats"=>return rustcache_disk::storage_stats(&path),
+        _=>bail!("usage: rustcache [--check | --compact | --storage-stats]"),
     }
     let rustcache_config::Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us,group_adaptive}=loader.settings()?;
     let mut storage=Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?;

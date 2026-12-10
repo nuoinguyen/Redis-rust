@@ -133,3 +133,7 @@ Hybrid checks pressure and configured weighted capacity before L1 promotion and 
 ## BB16 disk capacity boundary
 
 Disk crate owns Unix statvfs wrapper with checked block arithmetic and available (unprivileged) blocks. Hybrid samples before beginning value-write transactions under writer gate; reserve + incoming encoded bytes is a conservative admission estimate, not predicted file growth. Group batches reject as a whole before staging on capacity failure. Delete/TTL paths bypass guard, not storage errors. INFO and Prometheus report capacity sample validity and counters. No new disk schema. Disk mutation reuses a scratch encoding buffer and avoids rewriting logical quota metadata if unchanged; no change to TTL index semantics or commit durability.
+
+## BB17 storage maintenance boundary
+
+Disk mutation compares existing encoded payload and expiry with the requested entry; identical puts and absent deletes skip data/index changes, changed value with unchanged expiry skips index rewrite. Quota projection remains unchanged, transaction staging and acknowledgement semantics are preserved. Offline --storage-stats obtains redb statistics in an aborted diagnostic write transaction; --compact reports before/after page stats and allocated file bytes. Never run heavy diagnostics on the online INFO path. No format migration, page-size change or automatic compaction.
