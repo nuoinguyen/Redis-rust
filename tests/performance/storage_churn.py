@@ -93,15 +93,50 @@ def run_case(path,size):
     out['verified_records']=N+1;out['complete']=True
     return out
 
+def boundary_case(path,size,key_size):
+    # Probe allocator boundaries while preserving v1 encoding. Fresh DB per
+    # case, same record count and durability. No assumption of a threshold.
+    count=4
+    def key(i):
+        prefix=f'{i:04d}'.encode()
+        return prefix+b'k'*(key_size-len(prefix))
+    p,port=start(path,'disk',128,{'RUSTCACHE_CLEANUP_MS':'60000','RUSTCACHE_GROUP_COMMIT_US':'0','RUSTCACHE_DISK_EVICTION':'noeviction'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            before=snapshot(path,c,'empty',0)
+            begin=time.monotonic()
+            for i in range(count):
+                assert c.cmd('SET',key(i),payload(i,0,size))==b'OK'
+            after=snapshot(path,c,'populated',time.monotonic()-begin)
+            assert after['logical_bytes']==count*(key_size+size+8)
+            for i in range(count):assert c.cmd('GET',key(i))==payload(i,0,size)
+        stop(p)
+    finally:
+        if p.poll() is None:p.kill();p.wait()
+    stats=offline(path,'--storage-stats')
+    integrity=offline(path,'--check')
+    assert 'integrity=ok' in integrity and f'entries={count} ' in integrity,integrity
+    allocated=after['allocated_file_bytes']
+    delta=None if allocated is None else allocated-before['allocated_file_bytes']
+    return {'payload_bytes':size,'key_bytes':key_size,'encoded_value_bytes':size+8,
+        'records':count,'before':before,'after':after,'allocated_delta_bytes':delta,
+        'allocated_delta_per_logical_byte':None if delta is None else delta/after['logical_bytes'],
+        'file_stats':stats,'integrity':integrity,'verified_records':count}
+
 def main():
     output=ROOT/'storage-churn-results.json'
     report={'scope':'small CI storage reuse/compaction experiment, not hardware write amplification',
-            'sha':os.getenv('GITHUB_SHA','local'),'complete':False,'cases':[]}
+            'sha':os.getenv('GITHUB_SHA','local'),'complete':False,'cases':[],'boundary_cases':[]}
     try:
         with tempfile.TemporaryDirectory() as tmp:
             for size in (1000*1024,1024*1024):
                 report['cases'].append(run_case(pathlib.Path(tmp)/f'{size}.redb',size))
                 output.write_text(json.dumps(report,indent=2)+'\n')
+            for key_size in (8,1024):
+                for size in (1020*1024,1023*1024,1024*1024-16,1024*1024):
+                    report['boundary_cases'].append(boundary_case(pathlib.Path(tmp)/f'boundary-{key_size}-{size}.redb',size,key_size))
+                    output.write_text(json.dumps(report,indent=2)+'\n')
         report['complete']=True
         print(json.dumps(report,indent=2))
     except Exception as e:

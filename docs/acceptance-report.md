@@ -41,3 +41,7 @@ BB20 adds mandatory test evidence for transaction failure latch, controlled stag
 ## BB20 verified crash recovery
 
 Commit 1e486dedcb8b22148011b2285e0ba4a28dc2bd2a, CI [48508581043](https://github.com/nuoinguyen/Redis-rust/actions/runs/48508581043): all steps passed. Controlled staged and committed crash boundaries both signal 9, integrity ok. All three TCP MSET trials recovered old/old (rolled back or not started), anchor and pair verified. Committed-without-observed-ACK outcome covered at disk fixture boundary, not observed in TCP trials. No proof of mid-commit or power-loss recovery. BB21 requires new CI.
+
+## BB22 verified resource and encoding baseline
+
+Commit c682f3b9396ce821378d7f78166e9e0a21aadc23, CI [48510335299](https://github.com/nuoinguyen/Redis-rust/actions/runs/48510335299): full success. Scaled dataset 320/320 acknowledged/verified, cgroup 256 MiB, application plan 224 MiB, observed write peak 269086720 bytes, restart peak 268435456 (explicit 4 MiB tolerance). Allocated/logical 2.0018255795653057; apparent/logical 4.00466432759678. Direct encoding did not measurably reduce these space ratios. Churn 1000 KiB/1024 KiB cases verified 17/17 each, compaction allocated bytes unchanged at 19468288/40439808. Mixed workload verified 77 records. Soak run 48509570626 on c9c7b61 observed in progress; full 20 GiB and NVMe still NOT_RUN. BB23 needs new evidence.
