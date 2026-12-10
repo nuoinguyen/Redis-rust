@@ -147,7 +147,7 @@ def maintenance_test(path):
     try:
         with Client(port) as c:
             assert c.cmd('AUTH','test-only')==b'OK'
-            assert c.cmd('SET','keep',b'binary\\x00value','EX',600)==b'OK'
+            assert c.cmd('SET','keep',b'binary\x00value','EX',600)==b'OK'
             assert c.cmd('SET','plain','v')==b'OK'
             for i in range(16):assert c.cmd('SET',f'delete:{i}',b'x'*65536)==b'OK'
             assert c.cmd('DEL',*(f'delete:{i}' for i in range(16)))==16
@@ -162,11 +162,57 @@ def maintenance_test(path):
     try:
         with Client(port) as c:
             assert c.cmd('AUTH','test-only')==b'OK'
-            assert c.cmd('GET','keep')==b'binary\\x00value'
+            assert c.cmd('GET','keep')==b'binary\x00value'
             assert 0<c.cmd('TTL','keep')<=600
             assert c.cmd('GET','plain')==b'v'
     finally:p.kill();p.wait()
     print('offline integrity and compaction: PASS')
+
+def concurrent_snapshot_test(path):
+    p,port=start(path,'hybrid',16,{'RUSTCACHE_DISK_EVICTION':'allkeys-storage-order'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('MSET','left','0','right','0')==b'OK'
+        def writer(n):
+            with Client(port) as c:
+                assert c.cmd('AUTH','test-only')==b'OK'
+                for i in range(30):
+                    v=f'{n}:{i}'
+                    assert c.cmd('MSET','left',v,'right',v)==b'OK'
+        def reader(_):
+            with Client(port) as c:
+                assert c.cmd('AUTH','test-only')==b'OK'
+                for _ in range(100):
+                    x,y=c.cmd('MGET','left','right')
+                    assert x==y and x is not None,(x,y)
+                    assert c.cmd('GET','left') is not None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futures=[pool.submit(writer,n) for n in range(3)]+[pool.submit(reader,n) for n in range(5)]
+            for f in futures:f.result(timeout=60)
+    finally:p.kill();p.wait()
+    print('concurrent atomic snapshots: PASS')
+
+def physical_guard_test(path):
+    p,port=start(path,'disk',16)
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('SET','existing',b'x'*1500000)==b'OK'
+        p.terminate();assert p.wait(timeout=15)==0
+    finally:
+        if p.poll() is None:p.kill();p.wait()
+    assert path.stat().st_size>=1024*1024
+    p,port=start(path,'disk',16,{'RUSTCACHE_PHYSICAL_HIGH_WATER_MB':'1'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('SET','new','no')[0]=='error'
+            assert c.cmd('GET','existing')==b'x'*1500000
+            assert c.cmd('GET','new') is None
+            assert c.cmd('DEL','existing')==1
+    finally:p.kill();p.wait()
+    print('physical high-water guard: PASS')
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as temp:
@@ -175,6 +221,8 @@ if __name__=='__main__':
         eviction_test(pathlib.Path(temp)/'eviction.redb')
         metrics_test(pathlib.Path(temp)/'metrics.redb')
         maintenance_test(pathlib.Path(temp)/'maintenance.redb')
+        concurrent_snapshot_test(pathlib.Path(temp)/'snapshot.redb')
+        physical_guard_test(pathlib.Path(temp)/'physical.redb')
         p,port=start(pathlib.Path(temp)/'shutdown.redb','disk')
         try:
             with Client(port) as c:

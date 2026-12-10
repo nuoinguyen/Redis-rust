@@ -44,3 +44,5 @@ A/B/C can develop independently where files/contracts do not conflict. Lead reso
 ## BB05 increment (v0.1.4)
 
 A2/A3: offline compaction and application-level schema verification implemented; backup/ENOSPC and runtime verification still required. B2: pure read path no longer acquires all shards in eviction mode; no throughput claim without benchmark. C1: differential test harness implemented, execution pending. Other gates remain open.
+
+BB05 follow-up: Docker 2 GiB cgroup test profile, differential CI integration, atomic snapshot and soft physical guard regression tests added. Hard disk quota, measured memory behavior, ENOSPC and performance acceptance still open.

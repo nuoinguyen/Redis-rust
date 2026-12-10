@@ -11,6 +11,14 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build
       - run: python3 tests/smoke.py
+      - name: Install Redis reference server
+        run: |
+          if ! command -v redis-server >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y redis-server
+          fi
+          redis-server --version
+      - run: python3 tests/differential.py
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:

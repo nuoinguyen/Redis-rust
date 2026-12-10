@@ -52,3 +52,5 @@ Use a dedicated branch, run GitHub Actions and review build evidence before merg
 - GET/TYPE/TTL/PTTL use a single shard even when disk eviction is enabled; expired pure reads return nil/-2 without synchronous deletion. The background TTL cleaner removes expired entries and stale index rows without materializing their values or populating L1.
 - Offline maintenance (stop server, take and verify a backup on a separate volume, leave free disk headroom): `RUSTCACHE_DB=/path/to/existing.redb rustcache --check` verifies entry/expiry/meta consistency; `rustcache --compact` with the same environment verifies before and after redb compaction. No auto-repair of application metadata and no online compaction; file shrinking is not guaranteed. redb open can perform its own crash recovery.
 - `python3 tests/differential.py` compares the supported RESP2 subset against a temporary local redis-server (required on PATH).
+
+Development resource-limited deployment: `compose.yaml` and [resource acceptance profile](docs/RESOURCE-LIMITS.md). CI also runs the Redis differential suite. The 2 GiB configuration is a test profile, not a verified memory/latency benchmark.
