@@ -1,4 +1,4 @@
-use rustcache_protocol::Reply;
+use rustcache_protocol::{Reply,uppercase_token,MAX_COMMAND_TOKEN};
 use rustcache_storage::{Change,Entry,Engine};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
@@ -7,13 +7,18 @@ const MAX_VALUE: usize = 4 * 1024 * 1024;
 fn err(s: &str) -> Reply { Reply::Error(format!("ERR {s}")) }
 fn ok() -> Reply { Reply::Simple("OK".into()) }
 fn integer(v: &[u8]) -> Result<i64> {
-    let s = std::str::from_utf8(v).map_err(|_| anyhow!("value is not an integer or out of range"))?;
-    let n: i64 = s.parse().map_err(|_| anyhow!("value is not an integer or out of range"))?;
-    if n.to_string() != s { bail!("value is not an integer or out of range"); }
-    Ok(n)
+    // Match the previous canonical decimal round-trip contract, without
+    // formatting an allocated string. Only "0" may start with zero.
+    let invalid=||anyhow!("value is not an integer or out of range");
+    let (negative,digits)=match v.strip_prefix(b"-"){Some(d)=>(true,d),None=>(false,v)};
+    if digits.is_empty() || digits.len()>19 || !digits.iter().all(u8::is_ascii_digit)
+        || (digits[0]==b'0' && (negative || digits.len()!=1)){return Err(invalid());}
+    std::str::from_utf8(v).map_err(|_|invalid())?.parse::<i64>().map_err(|_|invalid())
 }
 fn expires(now: u64, val: &[u8], multiplier: u64) -> Result<u64> {
-    let n = integer(val)?;
+    expiry_delta(now,integer(val)?,multiplier)
+}
+fn expiry_delta(now:u64,n:i64,multiplier:u64)->Result<u64>{
     if n <= 0 { bail!("invalid expire time"); }
     (n as u64).checked_mul(multiplier).and_then(|d| now.checked_add(d)).filter(|v| *v <= i64::MAX as u64).ok_or_else(|| anyhow!("invalid expire time"))
 }
@@ -42,7 +47,8 @@ fn command_row(c: &(&str,i64,bool,i64,i64,i64)) -> Reply {
 }
 fn command_info(args: &[Bytes]) -> Result<Reply> {
     if args.len() == 1 { return Ok(Reply::Array(COMMANDS.iter().map(command_row).collect())); }
-    match args[1].to_ascii_uppercase().as_slice() {
+    let mut token=[0;MAX_COMMAND_TOKEN];
+    match uppercase_token(&args[1],&mut token) {
         b"COUNT" if args.len()==2 => Ok(Reply::Integer(COMMANDS.len() as i64)),
         b"INFO" if args.len()==2 => Ok(Reply::Array(COMMANDS.iter().map(command_row).collect())),
         b"INFO" => Ok(Reply::Array(args[2..].iter().map(|name| {
@@ -54,10 +60,11 @@ fn command_info(args: &[Bytes]) -> Result<Reply> {
 }
 fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
     if args.is_empty() { bail!("empty command"); }
-    let cmd = args[0].to_ascii_uppercase();
+    let mut token=[0;MAX_COMMAND_TOKEN];
+    let cmd=uppercase_token(&args[0],&mut token);
     let argc = args.len();
     let arity = |n| if argc == n { Ok(()) } else { Err(anyhow!("wrong number of arguments")) };
-    match cmd.as_slice() {
+    match cmd {
         b"PING" if argc == 1 => return Ok(Reply::Simple("PONG".into())),
         b"PING" | b"ECHO" => { arity(2)?; return Ok(Reply::SharedBulk(args[1].clone())); }
         b"SELECT" => { arity(2)?; return Ok(if args[1].as_ref() == b"0" { ok() } else { err("only database 0 is supported") }); }
@@ -90,13 +97,13 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
     let key = &args[1];
     if key.len() > MAX_KEY { bail!("key too large"); }
     // Pure reads use only the affected shard, even with eviction enabled.
-    if matches!(cmd.as_slice(), b"GET" | b"TYPE" | b"TTL" | b"PTTL") {
+    if matches!(cmd, b"GET" | b"TYPE" | b"TTL" | b"PTTL") {
         arity(2)?;
         if cmd==b"GET" {
             return store.inspect(key,|old,_|Ok(Reply::shared_bulk(old.map(|e|e.value.clone()))));
         }
         return store.inspect_meta(key, |old,now| {
-            Ok(match cmd.as_slice() {
+            Ok(match cmd {
                 b"TYPE" => Reply::Simple(if old.is_some() {"string"} else {"none"}.into()),
                 _ => {
                     let n=match old {
@@ -114,11 +121,11 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
     // SET replacements need only existence and expiry of the prior entry.
     // Parse and decide under the mutation lock, never inspect then write in
     // separate operations. Failed NX/XX do not allocate or promote old values.
-    if matches!(cmd.as_slice(),b"SET"|b"SETNX"|b"SETEX"|b"PSETEX"){
+    if matches!(cmd,b"SET"|b"SETNX"|b"SETEX"|b"PSETEX"){
         return store.apply_meta(key,|old,now|{
             let keep=|r|Ok(Change::Keep(r));
             let int=|n|Reply::Integer(n);
-                let (value, mut nx, mut xx, mut expiration, mut keepttl) = match cmd.as_slice() {
+                let (value, mut nx, mut xx, mut expiration, mut keepttl) = match cmd {
                     b"SETNX" => {arity(3)?; (&args[2],true,false,None,false)},
                     b"SETEX" | b"PSETEX" => {arity(4)?; (&args[3],false,false,Some(expires(now,&args[2],if cmd==b"SETEX" {1000} else {1})?),false)},
                     _ => { if argc<3 {bail!("wrong number of arguments");} (&args[2],false,false,None,false) }
@@ -126,8 +133,9 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
                 if value.len() > MAX_VALUE { bail!("value too large"); }
                 if cmd==b"SET" {
                     let mut i=3;
+                    let mut option=[0;MAX_COMMAND_TOKEN];
                     while i<argc {
-                        match args[i].to_ascii_uppercase().as_slice() {
+                        match uppercase_token(&args[i],&mut option) {
                             b"NX" if !nx && !xx => nx=true,
                             b"XX" if !nx && !xx => xx=true,
                             b"KEEPTTL" if !keepttl && expiration.is_none() => keepttl=true,
@@ -144,7 +152,7 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
     }
     // Expiry-only operations inspect metadata; deletion and no-op never
     // materialize the old payload. Changed TTL uses a dedicated disk stage.
-    if matches!(cmd.as_slice(),b"PERSIST"|b"EXPIRE"|b"PEXPIRE"){
+    if matches!(cmd,b"PERSIST"|b"EXPIRE"|b"PEXPIRE"){
         return store.apply_meta(key,|old,now|{
             if cmd==b"PERSIST"{
                 arity(2)?;
@@ -156,14 +164,14 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
             let n=integer(&args[2])?;
             if old.is_none(){return Ok(Change::Keep(Reply::Integer(0)));}
             if n<=0{return Ok(Change::Delete(Reply::Integer(1)));}
-            let expiry=expires(now,&args[2],if cmd==b"EXPIRE"{1000}else{1})?;
+            let expiry=expiry_delta(now,n,if cmd==b"EXPIRE"{1000}else{1})?;
             Ok(Change::SetExpiry(Some(expiry),Reply::Integer(1)))
         });
     }
     // Mutations hold shard locks through commit and L1 publication.
     store.apply(key, |old, now| {
         let int = |n| Reply::Integer(n);
-        match cmd.as_slice() {
+        match cmd {
             b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {
                 let delta = if cmd==b"INCR" || cmd==b"DECR" { arity(2)?; 1 } else { arity(3)?; integer(&args[2])? };
                 let current = old.map(|e| integer(&e.value)).transpose()?.unwrap_or(0);
@@ -176,4 +184,41 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
 }
 pub fn execute(store: &impl Engine, args: &[Bytes]) -> Reply {
     match execute_inner(store,args) { Ok(r)=>r, Err(e)=>err(&e.to_string()) }
+}
+
+#[cfg(test)]
+mod parser_tests{
+    use super::*;
+    fn reference(v:&[u8])->Option<i64>{
+        let s=std::str::from_utf8(v).ok()?;
+        let n=s.parse::<i64>().ok()?;
+        (n.to_string()==s).then_some(n)
+    }
+    #[test]
+    fn canonical_decimal_matches_prior_contract(){
+        for n in [i64::MIN,i64::MAX,-100,-1,0,1,100]{
+            assert_eq!(integer(n.to_string().as_bytes()).unwrap(),n);
+        }
+        for v in [b"".as_slice(),b"-",b"+1",b"-0",b"00",b"01",b"-01",b" 1",b"1 ",b"1e2",
+                  b"9223372036854775808",b"-9223372036854775809",b"18446744073709551615"]{
+            assert_eq!(integer(v).ok(),reference(v));
+            assert!(integer(v).is_err());
+        }
+        let alphabet=b"-+0123 x";
+        for &a in alphabet{for &b in alphabet{for &c in alphabet{
+            let v=[a,b,c];assert_eq!(integer(&v).ok(),reference(&v));
+        }}}
+        for byte in 0..=255u8{
+            let v=[byte];assert_eq!(integer(&v).ok(),reference(&v));
+        }
+    }
+    #[test]
+    fn expiry_delta_preserves_overflow_and_positive_rules(){
+        assert_eq!(expiry_delta(123,2,1000).unwrap(),2123);
+        assert!(expiry_delta(123,0,1).is_err());
+        assert!(expiry_delta(123,-1,1).is_err());
+        assert!(expiry_delta(i64::MAX as u64,1,1).is_err());
+        assert!(expiry_delta(1,i64::MAX,1000).is_err());
+        assert!(expiry_delta(u64::MAX,1,1).is_err());
+    }
 }

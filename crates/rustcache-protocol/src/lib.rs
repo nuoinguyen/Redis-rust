@@ -4,6 +4,16 @@ use std::io::Write;
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_ARGS: usize = 128;
 const MAX_LINE: usize = 32;
+pub const MAX_COMMAND_TOKEN:usize=64;
+/// Normalize a command or option into caller-owned stack storage. Oversized
+/// tokens cannot match any supported command/option and map to an empty slice.
+pub fn uppercase_token<'a>(input:&[u8],scratch:&'a mut [u8;MAX_COMMAND_TOKEN])->&'a [u8]{
+    if input.len()>scratch.len(){return &scratch[..0];}
+    let out=&mut scratch[..input.len()];
+    out.copy_from_slice(input);
+    out.make_ascii_uppercase();
+    out
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -139,7 +149,7 @@ impl Decoder {
                 Some(p)=>p,
                 None=>{
                     let Some((len,start))=number(buf,self.at,b'$')? else{return Ok(None)};
-                    if self.completed==0 && len>64 {return Err("command name too long");}
+                    if self.completed==0 && len>MAX_COMMAND_TOKEN {return Err("command name too long");}
                     let end=start.checked_add(len).ok_or("length overflow")?;
                     let next=end.checked_add(2).ok_or("length overflow")?;
                     if next>MAX_FRAME{return Err("request too large");}
@@ -169,6 +179,15 @@ pub fn decode(buf:&mut BytesMut)->Result<Option<Vec<Vec<u8>>>, &'static str>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn bounded_token_normalization(){
+        let mut scratch=[0;MAX_COMMAND_TOKEN];
+        for input in [b"gEt".as_slice(),b"pSeTeX",b"",b"\xffa",b"keEpTtL"]{
+            assert_eq!(uppercase_token(input,&mut scratch),input.to_ascii_uppercase());
+        }
+        assert_eq!(uppercase_token(&[b'a';64],&mut scratch),&[b'A';64]);
+        assert!(uppercase_token(&[b'a';65],&mut scratch).is_empty());
+        assert_eq!(uppercase_token(b"nx",&mut scratch),b"NX");
+    }
     #[test] fn fragmented_and_pipelined() {
         let mut b = BytesMut::from(&b"*2\r\n$3\r\nGET\r\n$3\r\na"[..]);
         assert_eq!(decode(&mut b).unwrap(), None);

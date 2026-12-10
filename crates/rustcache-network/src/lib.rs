@@ -1,7 +1,7 @@
 use anyhow::{bail,Result};
 use bytes::{Bytes,BytesMut};
 use std::io::{self,IoSlice};
-use rustcache_protocol::{Decoder,Reply,MAX_FRAME};
+use rustcache_protocol::{Decoder,Reply,MAX_FRAME,uppercase_token,MAX_COMMAND_TOKEN};
 use rustcache_hybrid::{Backend,Disk,Store};
 use rustcache_core::Group;
 use std::{sync::Arc,time::Duration};
@@ -127,7 +127,8 @@ pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Sto
         // them here prevents releasing a lease while they still pin a frame.
         let (reply,quit) = {
         let args=args;
-        let cmd = args[0].to_ascii_uppercase();
+        let mut token=[0;MAX_COMMAND_TOKEN];
+        let cmd=uppercase_token(&args[0],&mut token);
         let mut quit = false;
         let reply = if cmd == b"QUIT" && args.len()==1 { quit=true; Reply::Simple("OK".into()) }
         else if cmd == b"AUTH" {
@@ -151,7 +152,7 @@ pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Sto
                 [_,sub,kind,value] if sub.eq_ignore_ascii_case(b"SETINFO") && value.len()<=256 && kind.eq_ignore_ascii_case(b"LIB-VER") => {client_info[1]=Some(value.to_vec()); Reply::Simple("OK".into())},
                 _ => Reply::Error("ERR unsupported CLIENT subcommand or argument".into()),
             }
-        } else if store.pressure.rejects(if cmd==b"PING" && args.len()>1 && args[1].len()>4096 {b"ECHO"} else {cmd.as_slice()}) {
+        } else if store.pressure.rejects(if cmd==b"PING" && args.len()>1 && args[1].len()>4096 {b"ECHO"} else {cmd}) {
             Reply::Error("BUSY memory pressure; retry later".into())
         } else if group.as_ref().is_some_and(|_|Group::<B>::eligible(&args)) {
             group.as_ref().expect("group enabled").submit(args).await
