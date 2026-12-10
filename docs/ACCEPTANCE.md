@@ -62,3 +62,5 @@ Controlled disk-adapter subprocess tests kill a live staged transaction before c
 ## BB21 soak and security evidence
 
 Manual `.github/workflows/soak.yml` runs the existing mixed workload for 1800 seconds with periodic cgroup accounting and final drained SIGKILL verification. Equivalent local command: `python3 tests/mixed_stress.py --image rustcache:ci --seconds 1800`. It is a scaled 256 MiB/4-worker soak, not a 20 GiB/NVMe test. Require complete=true and no OOM, timeout, admission or commit errors. Do not mark PASS until the actual run completes. Secret files and malformed settings must fail closed; authentication failure cap is per connection, not a network-wide throttle.
+
+Soak trigger: on develop only, modifying `.github/workflows/soak.yml` starts the standalone soak workflow. Manual dispatch may require the workflow on the default branch; do not merge master merely to trigger this gate. A push-triggered result applies only to its exact SHA.

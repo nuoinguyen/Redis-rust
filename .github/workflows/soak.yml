@@ -1,6 +1,9 @@
 name: RustCache 30-minute soak
 on:
   workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: ['.github/workflows/soak.yml']
 permissions:
   contents: read
 jobs:
