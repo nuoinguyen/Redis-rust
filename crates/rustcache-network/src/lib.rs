@@ -5,7 +5,7 @@ use rustcache_protocol::{Decoder,Reply,MAX_FRAME};
 use rustcache_hybrid::Store;
 use rustcache_core::Group;
 use std::{sync::Arc,time::Duration};
-use tokio::{io::{AsyncReadExt,AsyncWriteExt,AsyncWrite},net::TcpStream,sync::Semaphore,time::{timeout,timeout_at,Instant}};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt,AsyncWrite},net::TcpStream,sync::{Semaphore,OwnedSemaphorePermit},time::{timeout,timeout_at,Instant}};
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Handle short vectored writes and fallback writers. At most 64 slices per call.
 async fn write_segments<W:AsyncWrite+Unpin>(writer:&mut W,segments:&[Bytes])->io::Result<()> {
@@ -30,9 +30,36 @@ async fn write_segments<W:AsyncWrite+Unpin>(writer:&mut W,segments:&[Bytes])->io
     }
     Ok(())
 }
-pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration, group:Option<Group>) -> Result<()> {
+/// One lease covers an active receive allocation and response, including
+/// detached blocking work. Arc ownership prevents premature release if the
+/// connection future is cancelled. Idle connections hold no lease.
+pub struct RequestBudget {slots:Arc<Semaphore>,store:Arc<Store>}
+struct RequestLease {permit:Option<OwnedSemaphorePermit>,store:Arc<Store>}
+impl Drop for RequestLease {
+    fn drop(&mut self){
+        self.store.note_request_release();
+        // Update the gauge before returning the permit to another request.
+        drop(self.permit.take());
+    }
+}
+impl RequestBudget {
+    pub fn new(store:Arc<Store>,slots:usize)->Self {
+        Self{slots:Arc::new(Semaphore::new(slots)),store}
+    }
+    fn acquire(&self)->Option<Arc<RequestLease>> {
+        match self.slots.clone().try_acquire_owned(){
+            Ok(permit)=>{
+                self.store.note_request_acquire();
+                Some(Arc::new(RequestLease{permit:Some(permit),store:self.store.clone()}))
+            }
+            Err(_)=>{self.store.note_request_rejection();None}
+        }
+    }
+}
+pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration, group:Option<Group>, budget:Arc<RequestBudget>) -> Result<()> {
     socket.set_nodelay(true)?;
-    let mut buffer = BytesMut::with_capacity(8192);
+    let mut buffer = BytesMut::new();
+    let mut lease:Option<Arc<RequestLease>>=None;
     let mut decoder=Decoder::default();
     let mut input = [0u8; 8192];
     let mut authorized = password.is_none();
@@ -49,6 +76,15 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
                 let deadline=if buffer.is_empty(){idle}else{(*frame_started.get_or_insert_with(Instant::now)+frame_timeout).min(idle)};
                 let n = timeout_at(deadline, socket.read(&mut input[..limit])).await??;
                 if n == 0 { return Ok(()); }
+                if lease.is_none(){
+                    lease=budget.acquire();
+                    if lease.is_none(){
+                        // The stream may contain a partial command. Do not
+                        // attempt to resynchronize or execute any of its bytes.
+                        timeout(IO_TIMEOUT,socket.write_all(b"-BUSY active request memory budget exhausted\r\n")).await??;
+                        return Ok(());
+                    }
+                }
                 if buffer.is_empty(){frame_started=Some(Instant::now());}
                 buffer.extend_from_slice(&input[..n]); continue;
             }
@@ -74,14 +110,20 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
             group.as_ref().expect("group enabled").submit(args).await
         } else {
             match work.clone().try_acquire_owned() {
-                Ok(permit) => { let store=store.clone(); tokio::task::spawn_blocking(move || { let _permit=permit; rustcache_command::execute(store.as_ref(),&args) }).await? }
+                Ok(permit) => { let store=store.clone(); let request_lease=lease.clone(); tokio::task::spawn_blocking(move || { let _permit=permit; let _request_lease=request_lease; rustcache_command::execute(store.as_ref(),&args) }).await? }
                 Err(_) => Reply::Error("BUSY server overloaded".into()),
             }
         };
         let segments=reply.wire_segments();
         timeout(IO_TIMEOUT,write_segments(&mut socket,&segments)).await??;
         if quit { return Ok(()); }
-        if buffer.is_empty() && buffer.capacity() > 64 * 1024 { buffer = BytesMut::with_capacity(8192); }
+        if buffer.is_empty() {
+            // split/freeze may leave a small tail of a large backing allocation.
+            // Drop both response slices and the receive tail before admission release.
+            drop(segments);
+            buffer=BytesMut::new();
+            lease=None;
+        }
     }
 }
 

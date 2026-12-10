@@ -28,13 +28,15 @@ async fn main() -> Result<()> {
         [flag] if flag=="--storage-stats"=>return rustcache_disk::storage_stats(&path),
         _=>bail!("usage: rustcache [--check | --compact | --storage-stats]"),
     }
-    let rustcache_config::Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us,group_adaptive}=loader.settings()?;
+    let rustcache_config::Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb}=loader.settings()?;
     let mut storage=Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?;
     storage.configure_disk_reserve(disk_reserve_bytes)?;
     if lfu {storage.frequency=Some(Frequency::new());}
     storage.pressure=Pressure::new(source,high,low)?;
     storage.sample_pressure().context("initial memory sample")?;
+    storage.configure_request_budget(active_slots,planned_memory_mb,memory_budget_mb);
     let store=Arc::new(storage);
+    let request_budget=Arc::new(rustcache_network::RequestBudget::new(store.clone(),active_slots));
     let (group,group_task)=if group_us>0 {let (g,t)=Group::start(store.clone(),if group_adaptive{Collection::Adaptive}else{Collection::Fixed(Duration::from_micros(group_us))});(Some(g),Some(t))}else{(None,None)};
     let pressure_task=if store.pressure.enabled(){
         let store=store.clone();
@@ -64,8 +66,8 @@ async fn main() -> Result<()> {
             result=listener.accept()=>{
                 let (socket,_)=result?;
                 if let Ok(slot)=slots.clone().try_acquire_owned(){
-                    let (store,work,password,group)=(store.clone(),work.clone(),password.clone(),group.clone());
-                    clients.spawn(async move {let _slot=slot; if let Err(e)=rustcache_network::connection(socket,store,work,password,frame_timeout,group).await {eprintln!("connection closed: {e}");}});
+                    let (store,work,password,group,budget)=(store.clone(),work.clone(),password.clone(),group.clone(),request_budget.clone());
+                    clients.spawn(async move {let _slot=slot; if let Err(e)=rustcache_network::connection(socket,store,work,password,frame_timeout,group,budget).await {eprintln!("connection closed: {e}");}});
                 }
             }
             _=clients.join_next(), if !clients.is_empty()=>{},

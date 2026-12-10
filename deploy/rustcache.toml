@@ -15,3 +15,7 @@ RUSTCACHE_GROUP_COMMIT_MODE = "fixed"
 
 # Optional filesystem headroom, disabled by default.
 RUSTCACHE_DISK_RESERVE_MB = 0
+
+# Zero derives the active budget; total envelope is optional.
+RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB = 0
+RUSTCACHE_MEMORY_BUDGET_MB = 0

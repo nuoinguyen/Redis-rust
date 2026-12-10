@@ -110,3 +110,7 @@ Optional sampled pressure now suppresses L1 promotion/publication and sweeps exp
 ## BB17 storage maintenance
 
 `rustcache --storage-stats` is an offline diagnostic (stop server first). `--compact` now reports page and filesystem allocation statistics before/after compaction. Identical payload+expiry writes and absent deletes skip unnecessary table mutations; unchanged TTL index rows are not rewritten. Existing durability and data format remain unchanged. See docs/BIG-BATCH-17.md.
+
+## BB18 shared request admission
+
+`RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB` selects concurrent active 32 MiB reservation slots; zero derives the limit from max connections or the optional total envelope. Idle sockets hold no active lease. On first received bytes, reserve a slot until the receive allocation and reply are released; detached blocking work retains the lease. Exhaustion returns BUSY and closes the stream rather than attempting to resynchronize a partial command. `RUSTCACHE_MEMORY_BUDGET_MB` optionally validates a planning envelope (page cache + L1 capacity + 8 MiB group budget if enabled + 64 MiB baseline + 1 MiB per allowed connection + active reservations). This is not a hard RSS limit, allocator accounting or cgroup replacement. Existing connection-budget validation remains. See docs/BIG-BATCH-18.md.

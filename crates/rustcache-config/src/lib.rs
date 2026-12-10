@@ -2,13 +2,34 @@ use anyhow::{bail,Context,Result};
 use std::{env,path::PathBuf,sync::Arc,time::Duration};
 // Admission reservation, not an RSS guarantee: includes frame, decoded payload and reply.
 const CONNECTION_RESERVATION_MB: usize = 32;
+const GROUP_RESERVATION_MB:usize=8;
+const BASELINE_RESERVATION_MB:usize=64;
+/// Planning estimate, not an allocator/RSS bound. Active slots are dynamic;
+/// page/L1 capacity and idle connection overhead are static reservations.
+fn memory_plan(max_conn:usize,page:usize,hot:u64,group_enabled:bool,active_mb:usize,total_mb:usize)->Result<(usize,usize)> {
+    let maximum=max_conn.checked_mul(CONNECTION_RESERVATION_MB).context("connection reservation overflow")?;
+    let fixed=BASELINE_RESERVATION_MB.checked_add(max_conn).and_then(|n|n.checked_add(page))
+        .and_then(|n|n.checked_add(usize::try_from(hot).ok()?))
+        .and_then(|n|n.checked_add(if group_enabled{GROUP_RESERVATION_MB}else{0}))
+        .context("fixed memory reservation overflow")?;
+    let active=if active_mb==0 {
+        if total_mb==0{maximum}
+        else{maximum.min(total_mb.saturating_sub(fixed)/CONNECTION_RESERVATION_MB*CONNECTION_RESERVATION_MB)}
+    }else{active_mb};
+    if active<CONNECTION_RESERVATION_MB || active>maximum || active%CONNECTION_RESERVATION_MB!=0 {
+        bail!("active request budget must fit 1..=max_connections slots of 32 MiB");
+    }
+    let planned=fixed.checked_add(active).context("memory plan overflow")?;
+    if total_mb!=0 && planned>total_mb{bail!("configured memory envelope exceeds total memory budget");}
+    Ok((active/CONNECTION_RESERVATION_MB,planned))
+}
 
-pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub disk_reserve_bytes:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub source:Option<PathBuf>,pub high:u64,pub low:u64,pub group_us:u64,pub group_adaptive:bool}
+pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub disk_reserve_bytes:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub source:Option<PathBuf>,pub high:u64,pub low:u64,pub group_us:u64,pub group_adaptive:bool,pub active_slots:usize,pub planned_memory_mb:usize,pub memory_budget_mb:usize}
 pub struct Loader { values:toml::Table }
 impl Loader {
  pub fn load()->Result<Self>{
  let values=match env::var_os("RUSTCACHE_CONFIG") {Some(path)=>std::fs::read_to_string(path)?.parse::<toml::Table>()?,None=>toml::Table::new()};
- const ALLOWED:&[&str]=&["ADDR","DB","PAGE_CACHE_MB","HOT_CACHE_MB","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE"];
+ const ALLOWED:&[&str]=&["ADDR","DB","PAGE_CACHE_MB","HOT_CACHE_MB","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE","ACTIVE_REQUEST_BUDGET_MB","MEMORY_BUDGET_MB"];
  for (key,value) in &values {if !key.strip_prefix("RUSTCACHE_").is_some_and(|k|ALLOWED.contains(&k)) || !matches!(value,toml::Value::String(_)|toml::Value::Integer(_)){bail!("invalid configuration key or value: {key}");}}
  Ok(Self{values}) }
  fn value(&self,name:&str)->std::result::Result<String,env::VarError>{
@@ -61,6 +82,24 @@ impl Loader {
     };
     if group_us>10000 || (group_us>0 && (eviction || physical_mb!=0)) {bail!("group commit requires 1–10000 us, noeviction and disabled physical high-water");}
 
- Ok(Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us,group_adaptive})
+    let active_mb:usize=self.setting("RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB","0")?;
+    let memory_budget_mb:usize=self.setting("RUSTCACHE_MEMORY_BUDGET_MB","0")?;
+    let (active_slots,planned_memory_mb)=memory_plan(max_conn,page,hot,group_us>0,active_mb,memory_budget_mb)?;
+ Ok(Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb})
  }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn memory_plan_preserves_defaults_and_bounds(){
+        assert_eq!(memory_plan(8,8,8,false,0,0).unwrap(),(8,344));
+        assert_eq!(memory_plan(8,8,8,true,0,160).unwrap(),(2,160));
+        assert!(memory_plan(8,8,8,true,96,160).is_err());
+        assert!(memory_plan(8,8,8,false,31,0).is_err());
+        assert!(memory_plan(8,8,8,false,288,0).is_err());
+        assert!(memory_plan(8,8,8,false,0,100).is_err());
+        assert_eq!(memory_plan(8,8,8,false,32,120).unwrap(),(1,120));
+    }
 }

@@ -137,3 +137,7 @@ Disk crate owns Unix statvfs wrapper with checked block arithmetic and available
 ## BB17 storage maintenance boundary
 
 Disk mutation compares existing encoded payload and expiry with the requested entry; identical puts and absent deletes skip data/index changes, changed value with unchanged expiry skips index rewrite. Quota projection remains unchanged, transaction staging and acknowledgement semantics are preserved. Offline --storage-stats obtains redb statistics in an aborted diagnostic write transaction; --compact reports before/after page stats and allocated file bytes. Never run heavy diagnostics on the online INFO path. No format migration, page-size change or automatic compaction.
+
+## BB18 shared request memory reservation
+
+Config computes optional total planning envelope and active slot count. Network owns a shared semaphore, one Arc lease per nonempty receive/response lifecycle. Blocking execution clones the lease so cancellation cannot release before command completion. Group commit retains its independent compact-payload byte permits. At empty receive boundary drop wire segments and backing allocation before release. Pipelined unread data retains the slot, incomplete frame timeout releases it. BUSY then close on first-byte admission failure prevents partial-frame replay. Metrics are reservation counts, not measured memory. No storage or dependency change.
