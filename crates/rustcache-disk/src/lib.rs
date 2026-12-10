@@ -254,6 +254,29 @@ impl Backend for Disk {
     type Tx=DiskTransaction;
     fn begin(&self)->Result<Self::Tx>{Ok(DiskTransaction{tx:self.db.begin_write()?,failed:Cell::new(false)})}
     fn read(&self,key:&[u8])->Result<Option<Entry>>{read_entry(&self.db,key)}
+    fn read_meta(&self,key:&[u8])->Result<Option<EntryMeta>>{
+        let tx=self.db.begin_read()?;
+        let table=tx.open_table(TABLE)?;
+        let result=table.get(key)?.map(|v|metadata(key,v.value())).transpose()?;
+        Ok(result)
+    }
+    fn read_live_many(&self,keys:&[&[u8]],now:u64,max_bytes:usize)->Result<Vec<Option<Entry>>>{
+        let tx=self.db.begin_read()?;
+        let table=tx.open_table(TABLE)?;
+        let mut remaining=max_bytes;
+        let mut entries=Vec::with_capacity(keys.len());
+        for &key in keys{
+            let entry=if let Some(raw)=table.get(key)?{
+                let bytes=raw.value();
+                if metadata(key,bytes)?.live(now){
+                    remaining=remaining.checked_sub(bytes.len()-8).ok_or_else(||anyhow!("response too large"))?;
+                    Some(Entry::decode(bytes)?)
+                }else{None}
+            }else{None};
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
     fn logical_bytes(&self)->Result<u64>{logical_bytes(&self.db)}
     fn verify(&self)->Result<Integrity>{verify_schema(&self.db)}
     fn count_keys(&self,keys:&[impl AsRef<[u8]>],delete:bool,now:u64)->Result<(i64,Mutations)> {

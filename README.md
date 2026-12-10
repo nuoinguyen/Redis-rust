@@ -134,3 +134,7 @@ Changed values are encoded directly in redb's reserved value buffer without an i
 ## BB23 read-fill cache policy
 
 `RUSTCACHE_L1_WRITE_POLICY=read-fill` avoids L1 allocation for new blind writes; existing resident keys still update after commit, and reads can promote. `write-allocate` remains the default. A new changed-value hot/cold and pipeline matrix measures both policies without treating repeated identical SETs as changed-write throughput. See docs/BIG-BATCH-23.md.
+
+## BB24 read optimization
+
+TYPE/TTL/PTTL read metadata without copying cold values or promoting them to L1. MGET uses one bounded disk snapshot for cache misses, charging every repeated value against the existing response payload limit before copying. Ordered results, expiration and shard consistency preserved. See docs/BIG-BATCH-24.md.

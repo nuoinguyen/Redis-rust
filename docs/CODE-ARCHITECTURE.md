@@ -161,3 +161,7 @@ Disk writes header and payload directly to redb insert_reserve's mutable value g
 ## BB23 L1 write admission policy
 
 RUSTCACHE_L1_WRITE_POLICY defaults to write-allocate. read-fill suppresses allocation on new blind writes, but updates already-resident keys after durable commit under shard locks. Reads may promote, and read-dependent commands can promote while inspecting prior values. Pressure/size/expiry restrictions still take precedence; rejected replacement invalidates prior cache state. No schema/durability changes. l1_write_allocate is a policy gauge, l1_admission_skips includes skipped writes.
+
+## BB24 read path
+
+Engine::inspect_meta and Backend::read_meta expose metadata without copying cold payload. TYPE/TTL/PTTL use the key shard and a single timestamp; metadata access uses separate counters and records live LFU access, not cold L1 promotion. MGET locks all affected shards, resolves L1 entries, and fetches misses in one redb read snapshot. A cumulative 8 MiB payload budget is charged per wire occurrence before decoding disk values; duplicate keys retain order and count toward budget. No response semantics or schema change. Read snapshot releases before publishing L1; no borrowed redb memory escapes.

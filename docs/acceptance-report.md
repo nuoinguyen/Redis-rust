@@ -45,3 +45,7 @@ Commit 1e486dedcb8b22148011b2285e0ba4a28dc2bd2a, CI [48508581043](https://github
 ## BB22 verified resource and encoding baseline
 
 Commit c682f3b9396ce821378d7f78166e9e0a21aadc23, CI [48510335299](https://github.com/nuoinguyen/Redis-rust/actions/runs/48510335299): full success. Scaled dataset 320/320 acknowledged/verified, cgroup 256 MiB, application plan 224 MiB, observed write peak 269086720 bytes, restart peak 268435456 (explicit 4 MiB tolerance). Allocated/logical 2.0018255795653057; apparent/logical 4.00466432759678. Direct encoding did not measurably reduce these space ratios. Churn 1000 KiB/1024 KiB cases verified 17/17 each, compaction allocated bytes unchanged at 19468288/40439808. Mixed workload verified 77 records. Soak run 48509570626 on c9c7b61 observed in progress; full 20 GiB and NVMe still NOT_RUN. BB23 needs new evidence.
+
+## BB23 changed-value matrix verified
+
+Commit 69588f309aeaa39920f2b40719afd6b3837892d0, CI [48511759957](https://github.com/nuoinguyen/Redis-rust/actions/runs/48511759957): full success, 12 cases/24576 operations with exact response and final-state verification. Hot80 P1 throughput 14226/13549/14061 ops/s disk/write-allocate/read-fill; P16 16248/17318/16785. Hybrid hot80 hit ratios ~83% for both. No consistent read-fill advantage. No change to defaults. Boundary probe commit 00943cf still running at observation; soak 48509570626 also running. BB24 needs new CI.

@@ -1,6 +1,6 @@
 use anyhow::{anyhow,bail,Result};
 use bytes::Bytes;
-use rustcache_storage::{Backend,Engine,Stage,Transaction};
+use rustcache_storage::{Backend,Engine,EntryMeta,Stage,Transaction};
 pub use rustcache_storage::{Entry,Change};
 use rustcache_disk::{Disk,DiskTransaction};
 use rustcache_memory::{Frequency,Pressure,HotCache};
@@ -285,6 +285,22 @@ impl Store {
         let now=now_ms();
         f(entry.as_deref().filter(|e|e.live(now)),now)
     }
+    /// TYPE/TTL/PTTL should never allocate a cold value or promote it to L1.
+    pub fn inspect_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<T>)->Result<T>{
+        let _guard=self.locks[self.shard(key)].lock().map_err(|_|anyhow!("shard lock poisoned"))?;
+        self.ensure_healthy()?;
+        self.metrics.metadata_reads.fetch_add(1,Ordering::Relaxed);
+        let meta=if let Some(e)=self.cache.as_ref().and_then(|c|c.get(key)){
+            Some(EntryMeta{expires_ms:e.expires_ms,logical_bytes:e.size(key)})
+        }else{
+            self.metrics.metadata_disk_reads.fetch_add(1,Ordering::Relaxed);
+            self.db.read_meta(key)?
+        };
+        let now=now_ms();
+        let live=meta.filter(|e|e.live(now));
+        if live.is_some(){self.record_access(key);}
+        f(live,now)
+    }
     pub fn apply<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<Change<T>>) -> Result<T> {
         let _guard=self.lock_for_mutation([key])?;
         let old=self.read(key)?; let now=now_ms();
@@ -302,11 +318,40 @@ impl Store {
     }
     pub fn mget(&self, keys:&[impl AsRef<[u8]>]) -> Result<Vec<Option<Bytes>>> {
         let _guards=self.lock_keys(keys.iter().map(|k|k.as_ref()))?;
-        let now=now_ms(); let mut result=Vec::with_capacity(keys.len()); let mut size=0usize;
-        for k in keys {
-            let e=self.read(k.as_ref())?.filter(|e|e.live(now));
-            if let Some(e)=&e { size=size.checked_add(e.value.len()).ok_or_else(||anyhow!("response too large"))?; if size>MAX_RESPONSE {bail!("response too large");} }
-            result.push(e.map(|e|e.value.clone()));
+        self.ensure_healthy()?;
+        let now=now_ms();
+        let mut result=vec![None;keys.len()];
+        let mut missing=Vec::new();
+        let mut positions=Vec::new();
+        let mut remaining=MAX_RESPONSE;
+        // All affected shards remain locked through the disk snapshot and
+        // cache publication. Account repeated keys for every wire occurrence.
+        for (i,k) in keys.iter().enumerate(){
+            let key=k.as_ref();
+            if let Some(e)=self.cache.as_ref().and_then(|c|c.get(key)){
+                self.metrics.hits.fetch_add(1,Ordering::Relaxed);
+                if e.live(now){
+                    remaining=remaining.checked_sub(e.value.len()).ok_or_else(||anyhow!("response too large"))?;
+                    self.record_access(key);
+                    result[i]=Some(e.value.clone());
+                }
+            }else{
+                self.metrics.misses.fetch_add(1,Ordering::Relaxed);
+                missing.push(key);positions.push(i);
+            }
+        }
+        if !missing.is_empty(){
+            self.metrics.mget_disk_batches.fetch_add(1,Ordering::Relaxed);
+            self.metrics.mget_disk_keys.fetch_add(missing.len() as u64,Ordering::Relaxed);
+            let entries=self.db.read_live_many(&missing,now,remaining)?;
+            for ((key,i),entry) in missing.into_iter().zip(positions).zip(entries){
+                if let Some(entry)=entry{
+                    let entry=Arc::new(entry);
+                    self.record_access(key);
+                    self.promote(key,&entry);
+                    result[i]=Some(entry.value.clone());
+                }
+            }
         }
         Ok(result)
     }
@@ -428,7 +473,7 @@ impl Store {
             ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
             ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("auth_failures","counter","_total"),("auth_limit_disconnects","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
             ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_entry_limit_bytes","gauge",""),("l1_write_allocate","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
-            ("l1_hits","counter","_total"),("l1_misses","counter","_total"),
+            ("l1_hits","counter","_total"),("l1_misses","counter","_total"),("metadata_reads","counter","_total"),("metadata_disk_reads","counter","_total"),("mget_disk_batches","counter","_total"),("mget_disk_keys","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
             ("evicted_keys","counter","_total"),("physical_rejections","counter","_total"),
             ("storage_commit_uncertain","gauge",""),("memory_pressure_enabled","gauge",""),
@@ -463,6 +508,7 @@ impl Store {
         for (name,counter) in [
             ("active_request_slots",&self.metrics.active_request_slots),("active_request_peak",&self.metrics.active_request_peak),("request_slot_limit",&self.metrics.request_slot_limit),("request_admission_rejections",&self.metrics.request_admission_rejections),("response_timeouts",&self.metrics.response_timeouts),("auth_failures",&self.metrics.auth_failures),("auth_limit_disconnects",&self.metrics.auth_limit_disconnects),("planned_memory_mb",&self.metrics.planned_memory_mb),("memory_budget_mb",&self.metrics.memory_budget_mb),
             ("disk_reserve_rejections",&self.metrics.disk_reserve_rejections),("disk_sample_errors",&self.metrics.disk_sample_errors),
+            ("metadata_reads",&self.metrics.metadata_reads),("metadata_disk_reads",&self.metrics.metadata_disk_reads),("mget_disk_batches",&self.metrics.mget_disk_batches),("mget_disk_keys",&self.metrics.mget_disk_keys),
             ("l1_pressure_sweeps",&self.metrics.l1_pressure_sweeps),("l1_admission_skips",&self.metrics.l1_admission_skips),
             ("writer_acquires",&self.metrics.writer_acquires),("writer_wait_ns",&self.metrics.writer_wait_ns),
             ("writer_wait_max_ns",&self.metrics.writer_wait_max_ns),("commit_attempts",&self.metrics.commit_attempts),
@@ -676,6 +722,7 @@ mod integrity_tests {
 
 impl Engine for Store {
  fn inspect<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<T>)->Result<T>{Store::inspect(self,key,f)}
+ fn inspect_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<T>)->Result<T>{Store::inspect_meta(self,key,f)}
  fn apply<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<Change<T>>)->Result<T>{Store::apply(self,key,f)}
  fn mget(&self,keys:&[impl AsRef<[u8]>])->Result<Vec<Option<Bytes>>>{Store::mget(self,keys)}
  fn mset(&self,pairs:&[impl AsRef<[u8]>])->Result<()>{Store::mset(self,pairs)}

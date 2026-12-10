@@ -28,6 +28,7 @@ pub enum Change<T> { Keep(T), Put(Entry, T), Delete(T) }
 
 pub trait Engine: Send + Sync {
  fn inspect<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<T>)->Result<T>;
+ fn inspect_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<T>)->Result<T>;
  fn apply<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<Change<T>>)->Result<T>;
  fn mget(&self,keys:&[impl AsRef<[u8]>])->Result<Vec<Option<Bytes>>>;
  fn mset(&self,pairs:&[impl AsRef<[u8]>])->Result<()>;
@@ -72,6 +73,11 @@ pub trait Backend:Send+Sync {
     type Tx:Transaction;
     fn begin(&self)->Result<Self::Tx>;
     fn read(&self,key:&[u8])->Result<Option<Entry>>;
+    /// Read metadata without copying or materializing the value.
+    fn read_meta(&self,key:&[u8])->Result<Option<EntryMeta>>;
+    /// One snapshot, ordered results, live entries only. Enforce cumulative
+    /// payload budget before allocating each value (duplicates count on wire).
+    fn read_live_many(&self,keys:&[&[u8]],now:u64,max_bytes:usize)->Result<Vec<Option<Entry>>>;
     fn logical_bytes(&self)->Result<u64>;
     fn count_keys(&self,keys:&[impl AsRef<[u8]>],delete:bool,now:u64)->Result<(i64,Mutations)>;
     fn expiry_candidates(&self,now:u64,limit:usize)->Result<Vec<ExpiryCandidate>>;

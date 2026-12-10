@@ -171,3 +171,39 @@ def disk_reserve_test(path):
             assert int(info[b'disk_available_bytes'])<=int(info[b'disk_total_bytes'])
     finally:p.kill();p.wait()
     print('filesystem reserve admission and recovery operations: PASS')
+
+def metadata_and_batch_read_test(path):
+    p,port=start(path,'hybrid',32,{'RUSTCACHE_L1_WRITE_POLICY':'read-fill','RUSTCACHE_CLEANUP_MS':'60000'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            def info():return dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
+            big=b'x'*(4*1024*1024)
+            assert c.cmd('SET','a',big)==b'OK'
+            assert c.cmd('SET','b',b'y'*65536,'EX',600)==b'OK'
+            assert c.cmd('SET','empty',b'')==b'OK'
+            assert c.cmd('SET','expired','v','PX',10)==b'OK'
+            time.sleep(.03)
+            before=info()
+            assert c.cmd('TYPE','a')==b'string'
+            assert c.cmd('TTL','a')==-1
+            assert 0<c.cmd('PTTL','b')<=600000
+            assert c.cmd('TYPE','expired')==b'none'
+            assert c.cmd('TTL','missing')==-2
+            after=info()
+            assert int(after[b'metadata_reads'])-int(before[b'metadata_reads'])==5
+            assert int(after[b'metadata_disk_reads'])-int(before[b'metadata_disk_reads'])==5
+            assert after[b'l1_entries']==before[b'l1_entries']==b'0'
+            assert after[b'l1_misses']==before[b'l1_misses']
+            assert c.cmd('MGET','a','missing','b','b','expired','empty')==[big,None,b'y'*65536,b'y'*65536,None,b'']
+            batch=info()
+            assert int(batch[b'mget_disk_batches'])-int(after[b'mget_disk_batches'])==1
+            assert int(batch[b'mget_disk_keys'])-int(after[b'mget_disk_keys'])==6
+            assert c.cmd('MGET','a','a')==[big,big]
+            assert c.cmd('MGET','a','a','b')[0]=='error'
+            assert c.cmd('PING')==b'PONG'
+            assert c.cmd('GET','b')==b'y'*65536
+            assert c.cmd('MSET','b','new','empty','replaced')==b'OK'
+            assert c.cmd('MGET','b','empty','missing','b')==[b'new',b'replaced',None,b'new']
+    finally:p.kill();p.wait()
+    print('metadata-only and bounded snapshot MGET: PASS')

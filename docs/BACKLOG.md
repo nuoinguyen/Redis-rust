@@ -144,3 +144,7 @@ BB22 follow-up: dataset test now enforces actual application memory plan, sample
 Optional read-fill L1 write policy (new blind writes bypass L1, hot replacements stay coherent), INFO/Prometheus policy gauge and group regression. New changed-value uniform/hot80, pipeline 1/16 matrix with per-worker independent keys, exact ordered reply and final value verification, telemetry and latency classes. BB22 full CI 48510335299 passed; soak still running at observation. Hardware gates remain open.
 
 BB23 follow-up: allocation boundary probes added to existing storage churn CI, exact read/schema checks and block delta evidence. BB22 direct encoding did not reduce observed dataset allocated/logical ratio (~2.00). Investigate measured boundary results before changing persistent layout. Full-scale and hardware gates open.
+
+## BB24 increment
+
+Metadata-only TYPE/TTL/PTTL (no cold payload allocation or promotion), bounded MGET using one disk read snapshot for misses and pre-copy response budget. Separate metadata and batch counters. BB23 read-fill matrix passed on 69588f3; default remains write-allocate. Latest boundary probes and soak require verified evidence. Full-scale and hardware gates remain open.

@@ -92,9 +92,11 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
     // Pure reads use only the affected shard, even with eviction enabled.
     if matches!(cmd.as_slice(), b"GET" | b"TYPE" | b"TTL" | b"PTTL") {
         arity(2)?;
-        return store.inspect(key, |old,now| {
+        if cmd==b"GET" {
+            return store.inspect(key,|old,_|Ok(Reply::shared_bulk(old.map(|e|e.value.clone()))));
+        }
+        return store.inspect_meta(key, |old,now| {
             Ok(match cmd.as_slice() {
-                b"GET" => Reply::shared_bulk(old.map(|e|e.value.clone())),
                 b"TYPE" => Reply::Simple(if old.is_some() {"string"} else {"none"}.into()),
                 _ => {
                     let n=match old {
