@@ -54,3 +54,7 @@ Proposed target, not result: 20 GiB dataset / 2 GiB total cgroup memory (includi
 - benchmark CSV/JSON, sample count, latency/throughput, CPU, memory peak, IOPS, file bytes;
 - known deviations and regressions, repair SHA, rerun evidence;
 - reviewer identity and final decision. Development self/team review is not production approval.
+
+## BB20 crash evidence scope
+
+Controlled disk-adapter subprocess tests kill a live staged transaction before commit and a committed transaction before hypothetical acknowledgement. The separate real TCP test kills after sending MSET but before observing the reply; either whole old pair or whole new pair is valid. Acknowledged anchor must survive; TTL and quota/index integrity must match recovered state. Neither proves interruption inside redb commit or hardware power-loss durability. Do not retry an uncertain write without reconciliation. All mandatory CI steps must pass on the final SHA; 30-minute soak, 20 GiB/2 GiB and hardware comparison still separate gates.

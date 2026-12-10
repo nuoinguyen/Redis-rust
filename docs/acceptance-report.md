@@ -35,3 +35,5 @@ Commit ef3c65ca08bcf157dd66a54194601b949f2bfe8a, CI [48506320633](https://github
 ## BB19 verified mixed workload baseline
 
 Commit 1e73e185f46b67abfdf656c856f5507f4cca64e2, CI [48507687861](https://github.com/nuoinguyen/Redis-rust/actions/runs/48507687861): all steps succeeded. Mixed workload 13698 operations in 15.013924405 s; 4 workers; peak 244125696 bytes, memory.max 268435456, swap=0, zero OOM/kill, active peak 4/4, zero new admission rejections, response timeouts and commit errors. Drained SIGKILL exit 137, 77/77 records verified with shared counter and TTL. Not a mid-commit or power-loss test. BB20 controlled crash boundary tests require new CI evidence.
+
+BB20 adds mandatory test evidence for transaction failure latch, controlled staged/committed crash boundaries and real server MSET sent without observed ACK. New results pending CI; no mid-commit or hardware power-loss PASS claimed.
