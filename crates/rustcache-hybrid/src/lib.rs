@@ -7,7 +7,7 @@ pub use rustcache_disk::Disk;
 use rustcache_memory::{Frequency,Pressure,HotCache};
 use rustcache_expiration::now_ms;
 use rustcache_metrics::Metrics;
-use std::{collections::{BTreeMap,BinaryHeap,hash_map::RandomState},hash::{Hash,Hasher},sync::{Arc,Mutex,MutexGuard,RwLock,atomic::{AtomicBool,Ordering}},time::Instant};
+use std::{collections::{BTreeMap,BTreeSet,BinaryHeap,hash_map::RandomState},hash::{Hash,Hasher},sync::{Arc,Mutex,MutexGuard,RwLock,atomic::{AtomicBool,Ordering}},time::Instant};
 const SHARDS:usize=64;
 const MAX_RESPONSE:usize=8*1024*1024;
 // Keep the failure latch armed until durable commit AND cache publication
@@ -196,6 +196,14 @@ impl<B:Backend> Store<B> {
             let _gate=self.cache_admission.read().unwrap_or_else(|e|e.into_inner());
             if self.admit_cache(key,entry) {cache.insert(key.to_vec(),entry.clone());}
             else {self.metrics.l1_admission_skips.fetch_add(1,Ordering::Relaxed);}
+        }
+    }
+    // Owned cold read: allocate an Arc only if L1 actually accepts it.
+    fn promote_owned(&self,key:&[u8],entry:Entry){
+        if let Some(cache)=&self.cache{
+            let _gate=self.cache_admission.read().unwrap_or_else(|e|e.into_inner());
+            if self.admit_cache(key,&entry){cache.insert(key.to_vec(),Arc::new(entry));}
+            else{self.metrics.l1_admission_skips.fetch_add(1,Ordering::Relaxed);}
         }
     }
     // Must be called under the affected shard locks, after durable commit.
@@ -453,12 +461,21 @@ impl<B:Backend> Store<B> {
             self.metrics.mget_disk_batches.fetch_add(1,Ordering::Relaxed);
             self.metrics.mget_disk_keys.fetch_add(missing.len() as u64,Ordering::Relaxed);
             let entries=self.db.read_live_many(&missing,now,remaining)?;
+            // Backend accounts every wire occurrence, including duplicates.
+            // Promote a cold key at most once per successful response. No
+            // dedup tree or Arc allocation in disk-only mode.
+            let mut promoted=BTreeSet::<&[u8]>::new();
+            let cache_enabled=self.cache.is_some();
+            let multiple=missing.len()>1;
             for ((key,i),entry) in missing.into_iter().zip(positions).zip(entries){
                 if let Some(entry)=entry{
-                    let entry=Arc::new(entry);
                     self.record_access(key);
-                    self.promote(key,&entry);
-                    result[i]=Some(entry.value.clone());
+                    if cache_enabled && (!multiple || promoted.insert(key)){
+                        result[i]=Some(entry.value.clone());
+                        self.promote_owned(key,entry);
+                    }else{
+                        result[i]=Some(entry.value);
+                    }
                 }
             }
         }
@@ -745,6 +762,44 @@ mod v2_integration_tests{
         assert!(!cache.contains_key(b"key".as_slice()));
         assert!(store.inspect(b"key",|_,_|Ok(())).is_err());
         assert_eq!(store.db.verify()?.entries,5);
+        Ok(())
+    }
+    #[test]
+    fn v2_mget_cold_duplicates_promote_once_and_keep_wire_and_lfu_counts()->Result<()>{
+        let(_root,path)=create("mget-promotion")?;
+        let name=path.to_str().unwrap();
+        let mut store=Store::open_v2(name,8*1024*1024,1024*1024,16*1024*1024,0,false)?;
+        store.configure_cache_entry_limit(1024);
+        store.configure_cache_write_allocate(false);
+        store.frequency=Some(Frequency::new());
+        let big=vec![42;4*1024*1024];
+        store.mset(&[b"big".as_slice(),big.as_slice(),b"small".as_slice(),b"abc".as_slice()])?;
+        let before=store.metrics.l1_admission_skips.load(Ordering::Relaxed);
+        let hash=store.key_hash(b"big");
+        let frequency=store.frequency.as_ref().unwrap();
+        assert_eq!(frequency.estimate(hash),0);
+        let rows=store.mget(&[b"big",b"big"])?;
+        assert_eq!(rows[0].as_ref().unwrap().as_ptr(),rows[1].as_ref().unwrap().as_ptr());
+        assert_eq!(rows[0].as_ref().unwrap().as_ref(),big.as_slice());
+        assert_eq!(frequency.estimate(hash),2);
+        assert_eq!(store.metrics.l1_admission_skips.load(Ordering::Relaxed),before+1);
+        assert!(!store.cache.as_ref().unwrap().contains_key(b"big".as_slice()));
+        drop(rows);
+        assert!(store.mget(&[b"big",b"big",b"big"]).is_err());
+        assert_eq!(frequency.estimate(hash),2);
+        assert_eq!(store.metrics.l1_admission_skips.load(Ordering::Relaxed),before+1);
+        let rows=store.mget(&[b"small".as_slice(),b"missing".as_slice(),b"small".as_slice()])?;
+        assert_eq!(rows[0].as_ref().unwrap().as_ref(),b"abc");
+        assert!(rows[1].is_none());
+        assert_eq!(rows[0].as_ref().unwrap().as_ptr(),rows[2].as_ref().unwrap().as_ptr());
+        assert_eq!(store.cache.as_ref().unwrap().get(b"small".as_slice()).unwrap().value.as_ptr(),rows[0].as_ref().unwrap().as_ptr());
+        assert_eq!(store.db.verify()?.entries,2);
+        drop(rows);drop(store);
+        let disk=Store::open_v2(name,8*1024*1024,0,16*1024*1024,0,false)?;
+        let rows=disk.mget(&[b"big",b"big"])?;
+        assert_eq!(rows[0].as_ref().unwrap().as_ptr(),rows[1].as_ref().unwrap().as_ptr());
+        assert_eq!(rows[0].as_ref().unwrap().as_ref(),big.as_slice());
+        assert_eq!(disk.metrics.l1_admission_skips.load(Ordering::Relaxed),0);
         Ok(())
     }
     #[test]
