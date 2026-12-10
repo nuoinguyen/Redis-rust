@@ -170,6 +170,19 @@ class GateTests(unittest.TestCase):
         backup_steps([job])
         job['steps'][0]['conclusion']='skipped'
         with self.assertRaises(ValueError):backup_steps([job])
+    def test_native_executable_identity_binds_all_cases(self):
+        candidate='a'*64;redis='b'*64
+        def row(engine,h):
+            return {'engine':engine,'started_executable_sha256':h,'restarted_executable_sha256':h}
+        x={'binary_sha256':candidate,'host':{'redis_sha256':redis},
+           'cases':[row(ENGINES[0],redis),row('rustcache-v2-disk',candidate)],
+           'tuning_cases':[row('rustcache-v2-hybrid',candidate)]}
+        native_executable_identity(x)
+        for group,index,field in [('cases',0,'started_executable_sha256'),('cases',1,'restarted_executable_sha256'),('tuning_cases',0,'restarted_executable_sha256')]:
+            bad=copy.deepcopy(x);bad[group][index][field]='c'*64
+            with self.assertRaises(ValueError):native_executable_identity(bad)
+        bad=copy.deepcopy(x);del bad['cases'][0]['started_executable_sha256']
+        with self.assertRaises(KeyError):native_executable_identity(bad)
     def test_full_scale_rejects_image_mismatch_and_cleanup_failure(self):
         from unittest.mock import patch
         sha='a'*40;image_id='sha256:'+'b'*64

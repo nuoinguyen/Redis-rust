@@ -161,6 +161,14 @@ def hardened(x):
     for k,v in {'verified_records':2,'read_only_root':True,'secret_read_only':True,
                 'password_in_environment':False,'uid':10001,'memory_limit_bytes':2048*MIB,
                 'memory_plan_mib':544,'active_slots':8,'host_binding':'127.0.0.1'}.items():equal(x[k],v,k)
+def native_executable_identity(x):
+    candidate=x['binary_sha256'];redis=x['host']['redis_sha256']
+    digest(candidate,'native candidate digest');digest(redis,'native Redis digest')
+    for row in x['cases']+x['tuning_cases']:
+        expected=redis if row['engine']==ENGINES[0] else candidate
+        equal(row['started_executable_sha256'],expected,'started executable digest')
+        equal(row['restarted_executable_sha256'],expected,'restarted executable digest')
+
 def hardware(x,sha):
     identity(x,sha,'candidate_sha');equal(x['experimental_v2'],True,'experimental matrix')
     # Preserve the existing host and V1 reference contract without changing it.
@@ -168,6 +176,7 @@ def hardware(x,sha):
     validate_nvme(reference,sha)
     compare(x['cases'],CLIENTS,KEYS,SIZE,OPS,V2_ENGINES,PIPELINES)
     tuning(x['tuning_cases'],CLIENTS,KEYS,SIZE,OPS)
+    native_executable_identity(x)
     return x['cases']
 def full_scale(root,sha,tolerance):
     p=root/'dataset-stress-results.json';w=load(root/'full-scale-acceptance.json',sha,'candidate_sha')

@@ -1,6 +1,6 @@
 """Small real-process runner regression. Never hardware acceptance."""
 import pathlib,shutil,tempfile,unittest
-from nvme_matrix import ENGINES,run_case,validate_profile,summary,storage_identity,tuning_cases
+from nvme_matrix import ENGINES,run_case,validate_profile,summary,storage_identity,tuning_cases,executable_digest,running_executable
 class MatrixTests(unittest.TestCase):
     def test_profile_and_quantiles(self):
         validate_profile(2,64,128,64)
@@ -11,6 +11,11 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(set(tuning_cases()),{(c,p) for c in (60,120,240) for p in (16,64)})
         self.assertEqual(summary([3,1,2])['p99_ms'],3)
         self.assertIsNone(summary([]))
+    def test_running_executable_rejects_wrong_digest(self):
+        import os
+        expected=executable_digest(pathlib.Path('/proc/self/exe'))
+        self.assertEqual(running_executable(os.getpid(),expected),expected)
+        with self.assertRaises(ValueError):running_executable(os.getpid(),'0'*64)
     def test_real_small_processes(self):
         binary=pathlib.Path('target/release/rustcache').resolve(strict=True)
         redis=pathlib.Path(shutil.which('redis-server')).absolute()
@@ -21,6 +26,9 @@ class MatrixTests(unittest.TestCase):
                     folder=root/f'{engine}-{pipeline}';folder.mkdir()
                     with self.subTest(engine=engine,pipeline=pipeline):
                         row=run_case(folder,root/(folder.name+'.log'),binary,redis,engine,'hot80',.8,pipeline,2,64,128,64)
+                    expected=executable_digest(redis if engine==ENGINES[0] else binary)
+                    self.assertEqual(row['started_executable_sha256'],expected)
+                    self.assertEqual(row['restarted_executable_sha256'],expected)
                     self.assertEqual(row['operations'],64)
                     self.assertEqual(row['recovered_records'],64)
                     self.assertEqual(row['errors'],0)

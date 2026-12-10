@@ -53,6 +53,16 @@ def connect(port):
     return c
 def info(port):
     with connect(port) as c:return dict(line.split(':',1) for line in c.cmd('INFO').decode().splitlines() if ':' in line)
+def executable_digest(path):
+    # Stream the executable instead of allocating its entire contents.
+    with path.open('rb') as src:
+        return hashlib.file_digest(src,'sha256').hexdigest()
+
+def running_executable(pid,expected):
+    actual=executable_digest(pathlib.Path('/proc')/str(pid)/'exe')
+    equal(actual,expected,'running executable digest')
+    return actual
+
 def proc_stats(pid):
     root=pathlib.Path('/proc')/str(pid)
     status=dict(line.split(':',1) for line in (root/'status').read_text().splitlines() if ':' in line)
@@ -115,7 +125,10 @@ def server(engine,folder,binary,redis,clients,quota,log,extra=None):
             except subprocess.TimeoutExpired:p.kill();p.wait();raise
             if sys.exc_info()[0] is None:require(p.returncode==0,f'{engine} server exit {p.returncode}')
 
-def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,keys,size,ops,extra=None):
+def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,keys,size,ops,extra=None,expected_binary_sha256=None):
+    executable=redis if engine==ENGINES[0] else binary
+    expected=expected_binary_sha256 if expected_binary_sha256 is not None else executable_digest(executable)
+    equal(executable_digest(executable),expected,'candidate executable before case')
     per=keys//clients;hot=max(1,per//32);quota=math.ceil(keys*(size+64)/MIB)+64
     revisions=[[0]*per for _ in range(clients)]
     def verify(port):
@@ -125,6 +138,7 @@ def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,
                     require(c.cmd('GET',key(w,k))==payload(w,k,rev,size),f'wrong final value {w}:{k}')
         return keys
     with server(engine,folder,binary,redis,clients,quota,log,extra=extra) as (p,port):
+        started_digest=running_executable(p.pid,expected)
         with connect(port) as c:
             for w in range(clients):
                 for k in range(per):
@@ -191,11 +205,15 @@ def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,
         else:
             equal(after['aof_last_write_status'],'ok','Redis AOF write status')
         verified=verify(port)
+        running_executable(p.pid,expected)
     # Restart the same server and verify exact durable final state.
-    with server(engine,folder,binary,redis,clients,quota,log,extra=extra) as (_,port):
+    equal(executable_digest(executable),expected,'candidate executable before restart')
+    with server(engine,folder,binary,redis,clients,quota,log,extra=extra) as (restarted,port):
+        restarted_digest=running_executable(restarted.pid,expected)
         if engine.startswith('rustcache-v2-'):
             equal(int(info(port)['storage_chunk_bytes']),layout['storage_chunk_bytes'],'reopened chunk size')
         recovered=verify(port)
+        running_executable(restarted.pid,expected)
     stat_rows=[p.stat() for p in folder.rglob('*') if p.is_file()]
     allocated=sum(st.st_blocks*512 for st in stat_rows)
     apparent=sum(st.st_size for st in stat_rows)
@@ -208,6 +226,7 @@ def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,
         'operations':ops,'clients':clients,'keys':keys,'value_bytes':size,'seconds':elapsed,'ops_per_sec':ops/elapsed,'latency':summary(all_samples),
         'latency_by_type':{k:summary(v) for k,v in classes.items()},
         'verified_records':verified,'recovered_records':recovered,'errors':0,
+        'started_executable_sha256':started_digest,'restarted_executable_sha256':restarted_digest,
         'process_before':resource_before,'process_after':resource_after,
         'process_delta':{k:resource_after[k]-resource_before[k] for k in ('read_bytes','write_bytes','cpu_ticks')},
         'allocated_file_bytes':allocated,'apparent_file_bytes':apparent,'telemetry_delta':telemetry,
@@ -247,7 +266,7 @@ def run(args):
             redis=pathlib.Path(shutil.which('redis-server') or '/nonexistent').absolute()
             require(redis.is_file(),'redis-server missing')
             report['host']={'cpus_available':cpu,'memory_bytes':mem,'kernel':os.uname().release,
-                            'redis_version':command([str(redis),'--version']),'redis_sha256':hashlib.sha256(redis.read_bytes()).hexdigest(),
+                            'redis_version':command([str(redis),'--version']),'redis_sha256':executable_digest(redis),
                             'rustc':command(['rustc','--version']),'clock_ticks_per_second':os.sysconf('SC_CLK_TCK')}
             equal(command(['git','rev-parse','--verify',args.sha+'^{commit}'],cwd=repo),args.sha,'candidate SHA')
             command(['git','worktree','add','--detach',str(checkout),args.sha],cwd=repo,timeout=120);created=True
@@ -259,7 +278,7 @@ def run(args):
                 subprocess.run(build,
                                cwd=checkout,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=1800)
             binary=pathlib.Path(tmp)/'target/release/rustcache'
-            report['binary_sha256']=hashlib.sha256(binary.read_bytes()).hexdigest();save()
+            report['binary_sha256']=executable_digest(binary);save()
             for engine in engines:
                 for dist,ratio in PROFILES:
                     for pipeline in pipelines:
@@ -269,7 +288,8 @@ def run(args):
                         with tempfile.TemporaryDirectory(prefix=label+'-',dir=root) as folder:
                             equal(storage_identity(pathlib.Path(folder)),identity,'case filesystem')
                             row=run_case(pathlib.Path(folder),output/(label+'.log'),binary,redis,engine,dist,ratio,pipeline,
-                                         args.clients,args.keys,args.value_bytes,args.operations)
+                                         args.clients,args.keys,args.value_bytes,args.operations,
+                                         expected_binary_sha256=report['host']['redis_sha256'] if engine==ENGINES[0] else report['binary_sha256'])
                         report['cases'].append(row);save()
             require(len(report['cases'])==len(engines)*len(PROFILES)*len(pipelines),'incomplete matrix')
             if experimental:
@@ -283,7 +303,8 @@ def run(args):
                         equal(storage_identity(pathlib.Path(folder)),identity,'tuning filesystem')
                         row=run_case(pathlib.Path(folder),output/(label+'.log'),binary,redis,'rustcache-v2-hybrid','uniform',.50,1,
                                      args.clients,args.keys,args.value_bytes,args.operations,
-                                     extra={'RUSTCACHE_V2_CHUNK_KB':chunk,'RUSTCACHE_PAGE_CACHE_MB':page})
+                                     extra={'RUSTCACHE_V2_CHUNK_KB':chunk,'RUSTCACHE_PAGE_CACHE_MB':page},
+                                     expected_binary_sha256=report['binary_sha256'])
                     report['tuning_cases'].append(row);save()
                 require(len(report['tuning_cases'])==len(tuning_cases()),'incomplete tuning matrix')
             report['complete']=True
