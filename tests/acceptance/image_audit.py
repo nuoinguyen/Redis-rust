@@ -1,7 +1,7 @@
 """Audit the runtime OS packages of one freshly built exact-candidate image.
 No production image deployment, advisory ignores or automatic approval.
 """
-import argparse,datetime,hashlib,json,os,pathlib,re,subprocess,tarfile,tempfile,uuid
+import argparse,datetime,gzip,hashlib,json,os,pathlib,re,shutil,subprocess,tarfile,tempfile,uuid
 VERSION='0.76.2'
 SEVERITIES=('UNKNOWN','LOW','MEDIUM','HIGH','CRITICAL')
 def require(ok,msg):
@@ -110,7 +110,37 @@ def upgraded_recipe(original,runtime_base='bookworm'):
 def recipe_path(candidate,storage_format):
     require(storage_format in ('v1','v2'),'invalid storage format')
     return candidate/'deploy'/('Dockerfile.v2' if storage_format=='v2' else 'Dockerfile')
-def run(candidate,sha,scanner,output,runtime_upgrade=False,runtime_base='bookworm',storage_format='v1'):
+def archive_payload_digest(path):
+    h=hashlib.sha256()
+    with gzip.open(path,'rb') as src:
+        while block:=src.read(1024*1024):h.update(block)
+    return h.hexdigest()
+def retain_archive(source,destination,expected):
+    # Preserve the bytes scanned, not a new docker save or a rebuilt image.
+    require(not destination.exists(),'archive already exists')
+    staged=destination.with_name(destination.name+'.tmp')
+    try:
+        with source.open('rb') as src,staged.open('xb') as raw:
+            with gzip.GzipFile(filename='',fileobj=raw,mode='wb',mtime=0,compresslevel=3) as out:
+                shutil.copyfileobj(src,out,length=1024*1024)
+            raw.flush();os.fsync(raw.fileno())
+        require(archive_payload_digest(staged)==expected,'retained archive payload mismatch')
+        os.link(staged,destination)
+        return {'name':destination.name,'sha256':digest(destination),'bytes':destination.stat().st_size,
+                'uncompressed_sha256':expected}
+    finally:
+        staged.unlink(missing_ok=True)
+def verify_retained_archive(root,summary):
+    descriptor=summary['retained_archive']
+    require(descriptor['name']=='audited-image.tar.gz','unexpected archive name')
+    path=root/descriptor['name']
+    require(path.is_file() and not path.is_symlink(),'missing regular archive')
+    require(type(descriptor['bytes']) is int and descriptor['bytes']==path.stat().st_size,'archive size mismatch')
+    require(digest(path)==descriptor['sha256'],'archive compressed hash mismatch')
+    require(descriptor['uncompressed_sha256']==summary['image_archive_sha256'],'archive summary mismatch')
+    require(archive_payload_digest(path)==summary['image_archive_sha256'],'archive payload mismatch')
+    return path
+def run(candidate,sha,scanner,output,runtime_upgrade=False,runtime_base='bookworm',storage_format='v1',retain=False):
     candidate=candidate.resolve(strict=True);scanner=scanner.resolve(strict=True);output=output.absolute()
     output.mkdir(mode=0o700)
     report={'candidate_sha':sha,'storage_format':storage_format,'complete':False,'status':'ERROR','scope':'runtime OS package vulnerability scan; RustSec separate'}
@@ -199,6 +229,10 @@ def run(candidate,sha,scanner,output,runtime_upgrade=False,runtime_base='bookwor
                 for row in raw['Results'] if row.get('Class')=='os-pkgs' for v in (row.get('Vulnerabilities') or []) if v['Severity'] in ('HIGH','CRITICAL')]
             report['triage']=triage_findings(raw)
             require(report['triage']['package_findings']==report['findings'],'triage coverage')
+            if retain:
+                require(storage_format=='v2' and not runtime_upgrade,'retention requires original V2 candidate')
+                report['retained_archive']=retain_archive(archive,output/'audited-image.tar.gz',report['image_archive_sha256'])
+                verify_retained_archive(output,report)
             report['complete']=True
     except Exception as exc:
         report.update(status='ERROR',complete=False,error=str(exc))
@@ -215,4 +249,5 @@ if __name__=='__main__':
     p.add_argument('--storage-format',choices=('v1','v2'),default='v1')
     p.add_argument('--runtime-upgrade',action='store_true',help='test patched runtime recipe, not original candidate image')
     p.add_argument('--runtime-base',choices=('bookworm','trixie'),default='bookworm')
-    a=p.parse_args();raise SystemExit(run(a.candidate,a.sha,a.scanner,a.output,a.runtime_upgrade,a.runtime_base,a.storage_format))
+    p.add_argument('--retain-image',action='store_true',help='retain exact scanned original V2 archive for independent review')
+    a=p.parse_args();raise SystemExit(run(a.candidate,a.sha,a.scanner,a.output,a.runtime_upgrade,a.runtime_base,a.storage_format,a.retain_image))

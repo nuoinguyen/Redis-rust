@@ -1,5 +1,5 @@
 import copy,datetime,hashlib,io,json,pathlib,tarfile,tempfile,unittest
-from image_audit import validate_scan,validate_db,archive_identity,upgraded_recipe,recipe_path,original_runtime_base,triage_findings
+from image_audit import validate_scan,validate_db,archive_identity,upgraded_recipe,recipe_path,original_runtime_base,triage_findings,retain_archive,verify_retained_archive,digest
 import ast
 class ImageAuditTests(unittest.TestCase):
     def test_source_has_one_entrypoint_and_unique_definitions(self):
@@ -77,6 +77,26 @@ class ImageAuditTests(unittest.TestCase):
         self.assertEqual(t['advisories'][1]['severity'],'CRITICAL')
         self.assertEqual(t['advisories'][1]['package_findings'],2)
         self.assertEqual(t,triage_findings({'Results':[{'Class':'os-pkgs','Vulnerabilities':list(reversed(rows))}]}))
+    def test_retain_exact_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);source=root/'image.tar'
+            source.write_bytes(b'\x00payload\xff'*4096)
+            target=root/'audited-image.tar.gz';expected=digest(source)
+            desc=retain_archive(source,target,expected)
+            summary={'retained_archive':desc,'image_archive_sha256':expected}
+            self.assertEqual(verify_retained_archive(root,summary),target)
+            with self.assertRaises(ValueError):retain_archive(source,target,expected)
+            self.assertEqual(verify_retained_archive(root,summary),target)
+            bad=copy.deepcopy(summary);bad['retained_archive']['name']='../image.tar'
+            with self.assertRaises(ValueError):verify_retained_archive(root,bad)
+            bad=copy.deepcopy(summary);bad['image_archive_sha256']='a'*64
+            with self.assertRaises(ValueError):verify_retained_archive(root,bad)
+            target.write_bytes(target.read_bytes()+b'bad')
+            with self.assertRaises(ValueError):verify_retained_archive(root,summary)
+            target.unlink()
+            with self.assertRaises(ValueError):retain_archive(source,target,'a'*64)
+            self.assertFalse(target.exists())
+            self.assertFalse(target.with_name(target.name+'.tmp').exists())
     def test_database_freshness(self):
         now=datetime.datetime(2026,12,10,tzinfo=datetime.timezone.utc)
         self.assertEqual(validate_db({'UpdatedAt':now.isoformat()},now),0)

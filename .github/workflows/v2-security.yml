@@ -56,10 +56,12 @@ jobs:
           printf '%s  %s\n' bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf scanner.tar.gz | sha256sum --check -
           tar -xzf scanner.tar.gz trivy
       - name: Build, harden and scan actual V2 candidate
-        run: python3 tests/acceptance/image_audit.py --candidate . --sha "$GITHUB_SHA" --storage-format v2 --scanner "$RUNNER_TEMP/rc-trivy/trivy" --output "$RUNNER_TEMP/v2-image-audit"
+        run: python3 tests/acceptance/image_audit.py --candidate . --sha "$GITHUB_SHA" --storage-format v2 --scanner "$RUNNER_TEMP/rc-trivy/trivy" --output "$RUNNER_TEMP/v2-image-audit" --retain-image
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: v2-image-audit-evidence
           path: ${{ runner.temp }}/v2-image-audit/
           if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
