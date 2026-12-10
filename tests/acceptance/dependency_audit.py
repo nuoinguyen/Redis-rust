@@ -11,6 +11,10 @@ def require(ok,msg):
 def command(args,cwd=None,timeout=120):
     return subprocess.run(args,cwd=cwd,check=True,capture_output=True,text=True,timeout=timeout).stdout.strip()
 def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+def validate_version(value):
+    # cargo-audit 0.23.0 reports its clap subcommand name as
+    # cargo-audit-audit when invoked via cargo audit --version.
+    require(value in ('cargo-audit '+VERSION,'cargo-audit-audit '+VERSION),'unexpected scanner version')
 def validate(raw,code):
     require(type(code) is int and code in (0,1),'scanner execution failed')
     v=raw['vulnerabilities'];count=v['count']
@@ -43,7 +47,7 @@ def run(candidate,sha,output):
         report['packages']=len(packages)
         report['registry_packages']=sum(p.get('source','').startswith('registry+') for p in packages)
         report['scanner_version']=command(['cargo','audit','--version'])
-        require(report['scanner_version']=='cargo-audit '+VERSION,'unexpected scanner version')
+        validate_version(report['scanner_version'])
         with tempfile.TemporaryDirectory(prefix='rustcache-audit-') as tmp:
             root=pathlib.Path(tmp);db=root/'advisory-db'
             command(['git','clone','--depth','1',DB,str(db)],root,300)
