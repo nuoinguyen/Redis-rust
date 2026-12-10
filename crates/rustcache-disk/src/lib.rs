@@ -1,14 +1,14 @@
 use anyhow::{anyhow,bail,Result};
-use std::{collections::BTreeMap,sync::atomic::{AtomicU64,Ordering}};
-pub use redb::{Database,ReadableTable,TableDefinition,WriteTransaction};
-use rustcache_storage::Entry;
+use std::collections::BTreeMap;
+use redb::{Database,ReadableTable,TableDefinition,WriteTransaction};
+use rustcache_storage::{Backend,Entry,EntryMeta,ExpiryCandidate,Integrity,Mutations,Projection,Stage,Transaction};
 use rustcache_expiration::expiry_key;
-pub const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_v1");
-pub const EXPIRY: TableDefinition<&[u8], u8> = TableDefinition::new("expiry_v1");
-pub const META: TableDefinition<&str, u64> = TableDefinition::new("meta_v1");
-pub const USED: &str = "logical_bytes";
+const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_v1");
+const EXPIRY: TableDefinition<&[u8], u8> = TableDefinition::new("expiry_v1");
+const META: TableDefinition<&str, u64> = TableDefinition::new("meta_v1");
+const USED: &str = "logical_bytes";
 
-pub fn open(path:&str,page_cache:usize)->Result<Database>{
+fn open(path:&str,page_cache:usize)->Result<Database>{
         let db = Database::builder().set_cache_size(page_cache).create(path)?;
         // Upgrade an old v1 database once, without loading the dataset into RAM.
         let txn = db.begin_write()?;
@@ -31,13 +31,13 @@ pub fn open(path:&str,page_cache:usize)->Result<Database>{
  Ok(db)
 }
 /// Read a single entry without exposing a read transaction to the caller.
-pub fn read_entry(db:&Database,key:&[u8])->Result<Option<Entry>> {
+fn read_entry(db:&Database,key:&[u8])->Result<Option<Entry>> {
     let tx=db.begin_read()?;
     let table=tx.open_table(TABLE)?;
     let result=table.get(key)?.map(|v|Entry::decode(v.value())).transpose()?;
     Ok(result)
 }
-pub fn logical_bytes(db:&Database)->Result<u64> {
+fn logical_bytes(db:&Database)->Result<u64> {
     let tx=db.begin_read()?;
     let table=tx.open_table(META)?;
     let value=table.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
@@ -47,7 +47,7 @@ pub fn logical_bytes(db:&Database)->Result<u64> {
 /// The visitor sees only borrowed data, and at most one cursor key is retained.
 /// Excluding the previous cursor on the first pass and including it only on
 /// wrap guarantees no duplicate rows within a window, even if it was deleted.
-pub fn visit_eviction_window<F>(tx:&WriteTransaction,cursor:Option<&[u8]>,limit:usize,mut visit:F)->Result<(Option<Vec<u8>>,usize)>
+fn visit_eviction_window<F>(tx:&WriteTransaction,cursor:Option<&[u8]>,limit:usize,mut visit:F)->Result<(Option<Vec<u8>>,usize)>
 where F:FnMut(&[u8],&[u8])->Result<()> {
     use std::ops::Bound::{Excluded,Included,Unbounded};
     let table=tx.open_table(TABLE)?;
@@ -77,7 +77,7 @@ where F:FnMut(&[u8],&[u8])->Result<()> {
     }
     Ok((last,count))
 }
-pub fn mutate(quota:u64, rejected:&AtomicU64, tx:&WriteTransaction, changes:&BTreeMap<Vec<u8>,Option<Entry>>) -> Result<()> {
+fn mutate(quota:u64, tx:&WriteTransaction, changes:&Mutations) -> Result<Stage> {
         let mut table=tx.open_table(TABLE)?;
         let mut index=tx.open_table(EXPIRY)?;
         let mut meta=tx.open_table(META)?;
@@ -91,7 +91,7 @@ pub fn mutate(quota:u64, rejected:&AtomicU64, tx:&WriteTransaction, changes:&BTr
             }
             if let Some(e)=new { total=total.checked_add(e.size(k)).ok_or_else(||anyhow!("quota overflow"))?; }
         }
-        if total>quota && total>before { rejected.fetch_add(1,Ordering::Relaxed); bail!("logical disk quota exceeded"); }
+        if total>quota && total>before { return Ok(Stage::QuotaRejected); }
         for (k,new) in changes {
             let old_expiry=table.get(k.as_slice())?.map(|v|Entry::expiry(v.value())).transpose()?.flatten();
             if let Some(ts)=old_expiry { let ik=expiry_key(ts,k); index.remove(ik.as_slice())?; }
@@ -101,13 +101,10 @@ pub fn mutate(quota:u64, rejected:&AtomicU64, tx:&WriteTransaction, changes:&BTr
             } else { table.remove(k.as_slice())?; }
         }
         meta.insert(USED,total)?;
-        Ok(())
+        Ok(Stage::Applied)
     }
 
-#[derive(Debug,PartialEq,Eq)]
-pub struct Integrity { pub entries:u64, pub ttl_entries:u64, pub logical_bytes:u64 }
-
-pub fn verify_schema(db:&Database)->Result<Integrity> {
+fn verify_schema(db:&Database)->Result<Integrity> {
     let tx=db.begin_read()?;
     let table=tx.open_table(TABLE)?;
     let index=tx.open_table(EXPIRY)?;
@@ -159,9 +156,135 @@ pub fn maintenance(path:&str,compact:bool)->Result<()> {
 }
 
 
+fn metadata(key:&[u8],raw:&[u8])->Result<EntryMeta> {
+    Ok(EntryMeta{expires_ms:Entry::expiry(raw)?,logical_bytes:(key.len()+raw.len()) as u64})
+}
+fn project<'a>(tx:&WriteTransaction,changes:impl IntoIterator<Item=(&'a [u8],Option<&'a Entry>)>)->Result<Projection> {
+    let table=tx.open_table(TABLE)?;
+    let meta=tx.open_table(META)?;
+    let before=meta.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
+    let mut after=before;
+    for (key,entry) in changes {
+        if let Some(old)=table.get(key)? {
+            after=after.checked_sub(metadata(key,old.value())?.logical_bytes).ok_or_else(||anyhow!("quota underflow"))?;
+        }
+        if let Some(e)=entry {
+            after=after.checked_add(e.size(key)).ok_or_else(||anyhow!("quota overflow"))?;
+        }
+    }
+    Ok(Projection{before,after})
+}
+/// Opaque redb adapter: table handles and encoded values never escape.
+pub struct Disk { db:Database }
+pub struct DiskTransaction { tx:WriteTransaction }
+impl Disk {
+    pub fn open(path:&str,page_cache:usize)->Result<Self>{Ok(Self{db:open(path,page_cache)?})}
+}
+impl Backend for Disk {
+    type Tx=DiskTransaction;
+    fn begin(&self)->Result<Self::Tx>{Ok(DiskTransaction{tx:self.db.begin_write()?})}
+    fn read(&self,key:&[u8])->Result<Option<Entry>>{read_entry(&self.db,key)}
+    fn logical_bytes(&self)->Result<u64>{logical_bytes(&self.db)}
+    fn verify(&self)->Result<Integrity>{verify_schema(&self.db)}
+    fn count_keys(&self,keys:&[Vec<u8>],delete:bool,now:u64)->Result<(i64,Mutations)> {
+        let tx=self.db.begin_read()?;let table=tx.open_table(TABLE)?;
+        let mut count=0;let mut changes=BTreeMap::new();
+        for key in keys {
+            if delete && changes.contains_key(key){continue;}
+            if let Some(raw)=table.get(key.as_slice())? {
+                if metadata(key,raw.value())?.live(now){count+=1;}
+                if delete{changes.insert(key.clone(),None);}
+            }
+        }
+        Ok((count,changes))
+    }
+    fn expiry_candidates(&self,now:u64,limit:usize)->Result<Vec<ExpiryCandidate>> {
+        let tx=self.db.begin_read()?;let table=tx.open_table(EXPIRY)?;let mut keys=Vec::new();
+        for row in table.iter()?.take(limit) {
+            let (key,_)=row?;let raw=key.value();
+            if raw.len()<8{bail!("invalid TTL index");}
+            let ts=u64::from_be_bytes(raw[..8].try_into()?);
+            if ts>now{break;}
+            keys.push((ts,raw[8..].to_vec()));
+        }
+        Ok(keys)
+    }
+}
+impl Transaction for DiskTransaction {
+    fn project(&self,changes:&Mutations)->Result<Projection> {
+        project(&self.tx,changes.iter().map(|(k,v)|(k.as_slice(),v.as_ref())))
+    }
+    fn project_entry(&self,key:&[u8],entry:&Entry)->Result<Projection>{
+        project(&self.tx,[(key,Some(entry))])
+    }
+    fn visit_window(&self,cursor:Option<&[u8]>,limit:usize,mut visit:impl FnMut(&[u8],EntryMeta)->Result<()>)->Result<(Option<Vec<u8>>,usize)>{
+        visit_eviction_window(&self.tx,cursor,limit,|k,v|visit(k,metadata(k,v)?))
+    }
+    fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>{mutate(quota,&self.tx,changes)}
+    fn prune_expired(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
+        let mut changes=BTreeMap::new();let mut dirty=false;
+        {
+            let table=self.tx.open_table(TABLE)?;
+            let mut index=self.tx.open_table(EXPIRY)?;
+            for (candidate,key) in candidates {
+                let expiry=table.get(key.as_slice())?.map(|v|Entry::expiry(v.value())).transpose()?.flatten();
+                if expiry==Some(*candidate) && *candidate<=now {
+                    changes.insert(key.clone(),None);
+                } else if expiry!=Some(*candidate) {
+                    let stale=expiry_key(*candidate,key);
+                    dirty|=index.remove(stale.as_slice())?.is_some();
+                }
+            }
+        }
+        if !changes.is_empty(){
+            if mutate(quota,&self.tx,&changes)?!=Stage::Applied{bail!("unexpected quota rejection during TTL cleanup");}
+            dirty=true;
+        }
+        Ok((changes.into_keys().collect(),dirty))
+    }
+    fn commit(self)->Result<()>{self.tx.commit()?;Ok(())}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backend_staging_rollback_and_cleanup_contract()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-contract-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let db=Disk::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024)?;
+            let now=rustcache_expiration::now_ms();
+            let mut encoded=(now+60000).to_be_bytes().to_vec();encoded.extend_from_slice(b"value");
+            let entry=Entry::decode(&encoded)?;
+            let changes=BTreeMap::from([(b"key".to_vec(),Some(entry))]);
+            let tx=db.begin()?;
+            assert_eq!(tx.project(&changes)?,Projection{before:0,after:16});
+            assert_eq!(tx.stage(15,&changes)?,Stage::QuotaRejected);
+            assert_eq!(tx.project(&changes)?.before,0);
+            assert_eq!(tx.stage(16,&changes)?,Stage::Applied);
+            drop(tx);
+            assert!(db.read(b"key")?.is_none());
+            let tx=db.begin()?;assert_eq!(tx.stage(16,&changes)?,Stage::Applied);tx.commit()?;
+            assert_eq!(db.verify()?.logical_bytes,16);
+            // Inject stale index directly inside the adapter; no raw API exported.
+            let tx=db.db.begin_write()?;
+            {let mut i=tx.open_table(EXPIRY)?;let k=expiry_key(1,b"key");i.insert(k.as_slice(),0u8)?;}
+            tx.commit()?;
+            assert!(db.verify().is_err());
+            let tx=db.begin()?;
+            let candidates=db.expiry_candidates(now,8)?;
+            let (keys,dirty)=tx.prune_expired(16,&candidates,now)?;
+            assert!(keys.is_empty()&&dirty);tx.commit()?;
+            assert_eq!(db.verify()?.ttl_entries,1);
+            assert_eq!(db.read(b"key")?.unwrap().value.as_ref(),b"value");
+            let tx=db.db.begin_write()?;
+            {let mut m=tx.open_table(META)?;m.insert(USED,0)?;}
+            tx.commit()?;
+            assert!(db.verify().is_err());
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
     #[test]
     fn cyclic_window_covers_tail_wrap_and_deleted_cursor()->Result<()> {
         let path=std::env::temp_dir().join(format!("rustcache-window-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));

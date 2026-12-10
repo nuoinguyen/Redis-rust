@@ -113,3 +113,7 @@ Decoder is connection-local; buffer is append-only until one full frame is consu
 ## BB11 eviction delta
 
 Disk exposes a bounded cyclic window visitor over a single write snapshot, plus read_entry and logical_bytes helpers. Hybrid owns process-local cursor, candidate ranking and atomic eviction plan. The cursor mutex is acquired only inside the ordered writer gate; no reverse dependency. The scan cap and heap cap remain 4096/256. No per-key frequency table or on-disk schema change. Read misses do not inflate frequency. Full transaction abstraction is not yet implemented.
+
+## BB12 — foundation transaction boundary
+
+Storage defines Backend, Transaction, EntryMeta, Projection, Stage and Integrity. Disk implements these contracts with opaque Disk and DiskTransaction wrappers. Hybrid uses metadata visitors, logical projections, quota staging, TTL prune and commit without raw redb tables or encoded values. It retains shard/writer locks, cache publication and uncertain-commit latch. Store still selects concrete Disk at construction; an alternate backend is not yet implemented. No schema or durability change. QuotaRejected stages nothing; all other stage failures require transaction abort. TTL cleanup skips commits if revalidation finds no changes.

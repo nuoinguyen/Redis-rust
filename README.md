@@ -86,3 +86,7 @@ CI now also executes an isolated Docker runtime/restart regression (256 MiB cont
 ## BB11 adaptive eviction window
 
 Approximate LFU now rotates a process-local cursor through bounded windows of up to 4096 keys and retains at most 256 candidates. It wraps without duplicate rows; hash tie-breaking reduces lexical bias. Missing/expired reads no longer increment the sketch. Incoming entries larger than quota reject before scanning. `lfu_scanned` and `lfu_windows` expose scan cost. This is not global LFU; one attempt may fail if its bounded window cannot reclaim enough bytes. The cursor advances even on quota rejection, and resets on restart. Default noeviction unchanged.
+
+## BB12 foundation
+
+Storage contracts now separate transaction projection, quota staging, metadata scans and expiry pruning from redb table details. Hybrid holds ordered locks and publishes L1 only after commit. Disk remains the concrete backend; no new format or migration. See docs/BIG-BATCH-12.md.

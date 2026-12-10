@@ -1,0 +1,3 @@
+# BB12 — foundation transaction boundary
+
+Backend and Transaction contracts encapsulate raw redb handles in disk crate. Typed metadata scans avoid payload copies. Quota rejection is a non-mutating outcome; other staging errors abort the full transaction. Group commit uses projection against its current uncommitted snapshot. TTL cleanup prunes stale rows and revalidates live keys; unchanged candidate sets avoid unnecessary commits. Existing lock order, schema, cache publication and failure latch retained. Storage-order scan remains bounded. Tests cover staging rollback, quota, stale index, integrity and fail-closed behavior. Actual CI required; concrete alternate backend not implemented. BB11 verified evidence recorded separately.

@@ -76,3 +76,7 @@ BB10 follow-up: automated Docker runtime and isolated ENOSPC recovery gates wire
 Adaptive LFU: rotating bounded windows, stable process-keyed tie-break, no miss inflation, early impossible-write rejection and scan telemetry. Disk read-entry and logical-byte operations encapsulated in disk crate; transactional backend abstraction still partial. BB10 CI 48498938089 passed Docker and tmpfs ENOSPC recovery (27 acknowledged keys, 79,335,424 bytes container memory peak). Full dataset stress, NVMe comparison and final acceptance remain open.
 
 BB11 follow-up: CI comparative durable workload baseline implemented. Await actual result artifact; full hardware performance gates remain open.
+
+## BB12 foundation increment
+
+Backend and Transaction contracts, opaque redb adapter, metadata snapshot access, quota projection/staging and TTL pruning implemented; no raw redb table access in hybrid. Alternate backend and runtime selection not implemented. BB11 repair CI 48499860835 succeeded including comparative benchmark; group commit remains opt-in because observed throughput was lower in this small workload. Hardware and large-dataset acceptance remain open.

@@ -29,3 +29,44 @@ pub trait Engine: Send + Sync {
  fn count_keys(&self,keys:&[Vec<u8>],delete:bool)->Result<i64>;
  fn info(&self)->Result<Vec<u8>>;
 }
+
+pub type Mutations=std::collections::BTreeMap<Vec<u8>,Option<Entry>>;
+pub type ExpiryCandidate=(u64,Vec<u8>);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct EntryMeta {pub expires_ms:Option<u64>,pub logical_bytes:u64}
+impl EntryMeta {
+    pub fn live(&self,now:u64)->bool {self.expires_ms.map_or(true,|ts|ts>now)}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Projection {pub before:u64,pub after:u64}
+impl Projection {
+    pub fn fits(self,quota:u64)->bool {self.after<=quota || self.after<=self.before}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Integrity {pub entries:u64,pub ttl_entries:u64,pub logical_bytes:u64}
+/// Quota rejection stages no changes. All other errors require aborting the
+/// entire transaction; no caller may commit a partially failed request.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Stage {Applied,QuotaRejected}
+/// One write snapshot. Dropping without commit aborts. Commit consumes self;
+/// an error may have an ambiguous durability outcome.
+pub trait Transaction:Sized {
+    fn project(&self,changes:&Mutations)->Result<Projection>;
+    fn project_entry(&self,key:&[u8],entry:&Entry)->Result<Projection>;
+    fn visit_window(&self,cursor:Option<&[u8]>,limit:usize,visit:impl FnMut(&[u8],EntryMeta)->Result<()>)->Result<(Option<Vec<u8>>,usize)>;
+    fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>;
+    /// Stage removal of expired entries and stale expiry-index rows.
+    /// Return deleted keys and whether anything changed.
+    fn prune_expired(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>;
+    fn commit(self)->Result<()>;
+}
+/// Backend capabilities. Read helpers use a single consistent snapshot.
+pub trait Backend:Send+Sync {
+    type Tx:Transaction;
+    fn begin(&self)->Result<Self::Tx>;
+    fn read(&self,key:&[u8])->Result<Option<Entry>>;
+    fn logical_bytes(&self)->Result<u64>;
+    fn count_keys(&self,keys:&[Vec<u8>],delete:bool,now:u64)->Result<(i64,Mutations)>;
+    fn expiry_candidates(&self,now:u64,limit:usize)->Result<Vec<ExpiryCandidate>>;
+    fn verify(&self)->Result<Integrity>;
+}
