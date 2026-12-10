@@ -1,0 +1,56 @@
+# Acceptance and benchmark
+
+## Gate checklist (target; not completed by this document)
+
+| Gate | Required evidence |
+|---|---|
+| G1 scope | architecture, command inventory, explicit unsupported features |
+| G2 functional | cargo test; disk/hybrid smoke; redis-cli; binary-safe RESP; pipelining order; TTL; MSET rollback; atomic counters |
+| G3 runtime | release build, Docker startup, AUTH, malformed frames, bounded work, SIGTERM, restart |
+| G4 resources | logical quota and eviction tests; physical ENOSPC/quota; peak memory under cgroup; no corruption; storage recovery/compaction |
+| G5 performance | comparative load tests, P50/P95/P99, ops/s, error rate, hit/miss, CPU, RSS/cgroup, file bytes and IOPS |
+| G6 delivery | final commit SHA, CI links, raw benchmark artifacts, known limits, manual review, no auto merge |
+
+P0 failures block MVP_DEVELOPMENT_READY. NOT_RUN is not PASS.
+
+## Test execution
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+cargo build
+python3 tests/smoke.py
+cargo build --release
+docker build -t rustcache:dev .
+```
+Formatting, clippy, Docker runtime, differential, hard-resource and benchmark gates may not be present in current CI. Add or run explicitly, record actual output. CI workflow currently cargo test/build/smoke/release and upload binary. Do not conflate workflow success with all gates.
+
+Differential test matrix: GET/SET NX/XX/EX/PX/KEEPTTL, TTL/PTTL (tolerance), PERSIST, negative expiration, INCR/DECR overflow and invalid integers, MSET duplicate keys and atomicity, DEL/EXISTS duplicate keys, binary payloads, auth and pipelining. Compare Redis supported subset only; explicit size and unsupported-option deviations recorded. Test concurrent readers/writers and kill/restart on separate data volumes.
+
+## Performance experiment
+Proposed hardware: Linux, >=8 cores, 32–64 GiB host, NVMe. Run both engines on identical hardware, isolated instances, equal protocol, payload, persistence/durability, client count, pipeline and workload. Report if no equivalent durability config. Compare Redis RAM baseline (if fits) and RustCache disk/hybrid, with fixed resource budgets. Never infer hardware from CI.
+
+| Dimension | Matrix |
+|---|---|
+| Dataset | 1, 5, 20 GiB |
+| Values | 128 B, 1 KiB, 4 KiB, 64 KiB |
+| Clients | 50, 100, 500 (adjust admission limits explicitly) |
+| Read/write | 100/0, 95/5, 80/20, 50/50 |
+| Distribution | uniform, Zipfian, hot key |
+| Pipeline | 1, 16, 64 |
+| Duration | warmup + at least 30 min stress |
+
+Current Python driver supports uniform unpipelined workload only; additional patterns/pipeline require another harness or redis-benchmark. Use isolated cache instances, not production; opt-in eviction can remove unrelated keys. Example:
+
+```sh
+python3 tests/benchmark.py --port 6380 --clients 32 --keys 10000 --operations 100000 --value-bytes 1024 --read-ratio 0.95
+```
+
+Proposed target, not result: 20 GiB dataset / 2 GiB total cgroup memory (including page cache), hot-read P99 <= 1 ms, disk-read P99 <= 5 ms on agreed workload. Record throughput and errors separately; do not claim if workload or hardware differs. Actual baseline and targets may require adjustment after measurement.
+
+## Evidence record template
+- commit SHA, branch, date/time, version, host CPU/RAM/NVMe, OS, engine configs, durability;
+- command, exit status, raw log/artifact URI, PASS/FAIL/NOT_RUN/BLOCKED;
+- benchmark CSV/JSON, sample count, latency/throughput, CPU, memory peak, IOPS, file bytes;
+- known deviations and regressions, repair SHA, rerun evidence;
+- reviewer identity and final decision. Development self/team review is not production approval.

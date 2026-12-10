@@ -1,6 +1,10 @@
 # Redis-rust / RustCache
 
-Development batch 02: Rust RESP2 server, disk-first redb storage, optional weighted Moka L1, sharded key locks and basic authentication. Not a production-ready Redis replacement. Build and functional tests are not yet executed; see docs/STATUS.md.
+Current development baseline v0.1.3: Rust RESP2 server, disk-first redb, optional weighted Moka L1, sharded locks, basic authentication, TTL cleanup, logical quota, opt-in eviction and metrics. Not a production-ready Redis replacement. CI through v0.1.3 reports success; full acceptance and comparative benchmark remain open.
+
+## Project documentation
+
+See [docs index](docs/README.md), [system architecture](docs/ARCHITECTURE.md), [source architecture](docs/CODE-ARCHITECTURE.md), [24h plan](docs/PLAN-24H.md), [BIG BATCH backlog](docs/BACKLOG.md), [acceptance](docs/ACCEPTANCE.md) and [status](docs/STATUS.md).
 
 ## Quick start
 

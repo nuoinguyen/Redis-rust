@@ -1,0 +1,87 @@
+# Kiến trúc source code và contracts
+
+## AS-IS (v0.1.3)
+
+Single crate in Cargo workspace (edition 2021, minimum declared Rust 1.85). This is intentional for the 24h MVP; do not refactor to multiple crates while P0 is open.
+
+```text
+Redis-rust/
+  Cargo.toml
+  src/
+    main.rs       # configuration, TCP, AUTH, CLIENT, admission, shutdown, cleaner
+    protocol.rs   # RESP2 framing and Reply encoding
+    command.rs    # validation, command discovery and dispatch
+    storage.rs    # Entry, Store, Change, redb, Moka, TTL, quota, eviction
+    metrics.rs    # bounded loopback HTTP endpoint
+  tests/
+    smoke.py      # disk/hybrid, concurrency, TTL, rollback, recovery, metrics
+    benchmark.py  # opt-in isolated workload generator
+  Dockerfile
+  .github/workflows/ci.yml
+  docs/
+```
+
+```mermaid
+flowchart LR
+  main --> protocol
+  main --> command
+  main --> storage
+  main --> metrics
+  command --> protocol
+  command --> storage
+  metrics --> storage
+  storage --> redb
+  storage --> Moka
+```
+
+## Contracts (implemented APIs, summarized)
+- protocol::decode(&mut BytesMut) -> Result<Option<Vec<Vec<u8>>>, &'static str>: consume one full frame, None for partial data, error for malformed/oversize. Reply::{Simple, Error, Integer, Bulk, Array}; binary-safe bulk values.
+- command::execute(&Store, &[Vec<u8>]) -> Reply: dispatch validated operations. AUTH/CLIENT/QUIT handled in main. COMMAND returns legacy metadata, not full Redis modern key specs.
+- storage::Store::open(path, page_cache, hot_cache, quota, physical_high_water, eviction) -> Result<Store>.
+- Store::apply(key, closure) -> Result<T>: closure receives live Entry or None and current milliseconds; returns Change::Keep/Put/Delete. Lock and commit before publication.
+- Store::mget(keys), mset(pairs), count_keys(keys, delete): sorted shard locks, atomic mutation. MGET bounds aggregate payload.
+- Store::cleanup_expired(limit): scan disk expiry index with bounded candidates, recheck under locks.
+- Store::info(), prometheus(): storage/cache metrics; metrics endpoint is loopback, bounded request size and timeout.
+
+## Data model
+| Table | Key | Value |
+|---|---|---|
+| entries_v1 | binary key | 8-byte big-endian expiry ms (0 = no TTL), followed by raw bytes |
+| expiry_v1 | 8-byte expiry ms + key | u8 marker |
+| meta_v1 | logical_bytes | u64 aggregate encoded key/value bytes |
+
+Index and quota must change in the same redb write transaction as entries. Migration initializes missing quota metadata and expiry index without loading all data in RAM. Corrupt entry/index must cause error rather than silently invent data. Full integrity checking and migration tests are pending.
+
+## Invariants and review rules
+1. Never publish L1 before successful disk commit; hold locks through cache invalidation/publication.
+2. Consistent sorted shard locking; no reverse lock order. If victims may span shards, protect all affected shards until commit and invalidation.
+3. TTL checks apply to cache hit and disk read; background cleaner rechecks expiry after obtaining locks.
+4. Atomic MSET/INCR/SET NX; overflow/invalid TTL/quota failure must not partially mutate.
+5. No blocking DB calls in network async worker; admission and input/output limits remain bounded.
+6. Unsupported commands return errors. No fake success. Password and payload not logged.
+7. Limits (current): 8 MiB frame, 128 arguments, 64-byte command name, 4 KiB key, 4 MiB value, 8 MiB MGET value payload, 30s I/O timeout. These are intentional deviations from Redis.
+8. Do not claim memory or physical disk guarantees from soft limits. Verify OS-level limits with stress/recovery tests.
+
+## TO-BE modules (after MVP acceptance, or only if blocking)
+Proposed workspace separation:
+```text
+crates/
+  rustcache-protocol/
+  rustcache-network/
+  rustcache-command/
+  rustcache-core/       # scheduler and shared contracts
+  rustcache-storage/    # storage trait, entry, atomic operations
+  rustcache-disk/       # redb adapter, integrity/compaction
+  rustcache-memory/     # hot cache adapter
+  rustcache-hybrid/     # coordination
+  rustcache-expiration/
+  rustcache-config/
+  rustcache-security/
+  rustcache-metrics/
+  rustcache-server/     # composition root
+```
+
+Storage abstraction must expose atomic multi-key writes, conditional mutations, expiration and transaction failure semantics; avoid a get/set-only trait that breaks atomicity. Proposed signatures are not yet implemented. Keep storage adapter swappable without moving disk reads onto Tokio threads. Never split crates solely to increase module count.
+
+## Build and review
+Use cargo fmt --check, cargo clippy, cargo test --workspace, cargo build --release, python3 tests/smoke.py; CI currently runs tests, debug/release builds and smoke tests, not every proposed gate. Add missing checks as a separate code batch. Keep changes in develop; record commit SHA and actual results.

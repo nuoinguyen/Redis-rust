@@ -1,0 +1,42 @@
+# BIG BATCH backlog — MVP closure
+
+Baseline: v0.1.3 commit 72a06faca775e69894a51dcb079b2b96e7acf6c8. Status: CODED means source exists, not every acceptance gate passed. CI success is scoped to its workflow. OPEN means not implemented or evidence missing.
+
+| Workstream | Delivered so far | Remaining |
+|---|---|---|
+| BB01 Command/Protocol | RESP2, string/key/TTL/counter, MGET/MSET, COMMAND | Differential compatibility, supported-option inventory |
+| BB02 Storage/Lifecycle | redb transaction, expiry index, active cleanup, logical quota, soft file guard, opt-in eviction | hard physical limit, integrity, compaction |
+| BB03 Hybrid/Performance | Moka, coherence, metrics, benchmark driver | memory enforcement, contention, benchmark evidence |
+| BB04 Security/Runtime | password, bounds, SIGTERM, HTTP metrics | overload/recovery hardening, deployment security |
+| BB05 Integration | CI smoke/build success through v0.1.3 | unified acceptance, external review |
+
+## Next execution: BB05 A–D (no scope expansion)
+
+| ID | Owner | Deliverable | Acceptance / status |
+|---|---|---|---|
+| A1 | Storage | Filesystem quota/dedicated volume setup, recovery headroom | ENOSPC tests preserve committed entries and reject safely; OPEN |
+| A2 | Storage | Offline compaction procedure/tool with exclusive ownership and backup | reopen, values/TTL/quota intact, file size measured; OPEN |
+| A3 | Storage | Integrity verification for entries/expiry/meta and migration | corrupt/stale index detection, safe failure, restart test; OPEN |
+| B1 | Performance | Hard process/container memory control and admission tuning | cgroup memory peak under agreed limit, graceful failure, no OOM; OPEN |
+| B2 | Performance | Measure contention and improve hot path where safe | no atomicity/coherence regressions; compare P99 and throughput; OPEN |
+| B3 | Performance | Evaluate storage-order eviction trade-off | bounded victims, rollback, no stale reads; existing smoke, stress OPEN |
+| C1 | QA/Security | Redis differential suite for supported command semantics | deterministic operations and TTL tolerance; OPEN |
+| C2 | QA/Security | malformed input, overload, concurrent mutation, disk full, kill/restart | no panic, no partial mutation, explicit errors; OPEN |
+| C3 | DevOps/Security | private deployment, secret handling, dependency audit | no exposed plaintext auth outside trusted network; OPEN |
+| D1 | QA/Performance | comparative benchmark and resource measurements | reproducible raw evidence, same workload and durability; OPEN |
+| D2 | DevOps | unified build, Docker startup, test report, lockfile/reproducibility review | evidence tied to final SHA; OPEN |
+| D3 | Reviewer | independent/manual final review | all P0 gates pass or explicit non-ready disposition; OPEN |
+
+```mermaid
+flowchart TD
+  Contract[Baseline contracts] --> A[BB05-A Storage]
+  Contract --> B[BB05-B Performance]
+  Contract --> C[BB05-C Reliability]
+  A --> D[BB05-D Integration]
+  B --> D
+  C --> D
+  D --> R[Repair and retest]
+  R --> G[Manual acceptance gate]
+```
+
+A/B/C can develop independently where files/contracts do not conflict. Lead resolves shared storage changes and integrates once; D prepares test harness early but final acceptance depends on A/B/C. Keep master unchanged. No feature expansion, no automatic merge. Physical quotas use deployment controls unless engine proof justifies stronger in-process guard.
