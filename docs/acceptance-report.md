@@ -69,3 +69,7 @@ Commit a1f30740733f24a693e586ba0d25f6edf44a8c18, CI [48520141081](https://github
 ## BB26 compilation failure
 
 Commit 1330f2578464d381508628c785fe157b6ec71538, CI [48521820142](https://github.com/nuoinguyen/Redis-rust/actions/runs/48521820142): E0282 in rustcache-command line 165, unused keep closure. Locked metadata passed; downstream tests/builds skipped. BB27 removes the closure; no retrospective PASS.
+
+## BB27 repair acceptance
+
+Commit ee4645799d62b2e185d504fa9e53c75a41cf16b7, CI [48525382826](https://github.com/nuoinguyen/Redis-rust/actions/runs/48525382826): all steps succeeded after E0282 repair, including TTL mutation regressions, crash recovery, differential, container and dataset/mixed tests. BB27 matrix commit dbb8387 observed passing through dataset stress; matrix/full workflow not yet confirmed at observation. BB28 evidence validation and high-entropy dataset require new CI.

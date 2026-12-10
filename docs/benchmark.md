@@ -39,3 +39,7 @@ BB24 final: duplicate-key MGET now shares decoded payload allocations without ch
 ## BB27 TTL/page cache sensitivity
 
 `python3 tests/ttl_page_matrix.py` after release build (RUSTCACHE_BIN=target/release/rustcache). Six isolated disk/hybrid cases at 8/32/64 MiB redb cache, 32 x 1 MiB values, 4 workers, 128 expiry-only updates and 128 hot/cold reads per case. Read-fill L1 16 MiB in hybrid; verify effective configured page budget and memory plan, no value-read counter increments during cold TTL phase, exact commit counts and unchanged logical size, all final values and TTLs, offline schema integrity. Capture latency, throughput, L1 hits, file allocation and optional Linux process VmHWM (not cgroup peak or cache residency). Evidence JSON; no performance cutoff on shared CI. No default change until results measured.
+
+## BB28 dataset latency and payload patterns
+
+Scaled CI now uses deterministic SHAKE256 high-entropy 1 MiB values; default local repeat pattern remains for historical comparison. Measure P50/P95/P99/max per GET/SET (client command round trip, payload generation outside samples), and total phase duration (includes generation/checking). Exact logical bytes, post-restart effective configuration and zero error counters are verified. Optional page/L1 budgets are statically validated. Do not compare repeat vs SHAKE runs as identical workloads; no NVMe target verdict from shared CI. Evidence validator checks report completeness, exact SHA and case coverage, not timing targets.

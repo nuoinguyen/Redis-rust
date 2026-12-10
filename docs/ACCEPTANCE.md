@@ -68,3 +68,7 @@ Soak trigger: on develop only, modifying `.github/workflows/soak.yml` starts the
 ## BB22 full dataset evidence
 
 `python3 tests/dataset_stress.py --image rustcache:ci --dataset-mib 20480 --memory-mib 2048 --clients 4` now checks actual application memory reservation config as well as cgroup cap. Strict default peak tolerance remains 0; explicit up to 4 MiB option is a separately recorded policy. Capture acknowledged and verified counts, periodic memory samples, file allocation and optional cgroup I/O counters. No PASS until complete=true, all 20480 records verified, and exact SHA recorded. Dedicated volume preflight requires 100 GiB+256 MiB free. NVMe latency acceptance remains separate.
+
+## BB28 evidence gate
+
+`python3 tests/acceptance/evidence.py --sha <full git SHA>` validates seven development JSON artifacts from the trusted CI job, including full case coverage and key correctness counters. It fails on missing/stale/partial reports, and records hashes in acceptance-evidence.json. Hashes are not signatures or independent provenance. This gate does not replace workflow status, final SHA soak, full-scale dataset, NVMe or manual approval. Full-scale dataset command can explicitly choose `--payload-pattern shake256 --page-cache-mib 64 --hot-cache-mib 128` to avoid repeated compressible payloads; memory and disk preflights still apply. Record all options and raw artifacts.

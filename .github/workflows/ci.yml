@@ -15,6 +15,7 @@ jobs:
         run: cargo test --locked -p rustcache-disk --test crash_boundary -- --nocapture
       - run: cargo build --locked
       - run: python3 -m compileall -q tests benches
+      - run: python3 tests/acceptance/test_evidence.py
       - run: python3 tests/smoke.py
       - name: Server ambiguous acknowledgement and MSET recovery
         timeout-minutes: 5
@@ -50,7 +51,7 @@ jobs:
         run: bash tests/recovery/run_enospc.sh
       - name: Dataset larger than cgroup memory
         timeout-minutes: 10
-        run: python3 tests/dataset_stress.py --image rustcache:ci --dataset-mib 320 --memory-mib 256 --max-peak-overshoot-mib 4
+        run: python3 tests/dataset_stress.py --image rustcache:ci --dataset-mib 320 --memory-mib 256 --max-peak-overshoot-mib 4 --payload-pattern shake256
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -97,6 +98,14 @@ jobs:
         with:
           name: comparative-baseline
           path: benchmark-results.json
+          if-no-files-found: ignore
+      - name: Validate exact-SHA development evidence
+        run: python3 tests/acceptance/evidence.py --sha "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: development-acceptance-evidence
+          path: acceptance-evidence.json
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
