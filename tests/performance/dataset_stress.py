@@ -21,6 +21,14 @@ def accounting(cid):
             'swap_limit_bytes':int(read('memory.swap.max')),
             'events':{k:int(v) for k,v in (line.split() for line in read('memory.events').splitlines())}}
 
+def disk_accounting(cid):
+    # st_size is apparent file length; st_blocks counts allocated blocks.
+    # Neither measures cumulative device writes or flash write amplification.
+    size,blocks,block_bytes=map(int,docker('exec',cid,'stat','-c','%s %b %B','/data/rustcache.redb').split())
+    available_kib=int(docker('exec',cid,'df','-Pk','/data').splitlines()[-1].split()[3])
+    return {'file_length_bytes':size,'allocated_file_bytes':blocks*block_bytes,
+            'filesystem_available_bytes':available_kib*1024}
+
 def check_accounting(data,limit,overshoot):
     # Linux memory.max may be temporarily exceeded during reclaim:
     # https://docs.kernel.org/admin-guide/cgroup-v2.html
@@ -64,8 +72,12 @@ def run(args):
         host=inspect(cid)['HostConfig']
         assert host['Memory']==memory*MIB and host['MemorySwap']==memory*MIB
         # Refuse unsafe low disk headroom; no writes outside disposable volume.
-        free_kib=int(docker('exec',cid,'df','-Pk','/data').splitlines()[-1].split()[3])
-        if free_kib*1024<(dataset*3+256)*MIB:
+        report['disk_initial']=disk_accounting(cid)
+        # BB15 observed apparent file length ~4x payload. A conservative 5x
+        # provisioning floor is a test policy, not a redb allocation guarantee.
+        required=(dataset*5+256)*MIB
+        report['required_free_bytes']=required;save()
+        if report['disk_initial']['filesystem_available_bytes']<required:
             raise RuntimeError('insufficient isolated volume free space for database and recovery')
         report['initial']=accounting(cid);save()
         check_accounting(report['initial'],memory*MIB,tolerance)
@@ -79,6 +91,9 @@ def run(args):
             report['logical_bytes']=int(info[b'logical_bytes'])
             report['physical_file_bytes']=int(info[b'physical_file_bytes'])
         report['write_seconds']=time.monotonic()-start
+        report['disk_after_write']=disk_accounting(cid)
+        report['disk_after_write']['file_length_to_logical_ratio']=report['disk_after_write']['file_length_bytes']/report['logical_bytes']
+        report['disk_after_write']['allocated_to_logical_ratio']=report['disk_after_write']['allocated_file_bytes']/report['logical_bytes']
         report['acknowledged_records']=dataset
         report['before_restart']=accounting(cid);save()
         check_accounting(report['before_restart'],memory*MIB,tolerance)
@@ -96,6 +111,7 @@ def run(args):
             report['verified_records']=sum(pool.map(verify,range(args.clients)))
         assert report['verified_records']==dataset
         report['verify_seconds']=time.monotonic()-start
+        report['disk_after_restart']=disk_accounting(cid)
         report['after_restart']=accounting(cid);save()
         check_accounting(report['after_restart'],memory*MIB,tolerance)
         stop();report['complete']=True;save()

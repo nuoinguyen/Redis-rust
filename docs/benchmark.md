@@ -11,3 +11,5 @@ BB11 actual baseline: see acceptance-report.md and CI 48499860835 artifact. Grou
 BB13 compares an additional backlog-driven adaptive group configuration with fixed 1 ms collection. Telemetry deltas include preload and cleanup as before. Measure singleton fraction and average dispatch wait using counters; do not choose a production default from one shared-runner trial.
 
 BB14 dataset stress is a resource correctness gate, not a Redis comparison: 320 MiB payload/256 MiB cgroup, all records read after restart, JSON memory/events and timings. Optional 20 GiB/2 GiB run requires dedicated host and sufficient free storage.
+
+BB16 stress evidence now separates apparent file length, allocated blocks and available filesystem bytes. Ratios are space amplification indicators, not cumulative write amplification. BB15 scaled stress passed with apparent file length about 4x logical; allocated blocks not recorded then. Measure actual device writes on an isolated hardware benchmark before claiming write-amplification improvements.

@@ -100,3 +100,5 @@ BB15 repair: scaled stress CI failed strict peak assertion with 610304-byte tran
 ## BB16 increment
 
 Filesystem capacity admission, configurable recovery headroom, grouped-write preflight, capacity telemetry, transaction scratch reuse and unchanged logical metadata write suppression. Unit and protocol smoke added. Hard filesystem quota/reservation, global memory budget, 20 GiB and NVMe acceptance remain open.
+
+BB16 follow-up: BB15 full CI and 320 MiB/256 MiB stress passed; all 320 records verified. Apparent file length ~4x logical, allocated blocks unmeasured. Stress harness now captures actual allocated blocks and raises conservative free-space floor to 5x payload + 256 MiB. Investigate redb growth/compaction with measured evidence; full scale/NVMe remain open.

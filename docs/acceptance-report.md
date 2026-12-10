@@ -19,3 +19,7 @@ Commit ded13945085069f86c18ca63153e3d4636000d7b, [CI 48502050770](https://github
 ## BB14 scaled stress failure
 
 Commit 42af0502589ea7b8654d30d4a6a86f2fd0ecbea7, CI [48504067460](https://github.com/nuoinguyen/Redis-rust/actions/runs/48504067460): workspace, smoke, differential, release, Docker runtime and ENOSPC passed. Dataset stress failed its strict peak assertion after writes: memory.max=268435456, peak=269045760, current=264200192, max=975, oom=0, oom_kill=0. Restart verification NOT_RUN. BB15 revises the test policy explicitly; old failure is not reclassified. New CI evidence required.
+
+## BB15 scaled stress acceptance
+
+Commit 8a059c8c9bc3697c77f7b88989844474005c43c3, CI [48504770796](https://github.com/nuoinguyen/Redis-rust/actions/runs/48504770796), full success. Dataset 320 MiB, configured memory 256 MiB, zero swap, explicit 4 MiB temporary peak tolerance; 320 acknowledged and 320 verified after restart. Peak during writes 268939264 bytes, after restart 268435456; zero OOM/kill. Write 2.358678905 s, verification 1.051651552 s, logical bytes 335549330, apparent file length 1343762432 (~4.00x logical). Allocated blocks and device write amplification were not measured in this run. This is a scaled development gate only. 20 GiB/2 GiB and NVMe acceptance NOT_RUN.
