@@ -72,7 +72,7 @@ async fn connection(mut socket: TcpStream, store: Arc<storage::Store>, work: Arc
                 [_,sub,kind,value] if sub.eq_ignore_ascii_case(b"SETINFO") && value.len()<=256 && kind.eq_ignore_ascii_case(b"LIB-VER") => {client_info[1]=Some(value.clone()); Reply::Simple("OK".into())},
                 _ => Reply::Error("ERR unsupported CLIENT subcommand or argument".into()),
             }
-        } else if store.pressure.rejects(&cmd) || (store.pressure.enabled() && cmd==b"PING" && args.len()>1 && args[1].len()>4096) {
+        } else if store.pressure.rejects(if cmd==b"PING" && args.len()>1 && args[1].len()>4096 {b"ECHO"} else {cmd.as_slice()}) {
             Reply::Error("BUSY memory pressure; retry later".into())
         } else {
             match work.clone().try_acquire_owned() {

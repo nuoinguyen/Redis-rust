@@ -240,7 +240,7 @@ def pressure_and_frame_test(root):
             assert c.cmd('SET','ok','yes')==b'OK'
         with Client(port) as c:
             assert c.cmd('AUTH','test-only')==b'OK'
-            c.s.sendall(b'*1\\r\\n$20\\r\\na')
+            c.s.sendall(c.frame(b'a'*20)[:-21])
             time.sleep(.15);c.s.sendall(b'b')
             time.sleep(.15);c.s.sendall(b'c')
             time.sleep(.35)

@@ -42,6 +42,7 @@ pub struct Store {
     eviction: bool,
     metrics: Metrics,
     uncertain: AtomicBool,
+    writer_gate: Mutex<()>,
     pub(crate) pressure: crate::pressure::Pressure,
 }
 pub enum Change<T> { Keep(T), Put(Entry, T), Delete(T) }
@@ -68,7 +69,7 @@ impl Store {
         txn.commit()?;
         let cache = (hot_cache > 0).then(|| Cache::builder().max_capacity(hot_cache)
             .weigher(|k: &Vec<u8>, v: &Arc<Entry>| (k.len().saturating_add(v.value.len()).saturating_add(128)).min(u32::MAX as usize) as u32).build());
-        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, metrics: Metrics::default(), uncertain: AtomicBool::new(false), pressure: crate::pressure::Pressure::default() })
+        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), pressure: crate::pressure::Pressure::default() })
     }
     fn shard(&self, key: &[u8]) -> usize {
         use std::hash::BuildHasher;
@@ -177,8 +178,11 @@ impl Store {
     fn commit_changes(&self, mut changes:BTreeMap<Vec<u8>,Option<Entry>>) -> Result<()> {
         self.ensure_healthy()?;
         if changes.is_empty() {return Ok(());}
-        let tx=self.db.begin_write()?;
+        // Lock order is shard(s) -> writer gate -> redb. The gate covers the
+        // commit outcome so a new writer cannot pass admission before failure is latched.
+        let _writer=self.writer_gate.lock().map_err(|_|anyhow!("writer gate poisoned"))?;
         self.ensure_healthy()?;
+        let tx=self.db.begin_write()?;
         // Soft pre-write file-length guard, not a filesystem-enforced quota.
         // Deletions/expiration remain available for recovery.
         if self.physical_high_water>0 && changes.values().any(Option::is_some)
@@ -263,8 +267,11 @@ impl Store {
         let _guards=self.lock_keys(keys.iter().map(|(_,key)|key.as_slice()))?;
         if keys.is_empty() {return Ok(0);}
         let now=now_ms(); let mut changes=BTreeMap::new();
-        let tx=self.db.begin_write()?;
+        // Lock order is shard(s) -> writer gate -> redb. The gate covers the
+        // commit outcome so a new writer cannot pass admission before failure is latched.
+        let _writer=self.writer_gate.lock().map_err(|_|anyhow!("writer gate poisoned"))?;
         self.ensure_healthy()?;
+        let tx=self.db.begin_write()?;
         {
             let table=tx.open_table(TABLE)?;
             let mut index=tx.open_table(EXPIRY)?;
