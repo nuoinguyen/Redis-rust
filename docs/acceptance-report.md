@@ -49,3 +49,7 @@ Commit c682f3b9396ce821378d7f78166e9e0a21aadc23, CI [48510335299](https://github
 ## BB23 changed-value matrix verified
 
 Commit 69588f309aeaa39920f2b40719afd6b3837892d0, CI [48511759957](https://github.com/nuoinguyen/Redis-rust/actions/runs/48511759957): full success, 12 cases/24576 operations with exact response and final-state verification. Hot80 P1 throughput 14226/13549/14061 ops/s disk/write-allocate/read-fill; P16 16248/17318/16785. Hybrid hot80 hit ratios ~83% for both. No consistent read-fill advantage. No change to defaults. Boundary probe commit 00943cf still running at observation; soak 48509570626 also running. BB24 needs new CI.
+
+## BB23 allocation boundary evidence
+
+Commit 00943cff330579c936bee34ab471792b77ede1b1, CI [48511971764](https://github.com/nuoinguyen/Redis-rust/actions/runs/48511971764): full success, eight fresh-file probes, four exact values verified per case. Payload bytes 1044480/1047552/1048560/1048576; key 8 bytes: allocated delta/logical 1.011749/1.008782/2.008789/2.008758. Key 1024 bytes: 1.010766/2.008774/2.006845/2.006814. Allocated delta 4227072 or 8425472 bytes; redb page size 4096. These are small fixture-specific space allocation observations; no device write amplification or causal proof. Preserve 5x provisioning floor for full-scale stress. BB24 needs own CI.

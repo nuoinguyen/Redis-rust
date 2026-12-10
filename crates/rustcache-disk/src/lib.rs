@@ -345,6 +345,42 @@ impl Transaction for DiskTransaction {
 mod tests {
     use super::*;
     #[test]
+    fn metadata_and_live_batch_budget_handle_expiration_duplicates_and_empty_values()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-batch-read-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let db=Disk::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024)?;
+            let make=|ts:u64,value:&[u8]|->Result<Entry>{
+                let mut raw=ts.to_be_bytes().to_vec();raw.extend_from_slice(value);Entry::decode(&raw)
+            };
+            let large=vec![17;1024*1024];
+            let changes=Mutations::from([
+                (b"live".to_vec(),Some(make(200,&large)?)),
+                (b"expired".to_vec(),Some(make(100,&large)?)),
+                (b"empty".to_vec(),Some(make(0,b"")?)),
+            ]);
+            let tx=db.begin()?;
+            assert_eq!(tx.stage(4*1024*1024,&changes)?,Stage::Applied);tx.commit()?;
+            assert_eq!(db.read_meta(b"live")?,Some(EntryMeta{expires_ms:Some(200),logical_bytes:1024*1024+12}));
+            assert_eq!(db.read_meta(b"missing")?,None);
+            // Exact expiry boundary and empty values cost no response bytes.
+            let keys:[&[u8];3]=[b"expired",b"missing",b"empty"];
+            let entries=db.read_live_many(&keys,100,0)?;
+            assert!(entries[0].is_none()&&entries[1].is_none());
+            assert!(entries[2].as_ref().unwrap().value.is_empty());
+            let keys:[&[u8];3]=[b"live",b"empty",b"live"];
+            assert!(db.read_live_many(&keys,100,2*1024*1024-1).is_err());
+            let entries=db.read_live_many(&keys,100,2*1024*1024)?;
+            assert_eq!(entries[0].as_ref().unwrap().value.as_ref(),large.as_slice());
+            assert!(entries[1].as_ref().unwrap().value.is_empty());
+            assert_eq!(entries[2].as_ref().unwrap().value.as_ref(),large.as_slice());
+            assert!(db.read_live_many(&[b"live"],200,0)?[0].is_none());
+            // Reads never mutate the persistent expiry index or quota.
+            assert_eq!(db.verify()?,Integrity{entries:3,ttl_entries:2,logical_bytes:2*1024*1024+40});
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
     fn reserved_encoding_matches_v1_and_survives_reopen()->Result<()>{
         let path=std::env::temp_dir().join(format!("rustcache-reserve-encoding-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
         let result=(||->Result<()>{
