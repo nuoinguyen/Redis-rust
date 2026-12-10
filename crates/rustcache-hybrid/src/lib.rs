@@ -13,6 +13,7 @@ pub struct Store {
     db: Disk,
     cache: Option<HotCache>,
     cache_capacity:u64,
+    cache_entry_limit:u64,
     locks: Vec<Mutex<()>>,
     hasher: RandomState,
     quota: u64,
@@ -31,7 +32,7 @@ impl Store {
     pub fn open(path: &str, page_cache: usize, hot_cache: u64, quota: u64, physical_high_water: u64, eviction: bool) -> Result<Self> {
         let db=Disk::open(path,page_cache)?;
         let cache=rustcache_memory::hot_cache(hot_cache);
-        Ok(Self { db, cache, cache_capacity:hot_cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
+        Ok(Self { db, cache, cache_capacity:hot_cache, cache_entry_limit:hot_cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
     }
     /// Enable a best-effort filesystem headroom guard. On unsupported
     /// platforms or invalid paths, fail startup rather than silently bypass it.
@@ -129,9 +130,14 @@ impl Store {
         }
         result
     }
+    /// Limit the weight of one cache entry independently of total L1 capacity.
+    /// Configure before serving requests. Zero means the existing full capacity.
+    pub fn configure_cache_entry_limit(&mut self,bytes:u64){
+        self.cache_entry_limit=if bytes==0{self.cache_capacity}else{bytes.min(self.cache_capacity)};
+    }
     fn admit_cache(&self,key:&[u8],entry:&Entry)->bool {
         !self.pressure.under_pressure() && entry.live(now_ms()) &&
-            (key.len().saturating_add(entry.value.len()).saturating_add(128) as u64)<=self.cache_capacity
+            (key.len().saturating_add(entry.value.len()).saturating_add(128) as u64)<=self.cache_entry_limit
     }
     fn promote(&self,key:&[u8],entry:&Arc<Entry>) {
         if let Some(cache)=&self.cache {
@@ -415,7 +421,7 @@ impl Store {
             ("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),
             ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
             ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("auth_failures","counter","_total"),("auth_limit_disconnects","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
-            ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
+            ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_entry_limit_bytes","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
             ("l1_hits","counter","_total"),("l1_misses","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
             ("evicted_keys","counter","_total"),("physical_rejections","counter","_total"),
@@ -446,7 +452,7 @@ impl Store {
         let sample=rustcache_disk::space(&self.path).ok();
         output.push_str(&format!("disk_reserve_bytes:{}\r\ndisk_space_valid:{}\r\ndisk_available_bytes:{}\r\ndisk_total_bytes:{}\r\n",self.disk_reserve_bytes,sample.is_some() as u8,sample.map_or(0,|s|s.available_bytes),sample.map_or(0,|s|s.total_bytes)));
         output.push_str(&self.pressure.info());
-        output.push_str(&format!("l1_capacity_bytes:{}\r\n",self.cache_capacity));
+        output.push_str(&format!("l1_capacity_bytes:{}\r\nl1_entry_limit_bytes:{}\r\n",self.cache_capacity,self.cache_entry_limit));
         output.push_str(&format!("lfu_tracking_bytes:{}\r\n",self.frequency.as_ref().map_or(0,Frequency::tracking_bytes)));
         for (name,counter) in [
             ("active_request_slots",&self.metrics.active_request_slots),("active_request_peak",&self.metrics.active_request_peak),("request_slot_limit",&self.metrics.request_slot_limit),("request_admission_rejections",&self.metrics.request_admission_rejections),("response_timeouts",&self.metrics.response_timeouts),("auth_failures",&self.metrics.auth_failures),("auth_limit_disconnects",&self.metrics.auth_limit_disconnects),("planned_memory_mb",&self.metrics.planned_memory_mb),("memory_budget_mb",&self.metrics.memory_budget_mb),
@@ -483,6 +489,28 @@ mod integrity_tests {
             assert_eq!(store.db.verify()?.logical_bytes,0);
             store.configure_disk_reserve(0)?;
             store.mset(&[b"key".as_slice(),b"new".as_slice()])?;
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn individual_cache_limit_keeps_oversized_replacement_off_l1()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-cache-limit-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024*1024,4*1024*1024,0,false)?;
+            store.configure_cache_entry_limit(1024);
+            let small=b"small".as_slice();
+            store.mset(&[b"key".as_slice(),small,b"other".as_slice(),small])?;
+            let cache=store.cache.as_ref().unwrap();
+            assert!(cache.get(b"key".as_slice()).is_some());
+            let big=vec![42;2048];
+            store.mset(&[b"key".as_slice(),big.as_slice()])?;
+            assert!(cache.get(b"key".as_slice()).is_none());
+            assert!(cache.get(b"other".as_slice()).is_some());
+            assert_eq!(store.inspect(b"key",|e,_|Ok(e.unwrap().value.len()))?,2048);
+            assert!(cache.get(b"key".as_slice()).is_none());
+            assert_eq!(store.db.verify()?.entries,2);
+            assert!(store.metrics.l1_admission_skips.load(Ordering::Relaxed)>=2);
             Ok(())
         })();
         let _=std::fs::remove_file(path);result

@@ -1,0 +1,3 @@
+# BB22 — direct encoding and L1 entry admission
+
+Direct insert_reserve writes existing 8-byte expiry header and binary payload into the transaction-owned value guard. No intermediate full encoded Vec on changed writes; no disk format change or claim that allocator amplification shrinks. Exact byte compatibility and reopen regression includes binary 1 MiB value and empty value. Optional max weighted L1 entry size in KiB, clamped to cache capacity, default zero preserves prior behavior. Cache replacement invalidates old entry when new value bypasses admission; reads do not repromote oversized data. BB21 soak 48509570626 observed running; separate CI needed on BB22. Full-scale and NVMe not run.

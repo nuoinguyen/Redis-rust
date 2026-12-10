@@ -153,3 +153,7 @@ DiskTransaction marks itself failed before each operation and clears the latch o
 ## BB21 authentication and config hardening
 
 Loader distinguishes missing from malformed environment values and rejects invalid UTF-8 without echoing contents. Password comes from one environment variable or one regular secret file (bounded read, optional final LF/CRLF); never TOML. Invalid pressure thresholds reject before storage open. Network counts consecutive failed AUTH on each configured-password connection, resets on success, sends error and closes at configurable limit (default 5; 0 disables). INFO/Prometheus expose aggregate counters only. No IP-wide throttling, TLS, ACL or brute-force resistance across reconnects claimed.
+
+## BB22 storage encoding and cache admission
+
+Disk writes header and payload directly to redb insert_reserve's mutable value guard, initializing all bytes and dropping guard before further mutations. Existing v1 encoding, transaction failure latch and durability unchanged. No extra encoded value Vec in write path; redb internally still allocates pages. Hybrid optionally caps individual L1 entry weight (key + value + 128 bytes); replacements bypassing admission invalidate stale L1 under the same shard lock. Disk authoritative. Default cap equals L1 capacity; no live resize or measured RSS claim.

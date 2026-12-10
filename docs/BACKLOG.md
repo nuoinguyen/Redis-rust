@@ -132,3 +132,7 @@ Fail-closed invalid UTF-8 config, early pressure validation, mutually exclusive 
 BB21 follow-up: secret special-file/length regression and fail-closed oversized pressure sample; 30-minute mixed soak workflow with periodic memory samples, manual trigger. Soak not yet executed. No 20 GiB/NVMe evidence.
 
 BB21 soak trigger: path-filtered develop push to soak.yml starts a separate 30-minute gate without default-branch merge; ordinary code pushes do not trigger it. Do not mark the gate passed while the run is queued/in progress.
+
+## BB22 increment
+
+Direct reserved redb encoding avoids a full intermediate encoded Vec on changed puts. V1 bytes, quota, TTL and commit semantics unchanged. Optional L1 per-entry weighted size cap avoids large-value cache pollution; zero preserves prior admission. Unit tests verify exact encoding/reopen and stale-cache invalidation. Allocation amplification not claimed reduced. Soak run 48509570626 observed in progress on c9c7b61; full-scale and NVMe remain open.

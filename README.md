@@ -126,3 +126,7 @@ Storage adapter refuses commit after a failed transaction operation, even if a c
 ## BB21 config and authentication
 
 Use either `RUSTCACHE_PASSWORD` or `RUSTCACHE_PASSWORD_FILE` (regular file, 1–4096 bytes after optional final LF/CRLF), never both. Password file path is supplied only via environment. Invalid UTF-8 environment settings fail closed. `RUSTCACHE_AUTH_MAX_FAILURES` defaults to 5 consecutive failed AUTH attempts per connection, resets on successful AUTH; 0 disables disconnect. This is not IP-based rate limiting; RESP transport is plaintext, use loopback/private trusted network or an external TLS proxy. Never expose unauthenticated or plaintext credentials on untrusted networks. See docs/BIG-BATCH-21.md.
+
+## BB22 memory-efficient storage writes
+
+Changed values are encoded directly in redb's reserved value buffer without an intermediate encoded Vec. Existing v1 disk bytes and durability unchanged. Optional `RUSTCACHE_L1_MAX_ENTRY_KB` limits a single weighted cache entry; zero preserves existing behavior. Large values remain disk-backed. See docs/BIG-BATCH-22.md.

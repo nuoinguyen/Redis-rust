@@ -94,7 +94,6 @@ fn mutate(quota:u64, tx:&WriteTransaction, changes:&Mutations) -> Result<Stage> 
             if let Some(e)=new { total=total.checked_add(e.size(k)).ok_or_else(||anyhow!("quota overflow"))?; }
         }
         if total>quota && total>before { return Ok(Stage::QuotaRejected); }
-        let mut raw=Vec::new();
         for (k,new) in changes {
             // Compare against the current transaction snapshot, including prior
             // stages in a group. Avoid rewriting identical entries or unchanged
@@ -118,7 +117,14 @@ fn mutate(quota:u64, tx:&WriteTransaction, changes:&Mutations) -> Result<Stage> 
                 if let Some(ts)=new_expiry {let ik=expiry_key(ts,k);index.insert(ik.as_slice(),0u8)?;}
             }
             if let Some(e)=new {
-                e.encode_into(&mut raw);table.insert(k.as_slice(),raw.as_slice())?;
+                // Write the existing v1 encoding directly into redb's reserved
+                // value buffer. Every byte is initialized before the guard drops.
+                // No extra encoded Vec proportional to the value is necessary.
+                let len=u32::try_from(e.value.len().checked_add(8).ok_or_else(||anyhow!("entry length overflow"))?)?;
+                let mut reserved=table.insert_reserve(k.as_slice(),len)?;
+                let raw:&mut [u8]=reserved.as_mut();
+                raw[..8].copy_from_slice(&e.expires_ms.unwrap_or(0).to_be_bytes());
+                raw[8..].copy_from_slice(&e.value);
             } else if exists {table.remove(k.as_slice())?;}
         }
         if total!=before {meta.insert(USED,total)?;}
@@ -315,6 +321,34 @@ impl Transaction for DiskTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reserved_encoding_matches_v1_and_survives_reopen()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-reserve-encoding-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let path=path.to_str().ok_or_else(||anyhow!("path"))?;
+            let db=Disk::open(path,8*1024*1024)?;
+            let expiry=4_000_000_000_000u64;
+            let mut raw=expiry.to_be_bytes().to_vec();
+            raw.extend((0..1024*1024).map(|i|(i%251) as u8));
+            let entry=Entry::decode(&raw)?;
+            let empty=Entry::decode(&[0;8])?;
+            let changes=Mutations::from([(b"large".to_vec(),Some(entry.clone())),(b"empty".to_vec(),Some(empty.clone()))]);
+            let tx=db.begin()?;
+            assert_eq!(tx.stage(4*1024*1024,&changes)?,Stage::Applied);
+            tx.commit()?;
+            {let read=db.db.begin_read()?;let table=read.open_table(TABLE)?;
+                assert_eq!(table.get(b"large".as_slice())?.unwrap().value(),entry.encode().as_slice());
+                assert_eq!(table.get(b"empty".as_slice())?.unwrap().value(),empty.encode().as_slice());}
+            drop(db);
+            let db=Disk::open(path,8*1024*1024)?;
+            assert_eq!(db.read(b"large")?.unwrap().value,entry.value);
+            assert_eq!(db.read(b"large")?.unwrap().expires_ms,Some(expiry));
+            assert_eq!(db.read(b"empty")?.unwrap().value.len(),0);
+            assert_eq!(db.verify()?,Integrity{entries:2,ttl_entries:1,logical_bytes:1024*1024+26});
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
     #[test]
     fn failed_stage_cannot_commit_preceding_or_partial_mutations()->Result<()> {
         let path=std::env::temp_dir().join(format!("rustcache-poison-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));

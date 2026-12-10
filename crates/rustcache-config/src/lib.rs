@@ -24,12 +24,12 @@ fn memory_plan(max_conn:usize,page:usize,hot:u64,group_enabled:bool,active_mb:us
     Ok((active/CONNECTION_RESERVATION_MB,planned))
 }
 
-pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub disk_reserve_bytes:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub response_timeout:Duration,pub source:Option<PathBuf>,pub high:u64,pub low:u64,pub group_us:u64,pub group_adaptive:bool,pub active_slots:usize,pub planned_memory_mb:usize,pub memory_budget_mb:usize,pub auth_max_failures:u32}
+pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub cache_entry_limit:u64,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub disk_reserve_bytes:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub response_timeout:Duration,pub source:Option<PathBuf>,pub high:u64,pub low:u64,pub group_us:u64,pub group_adaptive:bool,pub active_slots:usize,pub planned_memory_mb:usize,pub memory_budget_mb:usize,pub auth_max_failures:u32}
 pub struct Loader { values:toml::Table }
 impl Loader {
  pub fn load()->Result<Self>{
  let values=match env::var_os("RUSTCACHE_CONFIG") {Some(path)=>std::fs::read_to_string(path)?.parse::<toml::Table>()?,None=>toml::Table::new()};
- const ALLOWED:&[&str]=&["ADDR","DB","PAGE_CACHE_MB","HOT_CACHE_MB","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","RESPONSE_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE","ACTIVE_REQUEST_BUDGET_MB","MEMORY_BUDGET_MB","AUTH_MAX_FAILURES"];
+ const ALLOWED:&[&str]=&["ADDR","DB","PAGE_CACHE_MB","HOT_CACHE_MB","L1_MAX_ENTRY_KB","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","RESPONSE_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE","ACTIVE_REQUEST_BUDGET_MB","MEMORY_BUDGET_MB","AUTH_MAX_FAILURES"];
  for (key,value) in &values {if !key.strip_prefix("RUSTCACHE_").is_some_and(|k|ALLOWED.contains(&k)) || !matches!(value,toml::Value::String(_)|toml::Value::Integer(_)){bail!("invalid configuration key or value: {key}");}}
  Ok(Self{values}) }
  fn value(&self,name:&str)->Result<Option<String>>{
@@ -104,6 +104,7 @@ impl Loader {
     }
     if !(1..=4096).contains(&max_conn) || !(1..=256).contains(&max_work) || !(1..=16384).contains(&page) || hot>16384 {bail!("invalid resource limits");}
     let hot=match mode.as_str(){"disk"=>0,"hybrid"=>hot,_=>bail!("mode must be disk or hybrid")};
+    let cache_entry_limit=self.setting::<u64>("RUSTCACHE_L1_MAX_ENTRY_KB","0")?.checked_mul(1024).context("invalid L1 entry limit")?;
     let password=self.password()?;
     let auth_max_failures:u32=self.setting("RUSTCACHE_AUTH_MAX_FAILURES","5")?;
     if auth_max_failures>100 {bail!("invalid authentication failure limit");}
@@ -130,7 +131,7 @@ impl Loader {
     let active_mb:usize=self.setting("RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB","0")?;
     let memory_budget_mb:usize=self.setting("RUSTCACHE_MEMORY_BUDGET_MB","0")?;
     let (active_slots,planned_memory_mb)=memory_plan(max_conn,page,hot,group_us>0,active_mb,memory_budget_mb)?;
- Ok(Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures})
+ Ok(Settings{addr,path,page,hot,cache_entry_limit,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures})
  }
 }
 

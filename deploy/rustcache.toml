@@ -25,3 +25,6 @@ RUSTCACHE_RESPONSE_TIMEOUT_MS = 30000
 
 # Failed AUTH attempts per connection; zero disables this limit.
 RUSTCACHE_AUTH_MAX_FAILURES = 5
+
+# Optional max weighted entry size; zero uses full L1 capacity.
+RUSTCACHE_L1_MAX_ENTRY_KB = 0

@@ -69,3 +69,7 @@ Four active 32 MiB slots, eight allowed connections, 256 MiB application plannin
 ## BB21 long soak
 
 The manual soak workflow runs 30 minutes with 256 MiB cgroup limit, four active slots and the mixed workload. Samples cgroup memory every 30 seconds; report retained on observed failure, with stop signal to remaining workers. Full recovery check unchanged. This is not hardware NVMe or full dataset acceptance. Secret and pressure sample paths are trusted operator configuration; reject non-regular files, but do not claim race-proof file access. Pressure sample >128 bytes is invalid, not truncated.
+
+## BB22 per-entry L1 limit
+
+RUSTCACHE_L1_MAX_ENTRY_KB (default 0) sets max weighted entry size, clamped to total L1 capacity. Weight is key + value + 128 estimated overhead. Zero retains prior policy. Example 256 limits entry weight to 256 KiB, not just payload. Oversized entries stay disk-backed and are not promoted on reads; replacing a cached key invalidates previous L1 value after commit. Not a hard RSS bound or dynamic resize. Direct redb reserved insertion avoids an intermediate full encoded buffer, but does not establish reduced disk allocation or flash writes.
