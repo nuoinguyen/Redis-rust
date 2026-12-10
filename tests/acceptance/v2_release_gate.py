@@ -96,8 +96,57 @@ def ack(x):
     for r in x['trials']:
         for k in ('integrity_after_crash','integrity_after_recovery_write'):
             require('storage_format_version=2' in r[k],k)
+def mixed_detail(x,duration):
+    """Validate measured workload progress and disk snapshots, not hardware targets."""
+    equal(x['evidence_schema'],2,'mixed evidence schema')
+    equal(x['memory_mib'],256,'mixed memory')
+    elapsed=number(x['elapsed_seconds'],'elapsed seconds')
+    rows=x['workers_result']
+    matrix(rows,['worker'],{(w,) for w in range(4)})
+    final=[0]*4
+    for row in rows:
+        w=integer(row['worker'],'worker')
+        rounds=integer(row['rounds'],'worker rounds',8)
+        equal(row['operations'],9*rounds,'worker operations')
+        total=number(row['total_ms'],'worker total latency')
+        maximum=number(row['max_ms'],'worker max latency')
+        require(0<maximum<=total,'worker latency')
+        expected=[rounds-((rounds-1-k)%16) if rounds>=k+1 else 0 for k in range(16)]
+        equal(row['revisions'],expected,'worker final revisions')
+        require(all(type(v) is int for v in row['revisions']),'revision types')
+        final[w]=rounds
+    equal(x['operations'],9*sum(final),'aggregate operations')
+    def disk(row):
+        for k in ('file_length_bytes','allocated_file_bytes','filesystem_available_bytes'):
+            integer(row[k],k)
+        # Allocation is not cumulative device writes; no universal
+        # allocated <= apparent invariant or unapproved size ceiling.
+    for phase in ('initial_disk','before_kill_disk','after_restart_disk'):
+        disk(x[phase])
+    require(x['initial_disk']['filesystem_available_bytes']>=1024*MIB,'initial disk headroom')
+    accounting(x['initial_memory'],256*MIB,4*MIB)
+    previous=[0]*4;at=0;peak=x['initial_memory']['peak_bytes']
+    samples=x['periodic_memory']
+    for sample in samples:
+        now=number(sample['elapsed_seconds'],'sample time')
+        require(at<now<=elapsed,'sample ordering')
+        accounting(sample,256*MIB,4*MIB)
+        require(sample['peak_bytes']>=peak,'peak decreased before restart')
+        peak=sample['peak_bytes']
+        disk(sample['disk'])
+        progress=sample['completed_rounds']
+        require(isinstance(progress,list) and len(progress)==4,'worker progress shape')
+        for i,n in enumerate(progress):
+            integer(n,'completed rounds')
+            require(previous[i]<=n<=final[i],'worker progress regression or overflow')
+        if duration>=30:require(now-at<=90,'periodic evidence gap')
+        previous=progress;at=now
+    require(x['before_kill_memory']['peak_bytes']>=peak,'final peak decreased')
+    if duration>=30:
+        require(elapsed-at<=90,'missing final workload samples')
 def mixed(x,duration):
     equal(x['storage_format'],'v2','mixed format');validate_mixed(x,duration)
+    mixed_detail(x,duration)
     for phase in ('telemetry_before','telemetry_after'):equal(x[phase]['storage_format_version'],2,phase)
     if duration==1800:
         require(re.fullmatch('sha256:[0-9a-f]{64}',x['image_id']) is not None,'soak image identity')

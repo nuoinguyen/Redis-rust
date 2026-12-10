@@ -34,6 +34,33 @@ class GateTests(unittest.TestCase):
         tuning(rows,2,64,128,64)
         rows[0]=rows[1]
         with self.assertRaises(ValueError):tuning(rows,2,64,128,64)
+    def test_mixed_detail_rejects_inconsistent_worker_and_sample_evidence(self):
+        mem={'limit_bytes':256*MIB,'swap_limit_bytes':0,'current_bytes':32*MIB,'peak_bytes':64*MIB,'events':{}}
+        disk={'file_length_bytes':128*MIB,'allocated_file_bytes':96*MIB,'filesystem_available_bytes':2048*MIB}
+        rows=[{'worker':w,'rounds':32,'operations':288,'max_ms':10,'total_ms':100,
+               'revisions':list(range(17,33))} for w in range(4)]
+        samples=[{'elapsed_seconds':t,**mem,'disk':copy.deepcopy(disk),'completed_rounds':[t//2]*4} for t in (30,60)]
+        x={'evidence_schema':2,'memory_mib':256,'elapsed_seconds':65,'workers_result':rows,
+           'operations':1152,'periodic_memory':samples,'initial_memory':mem.copy(),
+           'before_kill_memory':mem.copy(),'initial_disk':disk.copy(),'before_kill_disk':disk.copy(),
+           'after_restart_disk':disk.copy()}
+        mixed_detail(x,60)
+        variants=[
+            lambda y:y.update(evidence_schema=1),
+            lambda y:y.update(operations=1),
+            lambda y:y['workers_result'][1].update(worker=0),
+            lambda y:y['workers_result'][0].update(rounds=7),
+            lambda y:y['workers_result'][0].update(max_ms=float('nan')),
+            lambda y:y['workers_result'][0]['revisions'].__setitem__(0,1),
+            lambda y:y['periodic_memory'][1]['completed_rounds'].__setitem__(0,14),
+            lambda y:y['periodic_memory'][1]['completed_rounds'].__setitem__(1,33),
+            lambda y:y['periodic_memory'][1]['disk'].update(allocated_file_bytes=-1),
+            lambda y:y['periodic_memory'][1].update(peak_bytes=32*MIB),
+            lambda y:y.update(elapsed_seconds=151),
+        ]
+        for mutate in variants:
+            bad=copy.deepcopy(x);mutate(bad)
+            with self.assertRaises(ValueError):mixed_detail(bad,60)
     def test_cross_format(self):
         for check in (dataset,ack,lambda x:mixed(x,15)):
             with self.assertRaises(ValueError):check({'storage_format':'v1'})

@@ -39,7 +39,7 @@ def run(args):
         '-e','RUSTCACHE_GROUP_COMMIT_MODE=adaptive','-e','RUSTCACHE_CLEANUP_MS=50',
         '-e','RUSTCACHE_RESPONSE_TIMEOUT_MS=10000',image_id)
     report={'sha':os.getenv('GITHUB_SHA','local'),'storage_format':fmt,'scope':'bounded mixed workload; drained SIGKILL recovery, not power-loss or mid-commit fault',
-        'duration_requested_seconds':args.seconds,'workers':WORKERS,'memory_mib':256,'image_id':image_id,'image_revision':revision,'complete':False}
+        'evidence_schema':2,'duration_requested_seconds':args.seconds,'workers':WORKERS,'memory_mib':256,'image_id':image_id,'image_revision':revision,'complete':False}
     def save():
         tmp=args.output.with_suffix('.tmp')
         tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
@@ -71,6 +71,8 @@ def run(args):
         barrier=threading.Barrier(WORKERS,timeout=30)
         deadline=[0.0]
         stop_event=threading.Event()
+        progress_lock=threading.Lock()
+        progress=[0]*WORKERS
         def worker(w):
             revisions=[0]*KEYS
             rounds=0;operations=0;max_ms=0.0;total_ms=0.0
@@ -97,6 +99,8 @@ def run(args):
                     assert cmd('SET',f'expire:{w}','temp','PX',500)==b'OK'
                     assert cmd('INCR','shared-count')>0
                     assert cmd('DEL',f'absent:{w}')==0
+                    with progress_lock:
+                        progress[w]=rounds
                 return {'worker':w,'rounds':rounds,'operations':operations,'max_ms':max_ms,
                     'total_ms':total_ms,'revisions':revisions}
         begin=time.monotonic()
@@ -110,7 +114,11 @@ def run(args):
                     for future in done:future.result()
                     if pending:
                         sample=accounting(cid)
-                        report['periodic_memory'].append({'elapsed_seconds':time.monotonic()-begin,**sample})
+                        disk=disk_accounting(cid)
+                        with progress_lock:
+                            completed_rounds=list(progress)
+                        report['periodic_memory'].append({'elapsed_seconds':time.monotonic()-begin,**sample,
+                            'disk':disk,'completed_rounds':completed_rounds})
                         save();check_accounting(sample,256*MIB,4*MIB)
                 report['workers_result']=[future.result() for future in futures]
             finally:
@@ -126,7 +134,8 @@ def run(args):
         assert 1<=after['active_request_peak']<=4
         assert after['group_writes']>before['group_writes']
         assert after['storage_commit_uncertain']==0
-        report['before_kill_memory']=accounting(cid);save()
+        report['before_kill_memory']=accounting(cid)
+        report['before_kill_disk']=disk_accounting(cid);save()
         check_accounting(report['before_kill_memory'],256*MIB,4*MIB)
         # All workers have completed; no unknown in-flight write is retried.
         docker('kill','--signal','KILL',cid)
