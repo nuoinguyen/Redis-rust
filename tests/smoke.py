@@ -45,6 +45,9 @@ def run(path,mode):
             assert c.cmd('AUTH','bad')[1].startswith(b'WRONGPASS')
             assert c.cmd('AUTH','test-only')==b'OK'
             assert c.cmd('PING')==b'PONG'
+            assert c.cmd('COMMAND','COUNT')==len(c.cmd('COMMAND'))
+            meta=c.cmd('COMMAND','INFO','GET','MSET','unimplemented')
+            assert meta[0][:2]==[b'get',2] and meta[1][3:]==[1,-1,2] and meta[2] is None
             assert c.cmd('SET','key',b'a\x00b')==b'OK'
             assert c.cmd('GET','key')==b'a\x00b'
             assert c.cmd('SET','key','x','NX') is None
@@ -106,3 +109,18 @@ if __name__=='__main__':
     with tempfile.TemporaryDirectory() as temp:
         for mode in ('disk','hybrid'):run(pathlib.Path(temp)/f'{mode}.redb',mode)
         quota_test(pathlib.Path(temp)/'quota.redb')
+        p,port=start(pathlib.Path(temp)/'shutdown.redb','disk')
+        try:
+            with Client(port) as c:
+                assert c.cmd('AUTH','test-only')==b'OK'
+                assert c.cmd('SET','durable','yes')==b'OK'
+            p.terminate(); assert p.wait(timeout=15)==0
+        finally:
+            if p.poll() is None:p.kill();p.wait()
+        p,port=start(pathlib.Path(temp)/'shutdown.redb','disk')
+        try:
+            with Client(port) as c:
+                assert c.cmd('AUTH','test-only')==b'OK'
+                assert c.cmd('GET','durable')==b'yes'
+        finally:p.kill();p.wait()
+        print('SIGTERM restart: PASS')

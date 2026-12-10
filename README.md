@@ -28,3 +28,10 @@ docker run --rm -p 127.0.0.1:6380:6380 -e RUSTCACHE_PASSWORD -v rustcache-data:/
 ## Integration
 
 Use a dedicated branch, run GitHub Actions and review build evidence before merging. No automatic merge. See `docs/STATUS.md`.
+
+## Batch 03: runtime hardening (v0.1.2)
+
+- `COMMAND`, `COMMAND COUNT`, and `COMMAND INFO` return legacy RESP2 six-field metadata for supported commands only; RESP3 and modern key specs are not implemented.
+- `RUSTCACHE_CONNECTION_BUDGET_MB` (default 4096) limits configured connections at 32 MiB reservation per connection. This is an admission bound, **not** a hard RSS/cgroup limit. Storage caches, allocations and OS page cache need separate budgeting.
+- Unix SIGTERM follows the shutdown path; clients get a bounded drain interval. Large empty receive buffers are released.
+- Physical disk quotas/eviction, Prometheus HTTP endpoint and full performance benchmarks are still pending. Use a filesystem quota and container memory limit where appropriate.

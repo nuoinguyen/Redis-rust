@@ -168,6 +168,6 @@ impl Store {
         let tx=self.db.begin_read()?; let t=tx.open_table(META)?;
         let used=t.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
         let (entries,weight)=self.cache.as_ref().map(|c|(c.entry_count(),c.weighted_size())).unwrap_or((0,0));
-        Ok(format!("# Server\r\nrustcache_version:0.1.1\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\n",self.quota,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed)).into_bytes())
+        Ok(format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed)).into_bytes())
     }
 }

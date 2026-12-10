@@ -28,8 +28,9 @@ fn number(buf: &[u8], at: usize, prefix: u8) -> Result<Option<(usize, usize)>, &
     if at == buf.len() { return Ok(None); }
     if buf[at] != prefix { return Err("expected RESP array/bulk string"); }
     let tail = &buf[at+1..];
-    let Some(end) = tail.windows(2).position(|w| w == b"\r\n") else {
-        return if tail.len() > MAX_LINE { Err("length header too long") } else { Ok(None) };
+    let header = &tail[..tail.len().min(MAX_LINE + 2)];
+    let Some(end) = header.windows(2).position(|w| w == b"\r\n") else {
+        return if tail.len() >= MAX_LINE + 2 { Err("length header too long") } else { Ok(None) };
     };
     if end == 0 || end > MAX_LINE || !tail[..end].iter().all(u8::is_ascii_digit) { return Err("invalid length"); }
     let n = std::str::from_utf8(&tail[..end]).map_err(|_| "invalid length")?.parse::<usize>().map_err(|_| "length overflow")?;
@@ -50,6 +51,7 @@ pub fn decode(buf: &mut BytesMut) -> Result<Option<Vec<Vec<u8>>>, &'static str> 
         if &buf[end..at] != b"\r\n" { return Err("invalid bulk terminator"); }
         ranges.push(start..end);
     }
+    if ranges[0].len() > 64 { return Err("command name too long"); }
     let args = ranges.into_iter().map(|r| buf[r].to_vec()).collect();
     buf.advance(at);
     Ok(Some(args))

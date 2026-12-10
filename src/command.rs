@@ -15,6 +15,41 @@ fn expires(now: u64, val: &[u8], multiplier: u64) -> Result<u64> {
     if n <= 0 { bail!("invalid expire time"); }
     (n as u64).checked_mul(multiplier).and_then(|d| now.checked_add(d)).filter(|v| *v <= i64::MAX as u64).ok_or_else(|| anyhow!("invalid expire time"))
 }
+// Legacy six-field metadata compatible with RESP2 clients. Unsupported names
+// return nil, rather than advertising unimplemented commands.
+const COMMANDS: &[(&str, i64, bool, i64, i64, i64)] = &[
+    ("ping",-1,false,0,0,0),("echo",2,false,0,0,0),
+    ("auth",2,false,0,0,0),("quit",1,false,0,0,0),
+    ("client",-2,false,0,0,0),("select",2,false,0,0,0),
+    ("info",-1,false,0,0,0),("command",-1,false,0,0,0),
+    ("get",2,false,1,1,1),("set",-3,true,1,1,1),
+    ("setnx",3,true,1,1,1),("setex",4,true,1,1,1),("psetex",4,true,1,1,1),
+    ("del",-2,true,1,-1,1),("exists",-2,false,1,-1,1),
+    ("type",2,false,1,1,1),("expire",3,true,1,1,1),("pexpire",3,true,1,1,1),
+    ("ttl",2,false,1,1,1),("pttl",2,false,1,1,1),("persist",2,true,1,1,1),
+    ("incr",2,true,1,1,1),("decr",2,true,1,1,1),
+    ("incrby",3,true,1,1,1),("decrby",3,true,1,1,1),
+    ("mget",-2,false,1,-1,1),("mset",-3,true,1,-1,2),
+];
+fn command_row(c: &(&str,i64,bool,i64,i64,i64)) -> Reply {
+    let (name,arity,write,first,last,step) = *c;
+    let flags = if write { vec![Reply::Simple("write".into())] }
+        else if first > 0 { vec![Reply::Simple("readonly".into())] } else { vec![] };
+    Reply::Array(vec![Reply::Bulk(Some(name.as_bytes().to_vec())),Reply::Integer(arity),
+        Reply::Array(flags),Reply::Integer(first),Reply::Integer(last),Reply::Integer(step)])
+}
+fn command_info(args: &[Vec<u8>]) -> Result<Reply> {
+    if args.len() == 1 { return Ok(Reply::Array(COMMANDS.iter().map(command_row).collect())); }
+    match args[1].to_ascii_uppercase().as_slice() {
+        b"COUNT" if args.len()==2 => Ok(Reply::Integer(COMMANDS.len() as i64)),
+        b"INFO" if args.len()==2 => Ok(Reply::Array(COMMANDS.iter().map(command_row).collect())),
+        b"INFO" => Ok(Reply::Array(args[2..].iter().map(|name| {
+            COMMANDS.iter().find(|c|name.eq_ignore_ascii_case(c.0.as_bytes()))
+                .map(command_row).unwrap_or(Reply::Bulk(None))
+        }).collect())),
+        _ => Ok(err("unsupported COMMAND subcommand")),
+    }
+}
 fn execute_inner(store: &Store, args: &[Vec<u8>]) -> Result<Reply> {
     if args.is_empty() { bail!("empty command"); }
     let cmd = args[0].to_ascii_uppercase();
@@ -24,6 +59,7 @@ fn execute_inner(store: &Store, args: &[Vec<u8>]) -> Result<Reply> {
         b"PING" if argc == 1 => return Ok(Reply::Simple("PONG".into())),
         b"PING" | b"ECHO" => { arity(2)?; return Ok(Reply::Bulk(Some(args[1].clone()))); }
         b"SELECT" => { arity(2)?; return Ok(if args[1] == b"0" { ok() } else { err("only database 0 is supported") }); }
+        b"COMMAND" => return command_info(args),
         b"INFO" if argc == 1 || argc == 2 => return Ok(Reply::Bulk(Some(store.info()?))),
         b"MGET" | b"DEL" | b"EXISTS" => {
             if argc < 2 { bail!("wrong number of arguments"); }

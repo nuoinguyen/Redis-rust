@@ -10,6 +10,21 @@ use subtle::ConstantTimeEq;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::Semaphore, time::timeout};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+// Admission reservation, not an RSS guarantee: includes frame, decoded payload and reply.
+const CONNECTION_RESERVATION_MB: usize = 32;
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => { tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} } }
+            Err(_) => { let _ = tokio::signal::ctrl_c().await; }
+        }
+    }
+    #[cfg(not(unix))]
+    { let _ = tokio::signal::ctrl_c().await; }
+}
+
 fn setting<T: std::str::FromStr>(name: &str, fallback: &str) -> Result<T> {
     env::var(name).unwrap_or_else(|_| fallback.to_owned()).parse().map_err(|_| anyhow::anyhow!("invalid {name}"))
 }
@@ -59,6 +74,7 @@ async fn connection(mut socket: TcpStream, store: Arc<storage::Store>, work: Arc
         };
         timeout(IO_TIMEOUT,socket.write_all(&reply.encode())).await??;
         if quit { return Ok(()); }
+        if buffer.is_empty() && buffer.capacity() > 64 * 1024 { buffer = BytesMut::with_capacity(8192); }
     }
 }
 #[tokio::main]
@@ -74,6 +90,10 @@ async fn main() -> Result<()> {
     if quota_mb==0 || quota_mb>u64::MAX/(1024*1024) || !(10..=60000).contains(&cleanup_ms) || !(1..=4096).contains(&cleanup_batch) {bail!("invalid storage limits");}
     let max_conn:usize=setting("RUSTCACHE_MAX_CONNECTIONS","128")?;
     let max_work:usize=setting("RUSTCACHE_MAX_WORK","32")?;
+    let connection_budget:usize=setting("RUSTCACHE_CONNECTION_BUDGET_MB","4096")?;
+    if connection_budget < CONNECTION_RESERVATION_MB || max_conn > connection_budget / CONNECTION_RESERVATION_MB {
+        bail!("max connections exceed connection admission budget");
+    }
     if !(1..=4096).contains(&max_conn) || !(1..=256).contains(&max_work) || !(1..=16384).contains(&page) || hot>16384 {bail!("invalid resource limits");}
     let hot=match mode.as_str(){"disk"=>0,"hybrid"=>hot,_=>bail!("mode must be disk or hybrid")};
     let password=env::var("RUSTCACHE_PASSWORD").ok().filter(|s| !s.is_empty()).map(|s| Arc::new(s.into_bytes()));
@@ -95,6 +115,8 @@ async fn main() -> Result<()> {
     });
     let mut clients=tokio::task::JoinSet::new();
     eprintln!("rustcache listening on {addr} ({mode})");
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
             result=listener.accept()=>{
@@ -105,10 +127,11 @@ async fn main() -> Result<()> {
                 }
             }
             _=clients.join_next(), if !clients.is_empty()=>{},
-            _=tokio::signal::ctrl_c()=>break,
+            _=&mut shutdown=>break,
         }
     }
     cleaner.abort();
+    let _ = cleaner.await;
     drop(listener);
     if timeout(Duration::from_secs(5),async {while clients.join_next().await.is_some() {}}).await.is_err() {clients.abort_all(); while clients.join_next().await.is_some() {}}
     Ok(())
