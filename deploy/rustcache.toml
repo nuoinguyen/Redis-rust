@@ -19,3 +19,6 @@ RUSTCACHE_DISK_RESERVE_MB = 0
 # Zero derives the active budget; total envelope is optional.
 RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB = 0
 RUSTCACHE_MEMORY_BUDGET_MB = 0
+
+# Absolute deadline for transmitting a complete response.
+RUSTCACHE_RESPONSE_TIMEOUT_MS = 30000

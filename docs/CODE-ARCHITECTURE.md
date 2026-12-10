@@ -141,3 +141,7 @@ Disk mutation compares existing encoded payload and expiry with the requested en
 ## BB18 shared request memory reservation
 
 Config computes optional total planning envelope and active slot count. Network owns a shared semaphore, one Arc lease per nonempty receive/response lifecycle. Blocking execution clones the lease so cancellation cannot release before command completion. Group commit retains its independent compact-payload byte permits. At empty receive boundary drop wire segments and backing allocation before release. Pipelined unread data retains the slot, incomplete frame timeout releases it. BUSY then close on first-byte admission failure prevents partial-frame replay. Metrics are reservation counts, not measured memory. No storage or dependency change.
+
+## BB19 slow consumer boundary
+
+Network uses a configurable whole-response deadline, closes a partially written stream on expiry and records response_timeouts. Read/idle timeout remains independent. Request receive allocation is declared after its lease to ensure reverse drop ordering; blocking command drops transient args before its lease. Group queue ownership unchanged. A response timeout does not roll back a committed mutation. No storage format or dependency changes.

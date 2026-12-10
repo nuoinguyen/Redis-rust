@@ -56,10 +56,11 @@ impl RequestBudget {
         }
     }
 }
-pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration, group:Option<Group>, budget:Arc<RequestBudget>) -> Result<()> {
+pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group>, budget:Arc<RequestBudget>) -> Result<()> {
     socket.set_nodelay(true)?;
-    let mut buffer = BytesMut::new();
+    // On cancellation, drop receive allocation before the connection lease.
     let mut lease:Option<Arc<RequestLease>>=None;
+    let mut buffer = BytesMut::new();
     let mut decoder=Decoder::default();
     let mut input = [0u8; 8192];
     let mut authorized = password.is_none();
@@ -115,14 +116,22 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
             group.as_ref().expect("group enabled").submit(args).await
         } else {
             match work.clone().try_acquire_owned() {
-                Ok(permit) => { let store=store.clone(); let request_lease=lease.clone(); tokio::task::spawn_blocking(move || { let _permit=permit; let _request_lease=request_lease; rustcache_command::execute(store.as_ref(),&args) }).await? }
+                Ok(permit) => { let store=store.clone(); let request_lease=lease.clone(); tokio::task::spawn_blocking(move || { let _permit=permit; let _request_lease=request_lease; let reply=rustcache_command::execute(store.as_ref(),&args); drop(args); reply }).await? }
                 Err(_) => Reply::Error("BUSY server overloaded".into()),
             }
         };
         (reply,quit)
         };
         let segments=reply.wire_segments();
-        timeout(IO_TIMEOUT,write_segments(&mut socket,&segments)).await??;
+        // One deadline for the entire reply, not a renewed timeout per slice.
+        match timeout(response_timeout,write_segments(&mut socket,&segments)).await {
+            Ok(result)=>result?,
+            Err(_)=>{
+                store.note_response_timeout();
+                // A partial RESP reply is not recoverable on this stream.
+                return Ok(());
+            }
+        }
         if quit { return Ok(()); }
         if buffer.is_empty() {
             // split/freeze may leave a small tail of a large backing allocation.
@@ -165,6 +174,12 @@ mod tests {
         }.await;
         let _=std::fs::remove_file(path);
         result
+    }
+    #[tokio::test]
+    async fn stalled_response_has_absolute_deadline(){
+        let (mut tx,_rx)=tokio::io::duplex(7);
+        let parts=vec![Bytes::from_static(b"header"),Bytes::from(vec![42;32768])];
+        assert!(timeout(Duration::from_millis(100),write_segments(&mut tx,&parts)).await.is_err());
     }
     #[tokio::test]
     async fn partial_and_nonvectored_writes_preserve_order(){

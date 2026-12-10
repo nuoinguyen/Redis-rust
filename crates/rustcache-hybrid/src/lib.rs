@@ -392,6 +392,7 @@ impl Store {
         self.metrics.active_request_peak.fetch_max(n,Ordering::Relaxed);
     }
     pub fn note_request_release(&self){self.metrics.active_request_slots.fetch_sub(1,Ordering::Relaxed);}
+    pub fn note_response_timeout(&self){self.metrics.response_timeouts.fetch_add(1,Ordering::Relaxed);}
     pub fn note_request_rejection(&self){self.metrics.request_admission_rejections.fetch_add(1,Ordering::Relaxed);}
     pub fn note_group_admission_rejection(&self){
         self.metrics.group_admission_rejections.fetch_add(1,Ordering::Relaxed);
@@ -409,7 +410,7 @@ impl Store {
         for (key,kind,suffix) in [
             ("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),
             ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
-            ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
+            ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
             ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
             ("l1_hits","counter","_total"),("l1_misses","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
@@ -444,7 +445,7 @@ impl Store {
         output.push_str(&format!("l1_capacity_bytes:{}\r\n",self.cache_capacity));
         output.push_str(&format!("lfu_tracking_bytes:{}\r\n",self.frequency.as_ref().map_or(0,Frequency::tracking_bytes)));
         for (name,counter) in [
-            ("active_request_slots",&self.metrics.active_request_slots),("active_request_peak",&self.metrics.active_request_peak),("request_slot_limit",&self.metrics.request_slot_limit),("request_admission_rejections",&self.metrics.request_admission_rejections),("planned_memory_mb",&self.metrics.planned_memory_mb),("memory_budget_mb",&self.metrics.memory_budget_mb),
+            ("active_request_slots",&self.metrics.active_request_slots),("active_request_peak",&self.metrics.active_request_peak),("request_slot_limit",&self.metrics.request_slot_limit),("request_admission_rejections",&self.metrics.request_admission_rejections),("response_timeouts",&self.metrics.response_timeouts),("planned_memory_mb",&self.metrics.planned_memory_mb),("memory_budget_mb",&self.metrics.memory_budget_mb),
             ("disk_reserve_rejections",&self.metrics.disk_reserve_rejections),("disk_sample_errors",&self.metrics.disk_sample_errors),
             ("l1_pressure_sweeps",&self.metrics.l1_pressure_sweeps),("l1_admission_skips",&self.metrics.l1_admission_skips),
             ("writer_acquires",&self.metrics.writer_acquires),("writer_wait_ns",&self.metrics.writer_wait_ns),

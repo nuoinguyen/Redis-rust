@@ -114,3 +114,7 @@ Optional sampled pressure now suppresses L1 promotion/publication and sweeps exp
 ## BB18 shared request admission
 
 `RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB` selects concurrent active 32 MiB reservation slots; zero derives the limit from max connections or the optional total envelope. Idle sockets hold no active lease. On first received bytes, reserve a slot until the receive allocation and reply are released; detached blocking work retains the lease. Exhaustion returns BUSY and closes the stream rather than attempting to resynchronize a partial command. `RUSTCACHE_MEMORY_BUDGET_MB` optionally validates a planning envelope (page cache + L1 capacity + 8 MiB group budget if enabled + 64 MiB baseline + 1 MiB per allowed connection + active reservations). This is not a hard RSS limit, allocator accounting or cgroup replacement. Existing connection-budget validation remains. See docs/BIG-BATCH-18.md.
+
+## BB19 sustained workload and response deadline
+
+`RUSTCACHE_RESPONSE_TIMEOUT_MS` (100–120000, default 30000) bounds full response transmission; timeout closes the stream and increments response_timeouts. Clients must not blindly retry writes after lost responses. CI mixed workload uses four workers, 1 MiB values, adaptive grouped 64 KiB writes, MSET/MGET, TTL, shared INCR and 256 MiB cgroup. It verifies all final acknowledged state after a drained SIGKILL, not during an in-flight commit or power loss. See docs/BIG-BATCH-19.md.

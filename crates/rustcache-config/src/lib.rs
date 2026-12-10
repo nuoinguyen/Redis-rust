@@ -24,12 +24,12 @@ fn memory_plan(max_conn:usize,page:usize,hot:u64,group_enabled:bool,active_mb:us
     Ok((active/CONNECTION_RESERVATION_MB,planned))
 }
 
-pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub disk_reserve_bytes:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub source:Option<PathBuf>,pub high:u64,pub low:u64,pub group_us:u64,pub group_adaptive:bool,pub active_slots:usize,pub planned_memory_mb:usize,pub memory_budget_mb:usize}
+pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub disk_reserve_bytes:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub response_timeout:Duration,pub source:Option<PathBuf>,pub high:u64,pub low:u64,pub group_us:u64,pub group_adaptive:bool,pub active_slots:usize,pub planned_memory_mb:usize,pub memory_budget_mb:usize}
 pub struct Loader { values:toml::Table }
 impl Loader {
  pub fn load()->Result<Self>{
  let values=match env::var_os("RUSTCACHE_CONFIG") {Some(path)=>std::fs::read_to_string(path)?.parse::<toml::Table>()?,None=>toml::Table::new()};
- const ALLOWED:&[&str]=&["ADDR","DB","PAGE_CACHE_MB","HOT_CACHE_MB","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE","ACTIVE_REQUEST_BUDGET_MB","MEMORY_BUDGET_MB"];
+ const ALLOWED:&[&str]=&["ADDR","DB","PAGE_CACHE_MB","HOT_CACHE_MB","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","RESPONSE_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE","ACTIVE_REQUEST_BUDGET_MB","MEMORY_BUDGET_MB"];
  for (key,value) in &values {if !key.strip_prefix("RUSTCACHE_").is_some_and(|k|ALLOWED.contains(&k)) || !matches!(value,toml::Value::String(_)|toml::Value::Integer(_)){bail!("invalid configuration key or value: {key}");}}
  Ok(Self{values}) }
  fn value(&self,name:&str)->std::result::Result<String,env::VarError>{
@@ -71,6 +71,9 @@ impl Loader {
     let frame_ms:u64=self.setting("RUSTCACHE_FRAME_TIMEOUT_MS","30000")?;
     if !(100..=120000).contains(&frame_ms) {bail!("invalid frame timeout");}
     let frame_timeout=Duration::from_millis(frame_ms);
+    let response_ms:u64=self.setting("RUSTCACHE_RESPONSE_TIMEOUT_MS","30000")?;
+    if !(100..=120000).contains(&response_ms){bail!("invalid response timeout");}
+    let response_timeout=Duration::from_millis(response_ms);
     let high_mb:u64=self.setting("RUSTCACHE_MEMORY_HIGH_MB","0")?;
     let low_mb:u64=self.setting("RUSTCACHE_MEMORY_LOW_MB","0")?;
     let source=self.value("RUSTCACHE_MEMORY_SAMPLE_FILE").ok().filter(|p|!p.is_empty()).map(PathBuf::from);
@@ -85,7 +88,7 @@ impl Loader {
     let active_mb:usize=self.setting("RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB","0")?;
     let memory_budget_mb:usize=self.setting("RUSTCACHE_MEMORY_BUDGET_MB","0")?;
     let (active_slots,planned_memory_mb)=memory_plan(max_conn,page,hot,group_us>0,active_mb,memory_budget_mb)?;
- Ok(Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb})
+ Ok(Settings{addr,path,page,hot,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb})
  }
 }
 
