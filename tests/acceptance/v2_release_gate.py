@@ -97,6 +97,12 @@ def ack(x):
 def mixed(x,duration):
     equal(x['storage_format'],'v2','mixed format');validate_mixed(x,duration)
     for phase in ('telemetry_before','telemetry_after'):equal(x[phase]['storage_format_version'],2,phase)
+def hardened(x):
+    equal(x['storage_format'],'v2','hardened format')
+    require(re.fullmatch('sha256:[0-9a-f]{64}',x['image_id']) is not None,'image identity')
+    for k,v in {'verified_records':2,'read_only_root':True,'secret_read_only':True,
+                'password_in_environment':False,'uid':10001,'memory_limit_bytes':2048*MIB,
+                'memory_plan_mib':544,'active_slots':8,'host_binding':'127.0.0.1'}.items():equal(x[k],v,k)
 def hardware(x,sha):
     identity(x,sha,'candidate_sha');equal(x['experimental_v2'],True,'experimental matrix')
     # Preserve the existing host and V1 reference contract without changing it.
@@ -139,6 +145,7 @@ def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,toler
         except (OSError,ValueError,TypeError,KeyError,IndexError,OverflowError,StopIteration,AttributeError) as exc:
             gates[name]={'status':'FAIL','error':str(exc)};return None
     for name,filename,check in [('runtime','v2-runtime-results.json',runtime),
+                                ('hardened_runtime','v2-hardened-runtime-results.json',hardened),
                                 ('scaled_memory','v2-dataset-stress-results.json',dataset),
                                 ('ambiguous_ack','v2-ambiguous-ack-results.json',ack),
                                 ('mixed_recovery','v2-mixed-stress-results.json',lambda x:mixed(x,15))]:

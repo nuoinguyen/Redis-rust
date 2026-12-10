@@ -9,8 +9,9 @@ from integration.container_runtime import inspect,wait_ready,docker,MIB
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 def require(ok,msg):
     if not ok:raise ValueError(msg)
-def run(image,output):
-    report={'sha':os.getenv('GITHUB_SHA','local'),'complete':False,'scope':'isolated hardened Compose regression'}
+def run(image,output,storage_format='v1'):
+    require(storage_format in ('v1','v2'),'invalid storage format')
+    report={'sha':os.getenv('GITHUB_SHA','local'),'complete':False,'storage_format':storage_format,'scope':'isolated hardened Compose regression'}
     def save():
         tmp=output.with_suffix('.tmp');tmp.write_text(json.dumps(report,indent=2)+'\n');tmp.replace(output)
     save()
@@ -29,6 +30,10 @@ def run(image,output):
             return subprocess.check_output([*prefix,*args],env=env,cwd=ROOT,text=True,stderr=subprocess.STDOUT,timeout=timeout).strip()
         try:
             image_id=json.loads(docker('image','inspect',image))[0]['Id']
+            if storage_format=='v2':
+                # The isolated Compose project owns a fresh volume. Use the
+                # same non-root, read-only-root service to initialize it.
+                compose('run','--rm','--no-deps','-T','rustcache','--init-v2')
             compose('up','-d','--no-build','--pull','never')
             cid=compose('ps','-q','rustcache')
             require(bool(cid),'container missing')
@@ -41,6 +46,7 @@ def run(image,output):
             require('ALL' in host['CapDrop'],'capabilities not dropped')
             require(any(s.split(':')[0]=='no-new-privileges' for s in host['SecurityOpt']),'no-new-privileges missing')
             settings=dict(s.split('=',1) for s in state['Config']['Env'])
+            require(settings.get('RUSTCACHE_STORAGE_FORMAT','v1')==storage_format,'wrong configured format')
             require('RUSTCACHE_PASSWORD' not in settings,'password in environment')
             require(settings['RUSTCACHE_PASSWORD_FILE']=='/run/secrets/rustcache_password','wrong secret path')
             mounts={m['Destination']:m for m in state['Mounts']}
@@ -56,6 +62,7 @@ def run(image,output):
                 require(c.cmd('AUTH','wrong')[0]=='error','wrong password accepted')
                 require(c.cmd('AUTH','test-only')==b'OK','secret authentication failed')
                 info=dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
+                require(int(info.get(b'storage_format_version',b'1'))==(2 if storage_format=='v2' else 1),'wrong active backend')
                 for k,v in {'planned_memory_mb':544,'memory_budget_mb':2048,'request_slot_limit':8,
                             'disk_reserve_bytes':MIB}.items():
                     require(int(info[k.encode()])==v,'effective setting mismatch: '+k)
@@ -68,6 +75,8 @@ def run(image,output):
             with Client(port) as c:
                 require(c.cmd('AUTH','test-only')==b'OK','restart authentication failed')
                 require(c.cmd('GET','binary')==payload,'binary recovery failed')
+                info=dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
+                require(int(info.get(b'storage_format_version',b'1'))==(2 if storage_format=='v2' else 1),'wrong recovered backend')
                 require(c.cmd('GET','ttl')==b'ok' and 0<c.cmd('TTL','ttl')<=600,'TTL recovery failed')
             report.update(image_id=image_id,verified_records=2,read_only_root=True,secret_read_only=True,
                           password_in_environment=False,uid=10001,memory_limit_bytes=2048*MIB,
@@ -83,4 +92,5 @@ def run(image,output):
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--image',required=True)
     p.add_argument('--output',type=pathlib.Path,default=pathlib.Path('hardened-runtime-results.json'))
-    a=p.parse_args();raise SystemExit(run(a.image,a.output))
+    p.add_argument('--storage-format',choices=('v1','v2'),default='v1')
+    a=p.parse_args();raise SystemExit(run(a.image,a.output,a.storage_format))

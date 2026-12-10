@@ -123,6 +123,15 @@ jobs:
           if-no-files-found: ignore
       - name: Build isolated V2 Docker image
         run: docker build -f deploy/Dockerfile.v2 -t rustcache:v2-ci .
+      - name: V2 hardened Compose secret and runtime regression
+        timeout-minutes: 5
+        run: python3 tests/acceptance/hardened_runtime.py --image rustcache:v2-ci --storage-format v2 --output v2-hardened-runtime-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-hardened-runtime-evidence
+          path: v2-hardened-runtime-results.json
+          if-no-files-found: ignore
       - name: V2 dataset larger than cgroup memory (scaled)
         timeout-minutes: 10
         run: python3 tests/dataset_stress.py --image rustcache:v2-ci --storage-format v2 --dataset-mib 320 --memory-mib 256 --max-peak-overshoot-mib 4 --payload-pattern shake256 --output v2-dataset-stress-results.json

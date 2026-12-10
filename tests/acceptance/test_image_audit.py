@@ -1,6 +1,11 @@
 import copy,datetime,hashlib,io,json,pathlib,tarfile,tempfile,unittest
-from image_audit import validate_scan,validate_db,archive_identity,upgraded_recipe
+from image_audit import validate_scan,validate_db,archive_identity,upgraded_recipe,recipe_path
 class ImageAuditTests(unittest.TestCase):
+    def test_format_recipe(self):
+        root=pathlib.Path('/candidate')
+        self.assertEqual(recipe_path(root,'v1'),root/'deploy/Dockerfile')
+        self.assertEqual(recipe_path(root,'v2'),root/'deploy/Dockerfile.v2')
+        with self.assertRaises(ValueError):recipe_path(root,'unknown')
     def test_upgrade_recipe(self):
         original='FROM rust:1-bookworm AS build\nFROM debian:bookworm-slim\nUSER 10001\n'
         patched=upgraded_recipe(original)
@@ -40,6 +45,7 @@ class ImageAuditTests(unittest.TestCase):
             x['Metadata']['DiffIDs']=['wrong']
             with self.assertRaises(ValueError):validate_scan(x,image_id,archive)
             with self.assertRaises(ValueError):archive_identity(path,image,'b'*40)
+            with self.assertRaises(ValueError):archive_identity(path,image,sha,'v2')
     def test_database_freshness(self):
         now=datetime.datetime(2026,12,10,tzinfo=datetime.timezone.utc)
         self.assertEqual(validate_db({'UpdatedAt':now.isoformat()},now),0)
