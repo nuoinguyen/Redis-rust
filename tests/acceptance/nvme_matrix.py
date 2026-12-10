@@ -55,7 +55,7 @@ def proc_stats(pid):
     return {'rss_bytes':int(status['VmRSS'].split()[0])*1024,'hwm_bytes':int(status['VmHWM'].split()[0])*1024,
             'read_bytes':io['read_bytes'],'write_bytes':io['write_bytes'],'cpu_ticks':int(fields[11])+int(fields[12])}
 @contextlib.contextmanager
-def server(engine,folder,binary,redis,clients,quota,log):
+def server(engine,folder,binary,redis,clients,quota,log,extra=None):
     folder=folder.resolve(strict=True)
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
@@ -73,6 +73,9 @@ def server(engine,folder,binary,redis,clients,quota,log):
             RUSTCACHE_MAX_WORK=str(slots),RUSTCACHE_LOGICAL_QUOTA_MB=str(quota),
             RUSTCACHE_GROUP_COMMIT_US='0',RUSTCACHE_DISK_EVICTION='noeviction',
             RUSTCACHE_CLEANUP_MS='60000')
+        for k,v in (extra or {}).items():
+            require(k not in ('RUSTCACHE_DB','RUSTCACHE_ADDR','RUSTCACHE_STORAGE_FORMAT','RUSTCACHE_PASSWORD','RUSTCACHE_MODE'),'unsafe test override')
+            env[k]=str(v)
         argv=[str(binary)]
         if v2 and not (folder/'cache.redb').exists():
             with log.open('ab') as sink:

@@ -451,7 +451,14 @@ impl ExperimentalDisk{
     pub fn create(path:&Path,page_cache:usize,chunk:usize)->Result<Self>{
         ensure!([60*1024,120*1024,240*1024].contains(&chunk),"unsupported chunk size");
         // Exclusive reservation: never overwrite an existing file.
-        OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut options=OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)?;
         let result=(||->Result<Self>{
             let db=Database::builder().set_cache_size(page_cache).create(path)?;
             init(&db,chunk)?;Ok(Self{db,chunk})
@@ -460,6 +467,7 @@ impl ExperimentalDisk{
         result
     }
     pub fn open(path:&Path,page_cache:usize)->Result<Self>{
+        ensure!(fs::symlink_metadata(path)?.file_type().is_file(),"V2 database must be a regular file");
         let db=Database::builder().set_cache_size(page_cache).open(path)?;
         crate::reject_v1(&db)?;
         let chunk={
@@ -474,6 +482,7 @@ impl ExperimentalDisk{
             chunk
         };Ok(Self{db,chunk})
     }
+    pub fn chunk_size(&self)->usize{self.chunk}
     pub fn begin(&self)->Result<ExperimentalTransaction>{
         Ok(ExperimentalTransaction{tx:self.db.begin_write()?,chunk:self.chunk,poisoned:Cell::new(false)})
     }

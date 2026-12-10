@@ -12,6 +12,8 @@ const SHARDS:usize=64;
 const MAX_RESPONSE:usize=8*1024*1024;
 pub struct Store<B:Backend=Disk> {
     db: B,
+    storage_format:u8,
+    storage_chunk_bytes:usize,
     page_cache_bytes:usize,
     cache: Option<HotCache>,
     cache_capacity:u64,
@@ -33,22 +35,23 @@ pub struct Store<B:Backend=Disk> {
 }
 impl Store<Disk> {
     pub fn open(path: &str, page_cache: usize, hot_cache: u64, quota: u64, physical_high_water: u64, eviction: bool) -> Result<Self> {
-        Self::from_backend(Disk::open(path,page_cache)?,path,page_cache,hot_cache,quota,physical_high_water,eviction)
+        Self::from_backend(Disk::open(path,page_cache)?,1,0,path,page_cache,hot_cache,quota,physical_high_water,eviction)
     }
 }
 #[cfg(feature="experimental-v2")]
 impl Store<rustcache_disk::experimental_v2::ExperimentalDisk> {
     /// Open an already-created V2 database; never implicitly migrate V1.
-    /// Experimental only: server startup still uses Store<Disk>.
+    /// Experimental only: server must explicitly opt in.
     pub fn open_v2(path:&str,page_cache:usize,hot_cache:u64,quota:u64,physical_high_water:u64,eviction:bool)->Result<Self>{
         let db=rustcache_disk::experimental_v2::ExperimentalDisk::open(std::path::Path::new(path),page_cache)?;
-        Self::from_backend(db,path,page_cache,hot_cache,quota,physical_high_water,eviction)
+        let chunk=db.chunk_size();
+        Self::from_backend(db,2,chunk,path,page_cache,hot_cache,quota,physical_high_water,eviction)
     }
 }
 impl<B:Backend> Store<B> {
-    fn from_backend(db:B,path:&str,page_cache:usize,hot_cache:u64,quota:u64,physical_high_water:u64,eviction:bool)->Result<Self>{
+    fn from_backend(db:B,storage_format:u8,storage_chunk_bytes:usize,path:&str,page_cache:usize,hot_cache:u64,quota:u64,physical_high_water:u64,eviction:bool)->Result<Self>{
         let cache=rustcache_memory::hot_cache(hot_cache);
-        Ok(Self { db, page_cache_bytes:page_cache, cache, cache_capacity:hot_cache, cache_entry_limit:hot_cache, cache_write_allocate:true, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
+        Ok(Self { db, storage_format, storage_chunk_bytes, page_cache_bytes:page_cache, cache, cache_capacity:hot_cache, cache_entry_limit:hot_cache, cache_write_allocate:true, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
     }
     /// Enable a best-effort filesystem headroom guard. On unsupported
     /// platforms or invalid paths, fail startup rather than silently bypass it.
@@ -540,7 +543,7 @@ impl<B:Backend> Store<B> {
         let info=String::from_utf8(self.info()?)?;
         let mut out=String::new();
         for (key,kind,suffix) in [
-            ("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),("page_cache_configured_bytes","gauge",""),
+            ("storage_format_version","gauge",""),("storage_chunk_bytes","gauge",""),("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),("page_cache_configured_bytes","gauge",""),
             ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
             ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("auth_failures","counter","_total"),("auth_limit_disconnects","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
             ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_entry_limit_bytes","gauge",""),("l1_write_allocate","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
@@ -573,7 +576,7 @@ impl<B:Backend> Store<B> {
         output.push_str(&format!("storage_commit_uncertain:{}\r\n",self.uncertain.load(Ordering::Acquire) as u8));
         let sample=rustcache_disk::space(&self.path).ok();
         output.push_str(&format!("disk_reserve_bytes:{}\r\ndisk_space_valid:{}\r\ndisk_available_bytes:{}\r\ndisk_total_bytes:{}\r\n",self.disk_reserve_bytes,sample.is_some() as u8,sample.map_or(0,|s|s.available_bytes),sample.map_or(0,|s|s.total_bytes)));
-        output.push_str(&format!("page_cache_configured_bytes:{}\r\n",self.page_cache_bytes));
+        output.push_str(&format!("storage_format_version:{}\r\nstorage_chunk_bytes:{}\r\npage_cache_configured_bytes:{}\r\n",self.storage_format,self.storage_chunk_bytes,self.page_cache_bytes));
         output.push_str(&self.pressure.info());
         output.push_str(&format!("l1_capacity_bytes:{}\r\nl1_entry_limit_bytes:{}\r\nl1_write_allocate:{}\r\n",self.cache_capacity,self.cache_entry_limit,self.cache_write_allocate as u8));
         output.push_str(&format!("lfu_tracking_bytes:{}\r\n",self.frequency.as_ref().map_or(0,Frequency::tracking_bytes)));
