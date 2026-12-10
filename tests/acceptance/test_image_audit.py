@@ -27,6 +27,31 @@ class ImageAuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):original_runtime_base('FROM debian:trixie-slim AS extra\n')
         with self.assertRaises(ValueError):original_runtime_base('FROM debian:bookworm-slim\nFROM debian:unknown\n')
         self.assertIn('FROM debian:bookworm-slim\n',upgraded_recipe('FROM  debian:trixie-slim  \r\nUSER 10001\n'))
+    def test_experiment_inventory_whiteouts_and_busybox(self):
+        from runtime_experiment import layer_inventory
+        import hashlib
+        blob=b'\x7fELF BusyBox v1.37.0\x00'
+        def layer(entries,rows):
+            stream=io.BytesIO()
+            with tarfile.open(fileobj=stream,mode='w') as tar:
+                for path,data in entries:
+                    member=tarfile.TarInfo(path)
+                    if isinstance(data,str):
+                        member.type=tarfile.SYMTYPE;member.linkname=data
+                        tar.addfile(member)
+                    else:
+                        member.size=len(data);tar.addfile(member,io.BytesIO(data))
+            stream.seek(0)
+            with tarfile.open(fileobj=stream,mode='r|*') as tar:layer_inventory(tar,rows)
+        rows={}
+        layer([('busybox/busybox',blob),('busybox/cat','/busybox/busybox')],rows)
+        self.assertEqual(rows['busybox/busybox']['embedded_version'],'1.37.0')
+        self.assertEqual(rows['busybox/busybox']['sha256'],hashlib.sha256(blob).hexdigest())
+        self.assertEqual(rows['busybox/cat']['symlink'],'/busybox/busybox')
+        layer([('busybox/.wh.cat',b'')],rows)
+        self.assertNotIn('busybox/cat',rows)
+        with self.assertRaises(ValueError):layer([('busybox/cat','/bin/other')],rows)
+        with self.assertRaises(ValueError):layer([('busybox/busybox',b'bad')],rows)
     def test_distroless_experiment_recipe(self):
         recipe='FROM rust:1-bookworm AS build\nFROM gcr.io/distroless/cc-debian13:debug-nonroot\nUSER 10001\n'
         self.assertEqual(original_runtime_base(recipe),'distroless-cc-debian13-debug-nonroot')
