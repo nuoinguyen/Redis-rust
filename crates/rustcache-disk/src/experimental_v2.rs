@@ -684,6 +684,12 @@ impl Transaction for ExperimentalTransaction{
             stage(&self.tx,self.chunk,quota,entries(changes))
         })
     }
+    fn stage_entry(&self,quota:u64,id:&[u8],v:&Entry)->Result<Stage>{
+        self.checked(||{
+            ensure!(v.expires_ms!=Some(0),"invalid expiry sentinel");
+            stage(&self.tx,self.chunk,quota,[(id,Some((v.value.as_ref(),v.expires_ms.unwrap_or(0))))])
+        })
+    }
     fn visit_window(&self,cursor:Option<&[u8]>,limit:usize,mut visit:impl FnMut(&[u8],EntryMeta)->Result<()>)->Result<(Option<Vec<u8>>,usize)>{
         self.checked(||{
             use std::ops::Bound::{Excluded,Included,Unbounded};

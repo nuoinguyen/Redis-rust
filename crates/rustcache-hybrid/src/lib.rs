@@ -475,14 +475,15 @@ impl<B:Backend> Store<B> {
         }
         let tx=self.db.begin()?;
         let mut results=Vec::with_capacity(requests.len());
-        let mut publish=BTreeMap::new();
+        // Borrow keys until final publication; a disk-only store has no
+        // publication map entries to retain.
+        let mut publish:BTreeMap<&[u8],Entry>=BTreeMap::new();
         let mut accepted=0u64;
         for (key,value) in requests {
             let entry=Entry{value:value.clone(),expires_ms:None};
             // Stage already projects quota before mutation. Avoid a second
             // read of entry metadata and quota for each request in the group.
-            let change=BTreeMap::from([(key.clone(),Some(entry.clone()))]);
-            match tx.stage(self.quota,&change)? {
+            match tx.stage_entry(self.quota,key,&entry)? {
                 Stage::Applied=>{},
                 Stage::QuotaRejected=>{
                     self.metrics.rejected.fetch_add(1,Ordering::Relaxed);
@@ -491,14 +492,14 @@ impl<B:Backend> Store<B> {
                     continue;
                 }
             }
-            publish.insert(key.clone(),entry);
+            if self.cache.is_some(){publish.insert(key.as_slice(),entry);}
             accepted+=1;
             results.push(true);
         }
         if accepted>0 {
             self.commit_measured(tx)?;
             // Hold every affected shard until the final value is published.
-            for (key,entry) in publish {self.publish(key,Some(entry));}
+            for (key,entry) in publish {self.publish(key.to_vec(),Some(entry));}
             self.metrics.group_commits.fetch_add(1,Ordering::Relaxed);
             self.metrics.group_writes.fetch_add(accepted,Ordering::Relaxed);
         }
@@ -785,6 +786,36 @@ mod v2_integration_tests{
         drop(store);
         let reopened=Store::open_v2(path.to_str().unwrap(),8*1024*1024,0,16*1024*1024,0,false)?;
         assert_eq!(reopened.inspect(b"small",|e,_|Ok(e.unwrap().value.len()))?,big.len());
+        Ok(())
+    }
+    #[test]
+    fn v2_borrowed_group_stage_keeps_queue_order_and_quota()->Result<()>{
+        let(_root,path)=create("borrowed-group")?;
+        let name=path.to_str().unwrap();
+        // Test disk-only and hot cache, including rejected replacement of
+        // the same key and a later successful write in the same transaction.
+        for hot in [0,1024*1024]{
+            let store=Store::open_v2(name,8*1024*1024,hot,32,0,false)?;
+            store.count_keys(&[b"a",b"b"],true)?;
+            store.apply_meta(b"a",|_,now|Ok(Change::Put(Entry{value:Bytes::from_static(b"old"),expires_ms:Some(now+60000)},())))?;
+            let writes=[(b"a".to_vec(),Bytes::from_static(b"first")),
+                        (b"a".to_vec(),Bytes::from(vec![7;64])),
+                        (b"b".to_vec(),Bytes::from_static(b"ok")),
+                        (b"a".to_vec(),Bytes::from_static(b"last"))];
+            assert_eq!(store.group_set(&writes)?,vec![true,false,true,true]);
+            assert_eq!(store.inspect(b"a",|e,_|Ok(e.map(|x|(x.value.clone(),x.expires_ms))))?,Some((Bytes::from_static(b"last"),None)));
+            assert_eq!(store.inspect(b"b",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"ok");
+            let integrity=store.db.verify()?;
+            assert_eq!(integrity.entries,2);assert_eq!(integrity.ttl_entries,0);assert_eq!(integrity.logical_bytes,24);
+            let tx=store.db.begin()?;
+            let valid=Entry{value:Bytes::from_static(b"new"),expires_ms:None};
+            assert_eq!(tx.stage_entry(32,b"a",&valid)?,Stage::Applied);
+            let invalid=Entry{value:Bytes::from_static(b"bad"),expires_ms:Some(0)};
+            assert!(tx.stage_entry(32,b"a",&invalid).is_err());
+            assert!(tx.commit().is_err());
+            assert_eq!(Backend::read(&store.db,b"a")?.unwrap().value.as_ref(),b"last");
+            assert_eq!(store.db.verify()?,integrity);
+        }
         Ok(())
     }
     #[test]

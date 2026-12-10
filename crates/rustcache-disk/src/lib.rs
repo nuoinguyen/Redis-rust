@@ -98,14 +98,17 @@ where F:FnMut(&[u8],&[u8])->Result<()> {
     Ok((last,count))
 }
 fn mutate(quota:u64, tx:&WriteTransaction, changes:&Mutations) -> Result<Stage> {
+        mutate_borrowed(quota,tx,changes.iter().map(|(k,v)|(k.as_slice(),v.as_ref())))
+    }
+fn mutate_borrowed<'a>(quota:u64,tx:&WriteTransaction,changes:impl IntoIterator<Item=(&'a [u8],Option<&'a Entry>)>+Clone)->Result<Stage>{
         let mut table=tx.open_table(TABLE)?;
         let mut index=tx.open_table(EXPIRY)?;
         let mut meta=tx.open_table(META)?;
         let before=meta.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
         let mut total=before;
         // Account for net change before mutating the database; updates are all-or-nothing.
-        for (k,new) in changes {
-            if let Some(old)=table.get(k.as_slice())? {
+        for (k,new) in changes.clone() {
+            if let Some(old)=table.get(k)? {
                 Entry::expiry(old.value())?;
                 total=total.checked_sub((k.len()+old.value().len()) as u64).ok_or_else(||anyhow!("quota underflow"))?;
             }
@@ -117,33 +120,33 @@ fn mutate(quota:u64, tx:&WriteTransaction, changes:&Mutations) -> Result<Stage> 
             // stages in a group. Avoid rewriting identical entries or unchanged
             // TTL index rows. Never skip a changed expiry or changed payload.
             let (old_expiry,unchanged,exists)={
-                let old=table.get(k.as_slice())?;
+                let old=table.get(k)?;
                 match old {
                     Some(old)=>{
                         let bytes=old.value();
                         let expiry=Entry::expiry(bytes)?;
-                        let same=new.as_ref().is_some_and(|e|e.expires_ms==expiry && e.value.as_ref()==&bytes[8..]);
+                        let same=new.is_some_and(|e|e.expires_ms==expiry && e.value.as_ref()==&bytes[8..]);
                         (expiry,same,true)
                     }
                     None=>(None,new.is_none(),false)
                 }
             };
             if unchanged {continue;}
-            let new_expiry=new.as_ref().and_then(|e|e.expires_ms);
+            let new_expiry=new.and_then(|e|e.expires_ms);
             if old_expiry!=new_expiry {
-                if let Some(ts)=old_expiry {let ik=expiry_key(ts,k);index.remove(ik.as_slice())?;}
-                if let Some(ts)=new_expiry {let ik=expiry_key(ts,k);index.insert(ik.as_slice(),0u8)?;}
+                if let Some(ts)=old_expiry {let ik=expiry_key(ts,k);index.remove(ik)?;}
+                if let Some(ts)=new_expiry {let ik=expiry_key(ts,k);index.insert(ik,0u8)?;}
             }
             if let Some(e)=new {
                 // Write the existing v1 encoding directly into redb's reserved
                 // value buffer. Every byte is initialized before the guard drops.
                 // No extra encoded Vec proportional to the value is necessary.
                 let len=u32::try_from(e.value.len().checked_add(8).ok_or_else(||anyhow!("entry length overflow"))?)?;
-                let mut reserved=table.insert_reserve(k.as_slice(),len)?;
+                let mut reserved=table.insert_reserve(k,len)?;
                 let raw:&mut [u8]=reserved.as_mut();
                 raw[..8].copy_from_slice(&e.expires_ms.unwrap_or(0).to_be_bytes());
                 raw[8..].copy_from_slice(&e.value);
-            } else if exists {table.remove(k.as_slice())?;}
+            } else if exists {table.remove(k)?;}
         }
         if total!=before {meta.insert(USED,total)?;}
         Ok(Stage::Applied)
@@ -391,6 +394,9 @@ impl Transaction for DiskTransaction {
         self.checked(||visit_eviction_window(&self.tx,cursor,limit,|k,v|visit(k,metadata(k,v)?)))
     }
     fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>{self.checked(||mutate(quota,&self.tx,changes))}
+    fn stage_entry(&self,quota:u64,key:&[u8],entry:&Entry)->Result<Stage>{
+        self.checked(||mutate_borrowed(quota,&self.tx,[(key,Some(entry))]))
+    }
     fn prune_expired(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
         self.checked(||{
         let mut changes=BTreeMap::new();let mut dirty=false;

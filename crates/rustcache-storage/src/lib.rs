@@ -66,6 +66,11 @@ pub trait Transaction:Sized {
     fn project_entry(&self,key:&[u8],entry:&Entry)->Result<Projection>;
     fn visit_window(&self,cursor:Option<&[u8]>,limit:usize,visit:impl FnMut(&[u8],EntryMeta)->Result<()>)->Result<(Option<Vec<u8>>,usize)>;
     fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>;
+    /// Single borrowed replacement. Same quota, abort and poison semantics
+    /// as stage; each call observes the current write snapshot.
+    fn stage_entry(&self,quota:u64,key:&[u8],entry:&Entry)->Result<Stage>{
+        self.stage(quota,&Mutations::from([(key.to_vec(),Some(entry.clone()))]))
+    }
     /// Stage removal of expired entries and stale expiry-index rows.
     /// Return deleted keys and whether anything changed.
     fn prune_expired(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>;
