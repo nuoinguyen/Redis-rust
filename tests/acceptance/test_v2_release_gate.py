@@ -170,6 +170,28 @@ class GateTests(unittest.TestCase):
         backup_steps([job])
         job['steps'][0]['conclusion']='skipped'
         with self.assertRaises(ValueError):backup_steps([job])
+    def test_full_scale_rejects_image_mismatch_and_cleanup_failure(self):
+        from unittest.mock import patch
+        sha='a'*40;image_id='sha256:'+'b'*64
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);raw=root/'dataset-stress-results.json';wrapper=root/'full-scale-acceptance.json'
+            result={'complete':True}
+            x={'sha':sha,'image_id':image_id,'image_revision':sha}
+            raw.write_text(json.dumps(x))
+            w={'candidate_sha':sha,'complete':True,'storage_format':'v2','image_id':image_id,
+               'dataset_sha256':sha256(raw),'dataset_evidence':result,
+               'audited_archive_sha256':'c'*64,'audited_scan_sha256':'d'*64}
+            wrapper.write_text(json.dumps(w))
+            with patch('v2_release_gate.validate_report',return_value=result):
+                self.assertEqual(full_scale(root,sha,0),w)
+                for field,value in [('image_id','sha256:'+'e'*64),('image_revision','f'*40)]:
+                    raw.write_text(json.dumps(dict(x,**{field:value})))
+                    wrapper.write_text(json.dumps(dict(w,dataset_sha256=sha256(raw))))
+                    with self.assertRaises(ValueError):full_scale(root,sha,0)
+                raw.write_text(json.dumps(x))
+                bad=dict(w);del bad['audited_archive_sha256']
+                wrapper.write_text(json.dumps(bad))
+                with self.assertRaises(KeyError):full_scale(root,sha,0)
     def test_same_audited_image_soak_binding(self):
         image={'image_id':'sha256:'+'a'*64,'image_archive_sha256':'b'*64,'scan_sha256':'c'*64}
         soak={'image_id':image['image_id'],'audited_archive_sha256':'b'*64,'audited_scan_sha256':'c'*64}

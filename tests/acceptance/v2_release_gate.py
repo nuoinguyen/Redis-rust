@@ -174,9 +174,14 @@ def full_scale(root,sha,tolerance):
     equal(w['storage_format'],'v2','wrapper format')
     require(re.fullmatch('sha256:[0-9a-f]{64}',w['image_id']) is not None,'image ID')
     equal(w['dataset_sha256'],sha256(p),'dataset hash')
-    result=validate_report(read_json(p),sha,tolerance,'v2')
+    raw=read_json(p)
+    equal(raw['image_id'],w['image_id'],'dataset image ID')
+    equal(raw['image_revision'],sha,'dataset image revision')
+    result=validate_report(raw,sha,tolerance,'v2')
     equal(w['dataset_evidence'],result,'wrapper validation')
-    return result
+    digest(w['audited_archive_sha256'],'full-scale archive digest')
+    digest(w['audited_scan_sha256'],'full-scale scan digest')
+    return w
 def policy(x,rows,sha):
     equal(x['schema'],1,'policy schema');equal(x['candidate_sha'],sha,'policy SHA')
     require(isinstance(x['policy_id'],str) and x['policy_id'].strip(),'policy ID')
@@ -254,7 +259,7 @@ def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,toler
         gate(name,[path],lambda path=path,check=check:check(load(path,sha)))
     scaled=all(g['status']=='PASS' for g in gates.values())
     soak_result=gate('soak_30min',[soak],lambda:mixed(load(soak,sha),1800))
-    gate('dataset_20gib',[full/'dataset-stress-results.json',full/'full-scale-acceptance.json'] if full else [],lambda:full_scale(full,sha,tolerance))
+    full_result=gate('dataset_20gib',[full/'dataset-stress-results.json',full/'full-scale-acceptance.json'] if full else [],lambda:full_scale(full,sha,tolerance))
     rows=gate('nvme',[nvme],lambda:hardware(read_json(nvme),sha))
     if targets is None:gates['performance_targets']={'status':'PENDING'}
     elif rows is None:gates['performance_targets']={'status':'BLOCKED'}
@@ -270,6 +275,9 @@ def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,toler
     if soak_result is not None and img is not None:
         gate('audited_soak_identity',[soak,image/'summary.json'],lambda:match_soak_image(soak_result,img))
     else:gates['audited_soak_identity']={'status':'BLOCKED'}
+    if full_result is not None and img is not None:
+        gate('audited_full_scale_identity',[full/'full-scale-acceptance.json',image/'summary.json'],lambda:match_soak_image(full_result,img))
+    else:gates['audited_full_scale_identity']={'status':'BLOCKED'}
     return {'candidate_sha':sha,'storage_format':'v2','gates':gates,'scaled_evidence_complete':scaled,
             'technical_content_complete':all(g['status']=='PASS' for g in gates.values()),
             'external_gates':dict.fromkeys(('ci_provenance','backup_enospc_ci_steps','dependency_review','v2_image_scan','manual_approval'),'PENDING'),

@@ -64,6 +64,11 @@ def run(args):
     planned=64+connections+args.page_cache_mib+args.hot_cache_mib+32*args.clients
     if planned>memory:raise ValueError(f'need at least {planned} MiB for {args.clients} active reader slots; reduce clients or increase memory')
     fmt=args.storage_format
+    image=json.loads(docker('image','inspect',args.image))[0]
+    image_id=image['Id']
+    revision=(image['Config'].get('Labels') or {}).get('org.opencontainers.image.revision')
+    if args.require_image_revision:
+        assert revision==os.environ['GITHUB_SHA'],'image candidate mismatch'
     cid=docker('create','--memory',f'{memory}m','--memory-swap',f'{memory}m','--cpus','2',
         '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
         '-p','127.0.0.1::6380','-e','RUSTCACHE_PASSWORD=test-only',
@@ -73,9 +78,9 @@ def run(args):
         '-e',f'RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB={32*args.clients}','-e',f'RUSTCACHE_MEMORY_BUDGET_MB={memory}',
         '-e',f'RUSTCACHE_MAX_WORK={connections}','-e',f'RUSTCACHE_LOGICAL_QUOTA_MB={dataset+64}',
         '-e','RUSTCACHE_DISK_EVICTION=noeviction','-e','RUSTCACHE_GROUP_COMMIT_US=0',
-        '-e','RUSTCACHE_CLEANUP_MS=60000',args.image)
+        '-e','RUSTCACHE_CLEANUP_MS=60000',image_id)
     report={'scope':'dataset exceeds configured cgroup memory; not NVMe performance acceptance',
-            'sha':os.getenv('GITHUB_SHA','local'),'storage_format':fmt,'dataset_mib':dataset,'memory_mib':memory,
+            'sha':os.getenv('GITHUB_SHA','local'),'storage_format':fmt,'image_id':image_id,'image_revision':revision,'dataset_mib':dataset,'memory_mib':memory,
             'clients':args.clients,'planned_memory_mib':planned,'complete':False,'peak_overshoot_tolerance_bytes':tolerance,
             'payload_pattern':args.payload_pattern,'page_cache_mib':args.page_cache_mib,'hot_cache_mib':args.hot_cache_mib,
             'acknowledged_records':0,'verified_records':0,'write_checkpoints':[],'read_checkpoints':[]}
@@ -119,7 +124,7 @@ def run(args):
                 '--memory',f'{memory}m','--memory-swap',f'{memory}m','--cpus','2',
                 '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
                 '--volumes-from',cid,'-e',f'RUSTCACHE_STORAGE_FORMAT={fmt}','-e',f'RUSTCACHE_PAGE_CACHE_MB={args.page_cache_mib}',
-                args.image,'--check'],capture_output=True,text=True,timeout=600)
+                image_id,'--check'],capture_output=True,text=True,timeout=600)
             report['offline_check']={'exit_code':result.returncode,'stdout':result.stdout.strip(),
                                      'stderr':result.stderr.strip()}
             save()
@@ -146,13 +151,14 @@ def run(args):
                     '--memory',f'{memory}m','--memory-swap',f'{memory}m','--cpus','2',
                     '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
                     '--volumes-from',cid,'-e','RUSTCACHE_STORAGE_FORMAT=v2',
-                    '-e',f'RUSTCACHE_PAGE_CACHE_MB={args.page_cache_mib}',args.image,'--init-v2'],
+                    '-e',f'RUSTCACHE_PAGE_CACHE_MB={args.page_cache_mib}',image_id,'--init-v2'],
                     capture_output=True,text=True,timeout=120)
                 report['initialization']={'exit_code':init.returncode,'stdout':init.stdout.strip(),'stderr':init.stderr.strip()};save()
                 init.check_returncode()
             finally:
                 subprocess.run(['docker','rm','-f',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
         docker('start',cid)
+        assert inspect(cid)['Image']==image_id,'unexpected running image'
         port=wait_ready(cid)
         host=inspect(cid)['HostConfig']
         assert host['Memory']==memory*MIB and host['MemorySwap']==memory*MIB
@@ -202,6 +208,7 @@ def run(args):
         check_accounting(report['before_restart'],memory*MIB,tolerance)
         stop()
         docker('start',cid);port=wait_ready(cid)
+        assert inspect(cid)['Image']==image_id,'unexpected restarted image'
         with connect(port) as c:verify_before=verify_budget(c)
         report['restart_initial']=accounting(cid);save()
         check_accounting(report['restart_initial'],memory*MIB,tolerance)
@@ -239,16 +246,21 @@ def run(args):
         check_accounting(report['after_restart'],memory*MIB,tolerance)
         stop()
         offline_verify()
-        report['complete']=True;save()
-        print(json.dumps(report,indent=2))
+        report['complete']=True
     except Exception as e:
-        report['error']=str(e);save();raise
+        report['complete']=False;report['error']=str(e);raise
     finally:
-        subprocess.run(['docker','rm','-f','-v',cid],check=True,timeout=90)
+        try:
+            subprocess.run(['docker','rm','-f','-v',cid],check=True,timeout=90)
+        except Exception as e:
+            report['complete']=False;report['cleanup_error']=str(e);raise
+        finally:save()
+    print(json.dumps(report,indent=2))
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--image',default='rustcache:ci')
+    p.add_argument('--require-image-revision',action='store_true')
     p.add_argument('--storage-format',choices=('v1','v2'),default='v1')
     p.add_argument('--dataset-mib',type=int,default=320)
     p.add_argument('--memory-mib',type=int,default=256)

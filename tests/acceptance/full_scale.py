@@ -25,7 +25,7 @@ def validate_report(x,sha,tolerance,storage_format='v1'):
                 'acknowledged_records':DATASET,'verified_records':DATASET,
                 'peak_overshoot_tolerance_bytes':tolerance,'required_free_bytes':FLOOR}.items():
         equal(x[k],v,k)
-    require('error' not in x,'dataset reports an error')
+    require(not any(k in x for k in ('error','cleanup_error','cleanup_errors')),'dataset reports an error')
     if storage_format=='v2':
         equal(x['initialization']['exit_code'],0,'V2 initialization')
         accounting(x['restart_initial'],MEMORY*MIB,tolerance)
@@ -73,6 +73,8 @@ def optional(args):
 def run(args):
     sha=args.sha
     storage_format=args.storage_format
+    audit=args.audited_image
+    require(audit is None or storage_format=='v2','audited image requires V2')
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
     require(0<=args.peak_tolerance_mib<=4,'invalid explicit peak tolerance')
     repo=args.repo.resolve()
@@ -104,27 +106,45 @@ def run(args):
             worktree=True
             equal(command(['git','rev-parse','HEAD'],cwd=checkout),sha,'worktree SHA')
             require(not command(['git','status','--porcelain'],cwd=checkout),'dirty candidate worktree')
-            # Build exact checkout; unique tag prevents accidental reuse of
-            # a local image with a mutable shared tag. Use ID for all test runs.
-            with (output/'build.log').open('w') as log:
-                subprocess.run(['docker','build','-f',('deploy/Dockerfile.v2' if storage_format=='v2' else 'deploy/Dockerfile'),'--label',
-                    'org.opencontainers.image.revision='+sha,'-t',tag,'.'],cwd=checkout,
-                    stdout=log,stderr=subprocess.STDOUT,check=True,timeout=1800)
-            built=True
-            image=json.loads(command(['docker','image','inspect',tag]))[0]
+            if audit is not None:
+                # Import lazily: v2_release_gate imports validate_report.
+                import image_audit as trivy
+                from v2_release_gate import image_security
+                summary=image_security(audit,sha)
+                archive=trivy.verify_retained_archive(audit,summary)
+                subprocess.run(['docker','load','-i',str(archive)],check=True,timeout=600)
+                image=json.loads(command(['docker','image','inspect',summary['image_id']]))[0]
+                equal(image['Id'],summary['image_id'],'audited image ID')
+                equal(image['RootFS']['Layers'],summary['archive_identity']['diff_ids'],'audited image layers')
+                report.update(audited_archive_sha256=summary['image_archive_sha256'],audited_scan_sha256=summary['scan_sha256'])
+            else:
+                # Legacy standalone build; V2 production gate additionally
+                # requires exact audited image identity.
+                with (output/'build.log').open('w') as log:
+                    subprocess.run(['docker','build','-f',('deploy/Dockerfile.v2' if storage_format=='v2' else 'deploy/Dockerfile'),'--label',
+                        'org.opencontainers.image.revision='+sha,'-t',tag,'.'],cwd=checkout,
+                        stdout=log,stderr=subprocess.STDOUT,check=True,timeout=1800)
+                built=True
+                image=json.loads(command(['docker','image','inspect',tag]))[0]
             equal(image['Config']['Labels']['org.opencontainers.image.revision'],sha,'image revision label')
             report['image_id']=image['Id'];save()
             raw=output/'dataset-stress-results.json'
             env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
             env['GITHUB_SHA']=sha
             with (output/'dataset.log').open('w') as log:
-                subprocess.run(['python3','tests/dataset_stress.py','--image',image['Id'],
-                    '--storage-format',storage_format,'--dataset-mib',str(DATASET),'--memory-mib',str(MEMORY),'--clients',str(CLIENTS),
+                # Old V1 candidate runners need not support newer flags.
+                flags=['--storage-format','v2','--require-image-revision'] if storage_format=='v2' else []
+                subprocess.run(['python3','tests/dataset_stress.py','--image',image['Id'],*flags,
+                    '--dataset-mib',str(DATASET),'--memory-mib',str(MEMORY),'--clients',str(CLIENTS),
                     '--payload-pattern','shake256','--page-cache-mib',str(PAGE),'--hot-cache-mib',str(HOT),
                     '--max-peak-overshoot-mib',str(args.peak_tolerance_mib),'--output',str(raw)],
                     cwd=checkout,env=env,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=14400)
             data=raw.read_bytes()
-            report['dataset_evidence']=validate_report(json.loads(data),sha,args.peak_tolerance_mib*MIB,storage_format)
+            dataset=json.loads(data)
+            if storage_format=='v2':
+                equal(dataset['image_id'],image['Id'],'dataset image ID')
+                equal(dataset['image_revision'],sha,'dataset image revision')
+            report['dataset_evidence']=validate_report(dataset,sha,args.peak_tolerance_mib*MIB,storage_format)
             report['dataset_sha256']=hashlib.sha256(data).hexdigest()
             report['complete']=True
         except Exception as exc:
@@ -146,6 +166,7 @@ if __name__=='__main__':
     p.add_argument('--repo',type=pathlib.Path,default=pathlib.Path('.'))
     p.add_argument('--sha',required=True)
     p.add_argument('--storage-format',choices=('v1','v2'),default='v1')
+    p.add_argument('--audited-image',type=pathlib.Path,help='V2 security artifact directory containing retained archive')
     p.add_argument('--output',required=True,type=pathlib.Path,help='new evidence directory, must not exist')
     p.add_argument('--peak-tolerance-mib',type=int,default=0,help='explicit 0–4 MiB transient tolerance')
     raise SystemExit(run(p.parse_args()))
