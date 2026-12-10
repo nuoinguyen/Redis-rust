@@ -130,3 +130,7 @@ Use either `RUSTCACHE_PASSWORD` or `RUSTCACHE_PASSWORD_FILE` (regular file, 1–
 ## BB22 memory-efficient storage writes
 
 Changed values are encoded directly in redb's reserved value buffer without an intermediate encoded Vec. Existing v1 disk bytes and durability unchanged. Optional `RUSTCACHE_L1_MAX_ENTRY_KB` limits a single weighted cache entry; zero preserves existing behavior. Large values remain disk-backed. See docs/BIG-BATCH-22.md.
+
+## BB23 read-fill cache policy
+
+`RUSTCACHE_L1_WRITE_POLICY=read-fill` avoids L1 allocation for new blind writes; existing resident keys still update after commit, and reads can promote. `write-allocate` remains the default. A new changed-value hot/cold and pipeline matrix measures both policies without treating repeated identical SETs as changed-write throughput. See docs/BIG-BATCH-23.md.

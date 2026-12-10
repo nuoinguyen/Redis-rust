@@ -66,6 +66,17 @@ jobs:
           name: mixed-stress-evidence
           path: mixed-stress-results.json
           if-no-files-found: ignore
+      - name: Changed-value hot cold and pipeline workload matrix
+        timeout-minutes: 5
+        env:
+          RUSTCACHE_BIN: target/release/rustcache
+        run: python3 tests/workload_matrix.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: workload-matrix-evidence
+          path: workload-matrix-results.json
+          if-no-files-found: ignore
       - name: Comparative durable workload baseline
         env:
           RUSTCACHE_BIN: target/release/rustcache

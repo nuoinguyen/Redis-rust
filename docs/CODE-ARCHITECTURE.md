@@ -157,3 +157,7 @@ Loader distinguishes missing from malformed environment values and rejects inval
 ## BB22 storage encoding and cache admission
 
 Disk writes header and payload directly to redb insert_reserve's mutable value guard, initializing all bytes and dropping guard before further mutations. Existing v1 encoding, transaction failure latch and durability unchanged. No extra encoded value Vec in write path; redb internally still allocates pages. Hybrid optionally caps individual L1 entry weight (key + value + 128 bytes); replacements bypassing admission invalidate stale L1 under the same shard lock. Disk authoritative. Default cap equals L1 capacity; no live resize or measured RSS claim.
+
+## BB23 L1 write admission policy
+
+RUSTCACHE_L1_WRITE_POLICY defaults to write-allocate. read-fill suppresses allocation on new blind writes, but updates already-resident keys after durable commit under shard locks. Reads may promote, and read-dependent commands can promote while inspecting prior values. Pressure/size/expiry restrictions still take precedence; rejected replacement invalidates prior cache state. No schema/durability changes. l1_write_allocate is a policy gauge, l1_admission_skips includes skipped writes.

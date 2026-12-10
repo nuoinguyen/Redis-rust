@@ -28,10 +28,11 @@ async fn main() -> Result<()> {
         [flag] if flag=="--storage-stats"=>return rustcache_disk::storage_stats(&path),
         _=>bail!("usage: rustcache [--check | --compact | --storage-stats]"),
     }
-    let rustcache_config::Settings{addr,path,page,hot,cache_entry_limit,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures}=loader.settings()?;
+    let rustcache_config::Settings{addr,path,page,hot,cache_entry_limit,cache_write_allocate,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures}=loader.settings()?;
     let mut storage=Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?;
     storage.configure_disk_reserve(disk_reserve_bytes)?;
     storage.configure_cache_entry_limit(cache_entry_limit);
+    storage.configure_cache_write_allocate(cache_write_allocate);
     if lfu {storage.frequency=Some(Frequency::new());}
     storage.pressure=Pressure::new(source,high,low)?;
     storage.sample_pressure().context("initial memory sample")?;

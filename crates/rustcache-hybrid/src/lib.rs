@@ -14,6 +14,7 @@ pub struct Store {
     cache: Option<HotCache>,
     cache_capacity:u64,
     cache_entry_limit:u64,
+    cache_write_allocate:bool,
     locks: Vec<Mutex<()>>,
     hasher: RandomState,
     quota: u64,
@@ -32,7 +33,7 @@ impl Store {
     pub fn open(path: &str, page_cache: usize, hot_cache: u64, quota: u64, physical_high_water: u64, eviction: bool) -> Result<Self> {
         let db=Disk::open(path,page_cache)?;
         let cache=rustcache_memory::hot_cache(hot_cache);
-        Ok(Self { db, cache, cache_capacity:hot_cache, cache_entry_limit:hot_cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
+        Ok(Self { db, cache, cache_capacity:hot_cache, cache_entry_limit:hot_cache, cache_write_allocate:true, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
     }
     /// Enable a best-effort filesystem headroom guard. On unsupported
     /// platforms or invalid paths, fail startup rather than silently bypass it.
@@ -135,6 +136,11 @@ impl Store {
     pub fn configure_cache_entry_limit(&mut self,bytes:u64){
         self.cache_entry_limit=if bytes==0{self.cache_capacity}else{bytes.min(self.cache_capacity)};
     }
+    /// Configure before sharing Store. In read-fill mode new blind writes
+    /// do not allocate L1; already-cached keys still publish after commit.
+    pub fn configure_cache_write_allocate(&mut self,enabled:bool){
+        self.cache_write_allocate=enabled;
+    }
     fn admit_cache(&self,key:&[u8],entry:&Entry)->bool {
         !self.pressure.under_pressure() && entry.live(now_ms()) &&
             (key.len().saturating_add(entry.value.len()).saturating_add(128) as u64)<=self.cache_entry_limit
@@ -150,7 +156,7 @@ impl Store {
     fn publish(&self,key:Vec<u8>,entry:Option<Entry>) {
         if let Some(cache)=&self.cache {
             match entry {
-                Some(e) if self.admit_cache(&key,&e)=>cache.insert(key,Arc::new(e)),
+                Some(e) if self.admit_cache(&key,&e) && (self.cache_write_allocate || cache.contains_key(&key))=>cache.insert(key,Arc::new(e)),
                 Some(_)=>{cache.invalidate(&key);self.metrics.l1_admission_skips.fetch_add(1,Ordering::Relaxed);}
                 None=>cache.invalidate(&key)
             }
@@ -421,7 +427,7 @@ impl Store {
             ("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),
             ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
             ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("auth_failures","counter","_total"),("auth_limit_disconnects","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
-            ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_entry_limit_bytes","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
+            ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_entry_limit_bytes","gauge",""),("l1_write_allocate","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
             ("l1_hits","counter","_total"),("l1_misses","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
             ("evicted_keys","counter","_total"),("physical_rejections","counter","_total"),
@@ -452,7 +458,7 @@ impl Store {
         let sample=rustcache_disk::space(&self.path).ok();
         output.push_str(&format!("disk_reserve_bytes:{}\r\ndisk_space_valid:{}\r\ndisk_available_bytes:{}\r\ndisk_total_bytes:{}\r\n",self.disk_reserve_bytes,sample.is_some() as u8,sample.map_or(0,|s|s.available_bytes),sample.map_or(0,|s|s.total_bytes)));
         output.push_str(&self.pressure.info());
-        output.push_str(&format!("l1_capacity_bytes:{}\r\nl1_entry_limit_bytes:{}\r\n",self.cache_capacity,self.cache_entry_limit));
+        output.push_str(&format!("l1_capacity_bytes:{}\r\nl1_entry_limit_bytes:{}\r\nl1_write_allocate:{}\r\n",self.cache_capacity,self.cache_entry_limit,self.cache_write_allocate as u8));
         output.push_str(&format!("lfu_tracking_bytes:{}\r\n",self.frequency.as_ref().map_or(0,Frequency::tracking_bytes)));
         for (name,counter) in [
             ("active_request_slots",&self.metrics.active_request_slots),("active_request_peak",&self.metrics.active_request_peak),("request_slot_limit",&self.metrics.request_slot_limit),("request_admission_rejections",&self.metrics.request_admission_rejections),("response_timeouts",&self.metrics.response_timeouts),("auth_failures",&self.metrics.auth_failures),("auth_limit_disconnects",&self.metrics.auth_limit_disconnects),("planned_memory_mb",&self.metrics.planned_memory_mb),("memory_budget_mb",&self.metrics.memory_budget_mb),
@@ -489,6 +495,30 @@ mod integrity_tests {
             assert_eq!(store.db.verify()?.logical_bytes,0);
             store.configure_disk_reserve(0)?;
             store.mset(&[b"key".as_slice(),b"new".as_slice()])?;
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn read_fill_admission_preserves_hot_replacements_and_group_order()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-read-fill-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024*1024,4*1024*1024,0,false)?;
+            store.configure_cache_write_allocate(false);
+            store.mset(&[b"hot".as_slice(),b"first".as_slice(),b"cold".as_slice(),b"first".as_slice()])?;
+            let cache=store.cache.as_ref().unwrap();
+            assert!(cache.get(b"hot".as_slice()).is_none());
+            assert!(cache.get(b"cold".as_slice()).is_none());
+            assert_eq!(store.inspect(b"hot",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"first");
+            assert!(cache.get(b"hot".as_slice()).is_some());
+            let writes=[(b"hot".to_vec(),Bytes::from_static(b"second")),(b"cold".to_vec(),Bytes::from_static(b"second")),(b"hot".to_vec(),Bytes::from_static(b"last"))];
+            assert_eq!(store.group_set(&writes)?,vec![true,true,true]);
+            assert_eq!(cache.get(b"hot".as_slice()).unwrap().value.as_ref(),b"last");
+            assert!(cache.get(b"cold".as_slice()).is_none());
+            assert_eq!(store.inspect(b"cold",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"second");
+            assert_eq!(store.count_keys(&[b"hot"],true)?,1);
+            assert!(cache.get(b"hot".as_slice()).is_none());
+            assert_eq!(store.db.verify()?.entries,1);
             Ok(())
         })();
         let _=std::fs::remove_file(path);result

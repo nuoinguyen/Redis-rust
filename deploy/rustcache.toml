@@ -28,3 +28,6 @@ RUSTCACHE_AUTH_MAX_FAILURES = 5
 
 # Optional max weighted entry size; zero uses full L1 capacity.
 RUSTCACHE_L1_MAX_ENTRY_KB = 0
+
+# write-allocate (default) or read-fill (avoid new L1 entries on blind writes).
+RUSTCACHE_L1_WRITE_POLICY = "write-allocate"

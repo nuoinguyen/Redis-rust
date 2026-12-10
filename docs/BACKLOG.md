@@ -138,3 +138,7 @@ BB21 soak trigger: path-filtered develop push to soak.yml starts a separate 30-m
 Direct reserved redb encoding avoids a full intermediate encoded Vec on changed puts. V1 bytes, quota, TTL and commit semantics unchanged. Optional L1 per-entry weighted size cap avoids large-value cache pollution; zero preserves prior admission. Unit tests verify exact encoding/reopen and stale-cache invalidation. Allocation amplification not claimed reduced. Soak run 48509570626 observed in progress on c9c7b61; full-scale and NVMe remain open.
 
 BB22 follow-up: dataset test now enforces actual application memory plan, samples memory every 256 writes, records acknowledged progress and optional cgroup device I/O counters. Scaled CI must rerun; 20 GiB/NVMe gates still NOT_RUN.
+
+## BB23 increment
+
+Optional read-fill L1 write policy (new blind writes bypass L1, hot replacements stay coherent), INFO/Prometheus policy gauge and group regression. New changed-value uniform/hot80, pipeline 1/16 matrix with per-worker independent keys, exact ordered reply and final value verification, telemetry and latency classes. BB22 full CI 48510335299 passed; soak still running at observation. Hardware gates remain open.
