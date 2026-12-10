@@ -7,7 +7,7 @@ pub use rustcache_disk::Disk;
 use rustcache_memory::{Frequency,Pressure,HotCache};
 use rustcache_expiration::now_ms;
 use rustcache_metrics::Metrics;
-use std::{collections::{BTreeMap,BinaryHeap,hash_map::RandomState},hash::{Hash,Hasher},sync::{Arc,Mutex,MutexGuard,atomic::{AtomicBool,Ordering}},time::Instant};
+use std::{collections::{BTreeMap,BinaryHeap,hash_map::RandomState},hash::{Hash,Hasher},sync::{Arc,Mutex,MutexGuard,RwLock,atomic::{AtomicBool,Ordering}},time::Instant};
 const SHARDS:usize=64;
 const MAX_RESPONSE:usize=8*1024*1024;
 pub struct Store<B:Backend=Disk> {
@@ -16,6 +16,8 @@ pub struct Store<B:Backend=Disk> {
     storage_chunk_bytes:usize,
     page_cache_bytes:usize,
     cache: Option<HotCache>,
+    // Shared admission, exclusive pressure sweep. Never acquired before a shard or writer gate.
+    cache_admission: RwLock<()>,
     cache_capacity:u64,
     cache_entry_limit:u64,
     cache_write_allocate:bool,
@@ -51,7 +53,7 @@ impl Store<rustcache_disk::experimental_v2::ExperimentalDisk> {
 impl<B:Backend> Store<B> {
     fn from_backend(db:B,storage_format:u8,storage_chunk_bytes:usize,path:&str,page_cache:usize,hot_cache:u64,quota:u64,physical_high_water:u64,eviction:bool)->Result<Self>{
         let cache=rustcache_memory::hot_cache(hot_cache);
-        Ok(Self { db, storage_format, storage_chunk_bytes, page_cache_bytes:page_cache, cache, cache_capacity:hot_cache, cache_entry_limit:hot_cache, cache_write_allocate:true, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
+        Ok(Self { db, storage_format, storage_chunk_bytes, page_cache_bytes:page_cache, cache, cache_admission:RwLock::new(()), cache_capacity:hot_cache, cache_entry_limit:hot_cache, cache_write_allocate:true, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
     }
     /// Enable a best-effort filesystem headroom guard. On unsupported
     /// platforms or invalid paths, fail startup rather than silently bypass it.
@@ -134,11 +136,19 @@ impl<B:Backend> Store<B> {
         // A failed commit may be ambiguous. Do not serve potentially stale L1
         // data or accept new storage operations until an operator restarts.
         self.uncertain.store(true,Ordering::Release);
-        if let Some(cache)=&self.cache {cache.invalidate_all();}
+        if let Some(cache)=&self.cache {
+            // No protected payload lives in this coordination lock; recover
+            // a poisoned guard solely to finish invalidation.
+            let _gate=self.cache_admission.write().unwrap_or_else(|e|e.into_inner());
+            cache.invalidate_all();
+            cache.run_pending_tasks();
+        }
     }
     /// Sample pressure and discard expendable L1 state. Disk remains authoritative.
-    /// Repeated sweeps while blocked also catch inserts racing a sample.
+    /// Serialize the pressure transition and sweep with L1 publication.
+    /// A pre-transition insert is swept; a post-transition insert is refused.
     pub fn sample_pressure(&self)->Result<()> {
+        let _gate=self.cache_admission.write().unwrap_or_else(|e|e.into_inner());
         let result=self.pressure.sample();
         if self.pressure.under_pressure() {
             if let Some(cache)=&self.cache {
@@ -160,11 +170,12 @@ impl<B:Backend> Store<B> {
         self.cache_write_allocate=enabled;
     }
     fn admit_cache(&self,key:&[u8],entry:&Entry)->bool {
-        !self.pressure.under_pressure() && entry.live(now_ms()) &&
+        !self.uncertain.load(Ordering::Acquire) && !self.pressure.under_pressure() && entry.live(now_ms()) &&
             (key.len().saturating_add(entry.value.len()).saturating_add(128) as u64)<=self.cache_entry_limit
     }
     fn promote(&self,key:&[u8],entry:&Arc<Entry>) {
         if let Some(cache)=&self.cache {
+            let _gate=self.cache_admission.read().unwrap_or_else(|e|e.into_inner());
             if self.admit_cache(key,entry) {cache.insert(key.to_vec(),entry.clone());}
             else {self.metrics.l1_admission_skips.fetch_add(1,Ordering::Relaxed);}
         }
@@ -173,6 +184,7 @@ impl<B:Backend> Store<B> {
     // A skipped replacement must invalidate the previous cached value.
     fn publish(&self,key:Vec<u8>,entry:Option<Entry>) {
         if let Some(cache)=&self.cache {
+            let _gate=self.cache_admission.read().unwrap_or_else(|e|e.into_inner());
             match entry {
                 Some(e) if self.admit_cache(&key,&e) && (self.cache_write_allocate || cache.contains_key(&key))=>cache.insert(key,Arc::new(e)),
                 Some(_)=>{cache.invalidate(&key);self.metrics.l1_admission_skips.fetch_add(1,Ordering::Relaxed);}
@@ -608,6 +620,72 @@ mod v2_integration_tests{
         let path=root.0.join("data.redb");
         drop(ExperimentalDisk::create(&path,8*1024*1024,60*1024)?);
         Ok((root,path))
+    }
+    #[test]
+    fn v2_pressure_transition_serializes_cache_publication()->Result<()>{
+        let(root,path)=create("pressure-race")?;
+        let sample=root.0.join("memory.current");
+        std::fs::write(&sample,"1")?;
+        let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
+        store.pressure=Pressure::new(Some(sample.clone()),100,80)?;
+        store.sample_pressure()?;
+        store.mset(&[b"key".as_slice(),b"old".as_slice()])?;
+        // Model an admission that has already acquired its shared gate.
+        // The sampler cannot finish its transition while that gate is held.
+        std::fs::write(&sample,"101")?;
+        std::thread::scope(|scope|->Result<()>{
+            let held=store.cache_admission.read().unwrap();
+            let (started_tx,started_rx)=std::sync::mpsc::channel();
+            let (done_tx,done_rx)=std::sync::mpsc::channel();
+            let shared=&store;
+            let sampler=scope.spawn(move||->Result<()>{
+                started_tx.send(())?;
+                let result=shared.sample_pressure();
+                done_tx.send(())?;
+                result
+            });
+            started_rx.recv_timeout(std::time::Duration::from_secs(2))?;
+            assert!(done_rx.recv_timeout(std::time::Duration::from_millis(30)).is_err());
+            drop(held);
+            done_rx.recv_timeout(std::time::Duration::from_secs(2))?;
+            sampler.join().unwrap()?;
+            Ok(())
+        })?;
+        assert!(store.pressure.under_pressure());
+        let cache=store.cache.as_ref().unwrap();
+        assert!(!cache.contains_key(b"key".as_slice()));
+        // All writes remain durable and readable; no new L1 population
+        // while blocked, including readers and writers on different shards.
+        std::thread::scope(|scope|->Result<()>{
+            let jobs:Vec<_>=(0..4).map(|worker|{
+                let s=&store;
+                scope.spawn(move||->Result<()>{
+                    let key=format!("worker:{worker}");
+                    for i in 0..16{
+                        let value=i.to_string();
+                        s.mset(&[key.as_bytes(),value.as_bytes()])?;
+                        assert_eq!(s.inspect(key.as_bytes(),|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),value.as_bytes());
+                    }
+                    Ok(())
+                })
+            }).collect();
+            for job in jobs{job.join().unwrap()?;}
+            Ok(())
+        })?;
+        for worker in 0..4{assert!(!cache.contains_key(format!("worker:{worker}").as_bytes()));}
+        std::fs::write(&sample,"80")?;store.sample_pressure()?;
+        store.inspect(b"key",|_,_|Ok(()))?;
+        assert!(cache.contains_key(b"key".as_slice()));
+        store.fail_commit();
+        // A previously admitted cold reader must not repopulate L1 once
+        // the uncertain-commit latch is set.
+        let entry=Arc::new(Entry{value:Bytes::from_static(b"late"),expires_ms:None});
+        store.promote(b"late",&entry);
+        assert!(!cache.contains_key(b"late".as_slice()));
+        assert!(!cache.contains_key(b"key".as_slice()));
+        assert!(store.inspect(b"key",|_,_|Ok(())).is_err());
+        assert_eq!(store.db.verify()?.entries,5);
+        Ok(())
     }
     #[test]
     fn v2_l1_pressure_and_response_budget()->Result<()>{
