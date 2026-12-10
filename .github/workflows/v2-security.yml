@@ -1,0 +1,61 @@
+name: Experimental V2 exact-SHA security
+on:
+  workflow_dispatch:
+  push:
+    branches: ['acceptance/full-scale-bb30']
+    paths:
+      - '.github/workflows/v2-security.yml'
+      - 'tests/acceptance/image_audit.py'
+      - 'tests/acceptance/dependency_audit.py'
+      - 'tests/acceptance/hardened_runtime.py'
+      - 'deploy/Dockerfile.v2'
+      - 'deploy/docker-compose.hardened.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+permissions:
+  contents: read
+jobs:
+  rustsec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned RustSec scanner
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit exact candidate lockfile
+        run: python3 tests/acceptance/dependency_audit.py --candidate . --sha "$GITHUB_SHA" --output "$RUNNER_TEMP/v2-rustsec"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-rustsec-evidence
+          path: ${{ runner.temp }}/v2-rustsec/
+          if-no-files-found: error
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download pinned scanner release
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/rc-trivy"
+          cd "$RUNNER_TEMP/rc-trivy"
+          curl --fail --show-error --location --retry 3 -o scanner.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz
+          printf '%s  %s\n' bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf scanner.tar.gz | sha256sum --check -
+          tar -xzf scanner.tar.gz trivy
+      - name: Build, harden and scan actual V2 candidate
+        run: python3 tests/acceptance/image_audit.py --candidate . --sha "$GITHUB_SHA" --storage-format v2 --scanner "$RUNNER_TEMP/rc-trivy/trivy" --output "$RUNNER_TEMP/v2-image-audit"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-image-audit-evidence
+          path: ${{ runner.temp }}/v2-image-audit/
+          if-no-files-found: error

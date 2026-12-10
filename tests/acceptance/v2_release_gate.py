@@ -1,5 +1,7 @@
 """Independent experimental V2 content gate. Never grants release authority."""
-import argparse, hashlib, json, math, pathlib, random, re
+import argparse, datetime, hashlib, json, math, pathlib, random, re
+import dependency_audit as rustsec
+import image_audit as trivy
 from evidence import require,equal,latency,accounting,matrix,validate_dataset,validate_ack,validate_mixed,MIB
 from release_gate import digest,validate_nvme,expected_counts,read_json,sha256,CLIENTS,KEYS,SIZE,OPS
 from storage_evidence import integer,number,ratio
@@ -131,7 +133,43 @@ def policy(x,rows,sha):
         alloc=number(target['max_allocated_to_payload_ratio'],'maximum allocation')
         require(min(low,high,alloc)>0,'positive targets')
         require(row['ops_per_sec']>=low and row['latency']['p99_ms']<=high and row['allocated_to_payload_ratio']<=alloc,'performance or allocation target failed')
-def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,tolerance=0):
+def dependency_security(root,sha):
+    x=load(root/'summary.json',sha,'candidate_sha')
+    digest(x['lock_sha256'],'lock digest')
+    rustsec.validate_version(x['scanner_version'])
+    require(re.fullmatch('[0-9a-f]{40}',x['advisory_db_revision']) is not None,'RustSec DB revision')
+    integer(x['audit_unix_seconds'],'audit time',1)
+    equal(x['audit_sha256'],sha256(root/'audit.json'),'raw RustSec report hash')
+    result=rustsec.validate(read_json(root/'audit.json'),x['scanner_exit'])
+    for k,v in result.items():equal(x[k],v,k)
+    return x
+
+def image_security(root,sha):
+    x=load(root/'summary.json',sha,'candidate_sha')
+    equal(x['storage_format'],'v2','image audit format')
+    equal(x['runtime_variant'],'original','candidate recipe variant')
+    equal(x['scanner_version'],trivy.VERSION,'scanner version')
+    for k in ('lock_sha256','dockerfile_sha256','scanner_sha256','database_sha256','image_archive_sha256'):
+        digest(x[k],k)
+    equal(x['dockerfile_sha256'],sha256(root/'Dockerfile.effective'),'effective recipe')
+    equal(x['effective_dockerfile_sha256'],x['dockerfile_sha256'],'original recipe digest')
+    require(re.fullmatch('sha256:[0-9a-f]{64}',x['image_id']) is not None,'image identity')
+    archive=x['archive_identity']
+    for value in [archive['config_id'],*archive['diff_ids']]:
+        require(re.fullmatch('sha256:[0-9a-f]{64}',value) is not None,'archive digest')
+    require(bool(archive['diff_ids']),'missing layers')
+    checked=datetime.datetime.fromisoformat(x['database_checked_at'])
+    require(checked.tzinfo is not None,'DB check timezone')
+    ratio(x['database_age_seconds']+300,trivy.validate_db(x['database'],checked)+300,'DB age')
+    equal(x['runtime_regression_sha256'],sha256(root/'hardened-runtime-results.json'),'runtime evidence hash')
+    runtime=load(root/'hardened-runtime-results.json',sha)
+    hardened(runtime);equal(runtime['image_id'],x['image_id'],'runtime scanned image')
+    equal(x['scan_sha256'],sha256(root/'scan.json'),'raw image report hash')
+    result=trivy.validate_scan(read_json(root/'scan.json'),x['image_id'],archive)
+    for k,v in result.items():equal(x[k],v,k)
+    return x
+
+def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,tolerance=0,dependency=None,image=None):
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA')
     require(type(tolerance) is int and 0<=tolerance<=4*MIB and tolerance%MIB==0,'invalid tolerance')
     gates={}
@@ -142,7 +180,7 @@ def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,toler
             result=check()
             gates[name]={'status':'PASS','sha256':{str(p):sha256(p) for p in paths}}
             return result
-        except (OSError,ValueError,TypeError,KeyError,IndexError,OverflowError,StopIteration,AttributeError) as exc:
+        except (OSError,ValueError,TypeError,KeyError,IndexError,OverflowError,StopIteration,AttributeError,AssertionError) as exc:
             gates[name]={'status':'FAIL','error':str(exc)};return None
     for name,filename,check in [('runtime','v2-runtime-results.json',runtime),
                                 ('hardened_runtime','v2-hardened-runtime-results.json',hardened),
@@ -158,6 +196,14 @@ def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,toler
     if targets is None:gates['performance_targets']={'status':'PENDING'}
     elif rows is None:gates['performance_targets']={'status':'BLOCKED'}
     else:gate('performance_targets',[targets],lambda:policy(read_json(targets),rows,sha))
+    dep=gate('rustsec_content',[dependency/'summary.json',dependency/'audit.json'] if dependency else [],lambda:dependency_security(dependency,sha))
+    img=gate('image_scan_content',[image/'summary.json',image/'scan.json',image/'Dockerfile.effective',image/'hardened-runtime-results.json'] if image else [],lambda:image_security(image,sha))
+    for name,result in [('rustsec_content',dep),('image_scan_content',img)]:
+        if result is not None and result['status']!='PASS':
+            gates[name]['status']='REVIEW_REQUIRED'
+    if dep is not None and img is not None:
+        gates['audit_lock_consistency']={'status':'PASS' if dep['lock_sha256']==img['lock_sha256'] else 'FAIL'}
+    else:gates['audit_lock_consistency']={'status':'BLOCKED'}
     return {'candidate_sha':sha,'storage_format':'v2','gates':gates,'scaled_evidence_complete':scaled,
             'technical_content_complete':all(g['status']=='PASS' for g in gates.values()),
             'external_gates':dict.fromkeys(('ci_provenance','backup_enospc_ci_steps','dependency_review','v2_image_scan','manual_approval'),'PENDING'),
@@ -165,10 +211,10 @@ def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,toler
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--sha',required=True);p.add_argument('--development',required=True,type=pathlib.Path)
-    for name in ('soak','full-scale','nvme','policy'):p.add_argument('--'+name,type=pathlib.Path)
+    for name in ('soak','full-scale','nvme','policy','dependency','image'):p.add_argument('--'+name,type=pathlib.Path)
     p.add_argument('--peak-tolerance-mib',type=int,default=0);p.add_argument('--scaled-only',action='store_true')
     p.add_argument('--output',required=True,type=pathlib.Path)
-    a=p.parse_args();r=consolidate(a.sha,a.development,a.soak,a.full_scale,a.nvme,a.policy,a.peak_tolerance_mib*MIB)
+    a=p.parse_args();r=consolidate(a.sha,a.development,a.soak,a.full_scale,a.nvme,a.policy,a.peak_tolerance_mib*MIB,a.dependency,a.image)
     with a.output.open('x') as out:json.dump(r,out,indent=2,allow_nan=False);out.write('\n')
     print(json.dumps(r,indent=2))
     return 0 if r['scaled_evidence_complete' if a.scaled_only else 'technical_content_complete'] else 1

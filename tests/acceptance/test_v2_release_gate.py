@@ -37,6 +37,58 @@ class GateTests(unittest.TestCase):
     def test_cross_format(self):
         for check in (dataset,ack,lambda x:mixed(x,15)):
             with self.assertRaises(ValueError):check({'storage_format':'v1'})
+    def test_security_content_and_tamper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);sha='a'*40
+            dep=root/'dep';dep.mkdir()
+            raw={'vulnerabilities':{'count':0,'found':False,'list':[]},'warnings':{}}
+            (dep/'audit.json').write_text(json.dumps(raw))
+            summary={'candidate_sha':sha,'complete':True,'status':'PASS','vulnerabilities':0,'warnings':0,
+                     'lock_sha256':'b'*64,'scanner_version':'cargo-audit 0.23.0','advisory_db_revision':'c'*40,
+                     'audit_unix_seconds':1,'audit_sha256':sha256(dep/'audit.json'),'scanner_exit':0}
+            (dep/'summary.json').write_text(json.dumps(summary))
+            self.assertEqual(dependency_security(dep,sha)['status'],'PASS')
+            report=consolidate(sha,root,dependency=dep)
+            self.assertEqual(report['gates']['rustsec_content']['status'],'PASS')
+            self.assertFalse(report['release_authorized'])
+            raw['warnings']={'unmaintained':[{}]}
+            (dep/'audit.json').write_text(json.dumps(raw))
+            self.assertEqual(consolidate(sha,root,dependency=dep)['gates']['rustsec_content']['status'],'FAIL')
+            summary.update(status='REVIEW_REQUIRED',warnings=1,audit_sha256=sha256(dep/'audit.json'))
+            (dep/'summary.json').write_text(json.dumps(summary))
+            self.assertEqual(consolidate(sha,root,dependency=dep)['gates']['rustsec_content']['status'],'REVIEW_REQUIRED')
+
+    def test_image_security_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);sha='a'*40
+            image_id='sha256:'+'b'*64;layer='sha256:'+'c'*64
+            def save(name,value):(root/name).write_text(json.dumps(value))
+            runtime={'sha':sha,'complete':True,'storage_format':'v2','image_id':image_id,
+                     'verified_records':2,'read_only_root':True,'secret_read_only':True,'password_in_environment':False,
+                     'uid':10001,'memory_limit_bytes':2048*MIB,'memory_plan_mib':544,'active_slots':8,'host_binding':'127.0.0.1'}
+            save('hardened-runtime-results.json',runtime)
+            (root/'Dockerfile.effective').write_text('fixture recipe')
+            raw={'SchemaVersion':2,'ArtifactType':'container_image','Metadata':{'ImageID':image_id,'DiffIDs':[layer],
+                 'ImageConfig':{'rootfs':{'diff_ids':[layer]}},'OS':{'Family':'debian'}},
+                 'Results':[{'Class':'os-pkgs','Packages':[{'Name':'libc6'}]}]}
+            save('scan.json',raw)
+            summary={'candidate_sha':sha,'complete':True,'storage_format':'v2','runtime_variant':'original',
+                     'scanner_version':trivy.VERSION,'image_id':image_id,'archive_identity':{'config_id':image_id,'diff_ids':[layer]},
+                     **dict.fromkeys(('lock_sha256','scanner_sha256','database_sha256','image_archive_sha256'),'d'*64),
+                     'dockerfile_sha256':sha256(root/'Dockerfile.effective'),'effective_dockerfile_sha256':sha256(root/'Dockerfile.effective'),
+                     'runtime_regression_sha256':sha256(root/'hardened-runtime-results.json'),'scan_sha256':sha256(root/'scan.json'),
+                     'database_checked_at':'2026-12-10T00:00:00+00:00','database':{'UpdatedAt':'2026-12-10T00:00:00Z'},
+                     'database_age_seconds':0,**trivy.validate_scan(raw,image_id)}
+            save('summary.json',summary)
+            self.assertEqual(image_security(root,sha)['status'],'PASS')
+            for key,value in [('storage_format','v1'),('runtime_variant','debian-security-upgrade'),('scan_sha256','e'*64)]:
+                bad=copy.deepcopy(summary);bad[key]=value;save('summary.json',bad)
+                with self.assertRaises(ValueError):image_security(root,sha)
+            save('summary.json',summary)
+            runtime['image_id']='sha256:'+'f'*64;save('hardened-runtime-results.json',runtime)
+            summary['runtime_regression_sha256']=sha256(root/'hardened-runtime-results.json');save('summary.json',summary)
+            with self.assertRaises(ValueError):image_security(root,sha)
+
     def test_policy_targets(self):
         row={'engine':'rustcache-v2-hybrid','distribution':'uniform','read_ratio':.5,'pipeline':1,
              'ops_per_sec':10,'latency':{'p99_ms':2},'allocated_to_payload_ratio':1.5}

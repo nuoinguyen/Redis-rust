@@ -130,9 +130,10 @@ def run(candidate,sha,scanner,output,runtime_upgrade=False,runtime_base='bookwor
                 # secrets or volumes. Failure blocks the image variant.
                 subprocess.run(['python3',str(pathlib.Path(__file__).resolve().with_name('hardened_runtime.py')),
                                 '--image',tag,'--storage-format',storage_format,'--output',str(output/'hardened-runtime-results.json')],
-                               check=True,timeout=300)
+                               env={**os.environ,'GITHUB_SHA':sha},check=True,timeout=300)
                 runtime=json.loads((output/'hardened-runtime-results.json').read_bytes())
                 require(runtime['complete'] is True and runtime['image_id']==image_id and runtime['storage_format']==storage_format,'runtime regression identity mismatch')
+                if storage_format=='v2':require(runtime['sha']==sha,'runtime candidate mismatch')
                 report['runtime_regression_sha256']=digest(output/'hardened-runtime-results.json')
             subprocess.run(['docker','save','-o',str(archive),image_id],check=True,timeout=120)
             report['image_archive_sha256']=digest(archive)
@@ -142,7 +143,9 @@ def run(candidate,sha,scanner,output,runtime_upgrade=False,runtime_base='bookwor
                 subprocess.run(prefix+['--download-db-only'],cwd=root,env=env,stdout=err,stderr=subprocess.STDOUT,check=True,timeout=300)
                 metadata=cache/'db/metadata.json';db=cache/'db/trivy.db'
                 report['database']=json.loads(metadata.read_bytes())
-                report['database_age_seconds']=validate_db(report['database'],datetime.datetime.now(datetime.timezone.utc))
+                scanned_at=datetime.datetime.now(datetime.timezone.utc)
+                report['database_checked_at']=scanned_at.isoformat()
+                report['database_age_seconds']=validate_db(report['database'],scanned_at)
                 report['database_sha256']=digest(db)
                 save()
                 subprocess.run(prefix+['--skip-db-update','--skip-java-db-update','--offline-scan','--scanners','vuln',
