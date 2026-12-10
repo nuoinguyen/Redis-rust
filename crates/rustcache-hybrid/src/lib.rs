@@ -10,6 +10,21 @@ use rustcache_metrics::Metrics;
 use std::{collections::{BTreeMap,BinaryHeap,hash_map::RandomState},hash::{Hash,Hasher},sync::{Arc,Mutex,MutexGuard,RwLock,atomic::{AtomicBool,Ordering}},time::Instant};
 const SHARDS:usize=64;
 const MAX_RESPONSE:usize=8*1024*1024;
+// Keep the failure latch armed until durable commit AND cache publication
+// have completed. The guard is dropped before the mutex unlocks.
+struct WriterGuard<'a>{
+    _guard:MutexGuard<'a,()>,
+    uncertain:&'a AtomicBool,
+}
+impl Drop for WriterGuard<'_>{
+    fn drop(&mut self){
+        if std::thread::panicking(){
+            // Do not allocate or invoke cache callbacks during unwinding.
+            // New operations and late cache promotions check this latch.
+            self.uncertain.store(true,Ordering::Release);
+        }
+    }
+}
 pub struct Store<B:Backend=Disk> {
     db: B,
     storage_format:u8,
@@ -105,14 +120,17 @@ impl<B:Backend> Store<B> {
             self.lock_keys(keys)
         }
     }
-    fn lock_writer(&self)->Result<MutexGuard<'_,()>> {
+    fn lock_writer(&self)->Result<WriterGuard<'_>> {
         let start=Instant::now();
-        let guard=self.writer_gate.lock().map_err(|_|anyhow!("writer gate poisoned"))?;
+        let guard=self.writer_gate.lock().map_err(|_|{
+            self.uncertain.store(true,Ordering::Release);
+            anyhow!("writer gate poisoned; restart and verify database")
+        })?;
         let ns=start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.metrics.writer_acquires.fetch_add(1,Ordering::Relaxed);
         self.metrics.writer_wait_ns.fetch_add(ns,Ordering::Relaxed);
         self.metrics.writer_wait_max_ns.fetch_max(ns,Ordering::Relaxed);
-        Ok(guard)
+        Ok(WriterGuard{_guard:guard,uncertain:&self.uncertain})
     }
     fn commit_measured(&self,tx:B::Tx)->Result<()> {
         self.metrics.commit_attempts.fetch_add(1,Ordering::Relaxed);
@@ -620,6 +638,42 @@ mod v2_integration_tests{
         let path=root.0.join("data.redb");
         drop(ExperimentalDisk::create(&path,8*1024*1024,60*1024)?);
         Ok((root,path))
+    }
+    #[test]
+    fn v2_writer_unwind_latches_uncertain_and_requires_reopen()->Result<()>{
+        let(_root,path)=create("writer-panic")?;
+        let name=path.to_str().unwrap();
+        let store=Store::open_v2(name,8*1024*1024,1024*1024,16*1024*1024,0,false)?;
+        store.mset(&[b"key".as_slice(),b"old".as_slice()])?;
+        store.inspect(b"key",|_,_|Ok(()))?;
+        let cache=store.cache.as_ref().unwrap();
+        assert_eq!(cache.get(b"key".as_slice()).unwrap().value.as_ref(),b"old");
+        // Deterministically emulate a panic after a durable commit, before
+        // cache publication. The cache deliberately still holds old bytes.
+        let failed=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            let _writer=store.lock_writer().unwrap();
+            let tx=store.db.begin().unwrap();
+            let entry=Entry{value:Bytes::from_static(b"new"),expires_ms:None};
+            assert_eq!(tx.stage(16*1024*1024,&BTreeMap::from([(b"key".to_vec(),Some(entry))])).unwrap(),Stage::Applied);
+            tx.commit().unwrap();
+            panic!("injected failure between commit and publication");
+        }));
+        assert!(failed.is_err());
+        assert!(store.uncertain.load(Ordering::Acquire));
+        assert!(store.inspect(b"key",|_,_|Ok(())).is_err());
+        assert!(store.inspect_meta(b"key",|_,_|Ok(())).is_err());
+        assert!(store.mget(&[b"key"]).is_err());
+        assert!(store.mset(&[b"key".as_slice(),b"wrong".as_slice()]).is_err());
+        assert!(store.count_keys(&[b"key"],false).is_err());
+        assert!(store.cleanup_expired(8).is_err());
+        assert!(store.group_set(&[(b"key".to_vec(),Bytes::from_static(b"wrong"))]).is_err());
+        store.promote(b"late",&Arc::new(Entry{value:Bytes::from_static(b"late"),expires_ms:None}));
+        assert!(!cache.contains_key(b"late".as_slice()));
+        drop(store);
+        let reopened=Store::open_v2(name,8*1024*1024,1024*1024,16*1024*1024,0,false)?;
+        assert_eq!(reopened.inspect(b"key",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"new");
+        assert_eq!(reopened.db.verify()?.entries,1);
+        Ok(())
     }
     #[test]
     fn v2_pressure_transition_serializes_cache_publication()->Result<()>{
