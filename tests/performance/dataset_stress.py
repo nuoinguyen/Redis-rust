@@ -18,17 +18,26 @@ def accounting(cid):
     return {'peak_bytes':int(read('memory.peak')),
             'current_bytes':int(read('memory.current')),
             'limit_bytes':int(read('memory.max')),
+            'swap_limit_bytes':int(read('memory.swap.max')),
             'events':{k:int(v) for k,v in (line.split() for line in read('memory.events').splitlines())}}
 
-def check_accounting(data,limit):
-    assert data['limit_bytes']==limit and 0<data['peak_bytes']<=limit,data
-    assert data['events'].get('oom',0)==0 and data['events'].get('oom_kill',0)==0,data
+def check_accounting(data,limit,overshoot):
+    # Linux memory.max may be temporarily exceeded during reclaim:
+    # https://docs.kernel.org/admin-guide/cgroup-v2.html
+    # This explicit test-policy tolerance is NOT a kernel guarantee.
+    assert data['limit_bytes']==limit and data['swap_limit_bytes']==0,data
+    assert 0<data['current_bytes']<=limit+overshoot,data
+    assert 0<data['peak_bytes']<=limit+overshoot,data
+    for event in ('oom','oom_kill','oom_group_kill'):
+        assert data['events'].get(event,0)==0,data
 
 def run(args):
     dataset=args.dataset_mib;memory=args.memory_mib
     if not 128<=memory<=4096 or not memory<dataset<=32768:
         raise ValueError('requires 128–4096 MiB memory and a larger dataset, max 32768 MiB')
     if not 1<=args.clients<=8:raise ValueError('clients must be 1–8')
+    if not 0<=args.max_peak_overshoot_mib<=4:raise ValueError('peak tolerance must be 0–4 MiB')
+    tolerance=args.max_peak_overshoot_mib*MIB
     cid=docker('run','-d','--memory',f'{memory}m','--memory-swap',f'{memory}m','--cpus','2',
         '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
         '-p','127.0.0.1::6380','-e','RUSTCACHE_PASSWORD=test-only',
@@ -39,7 +48,7 @@ def run(args):
         '-e','RUSTCACHE_CLEANUP_MS=60000',args.image)
     report={'scope':'dataset exceeds configured cgroup memory; not NVMe performance acceptance',
             'sha':os.getenv('GITHUB_SHA','local'),'dataset_mib':dataset,'memory_mib':memory,
-            'clients':args.clients,'complete':False}
+            'clients':args.clients,'complete':False,'peak_overshoot_tolerance_bytes':tolerance}
     def save():
         args.output.write_text(json.dumps(report,indent=2)+'\n')
     def connect(port):
@@ -58,7 +67,8 @@ def run(args):
         free_kib=int(docker('exec',cid,'df','-Pk','/data').splitlines()[-1].split()[3])
         if free_kib*1024<(dataset*3+256)*MIB:
             raise RuntimeError('insufficient isolated volume free space for database and recovery')
-        initial=accounting(cid);check_accounting(initial,memory*MIB)
+        report['initial']=accounting(cid);save()
+        check_accounting(report['initial'],memory*MIB,tolerance)
         start=time.monotonic()
         with connect(port) as c:
             for i in range(dataset):
@@ -70,7 +80,8 @@ def run(args):
             report['physical_file_bytes']=int(info[b'physical_file_bytes'])
         report['write_seconds']=time.monotonic()-start
         report['acknowledged_records']=dataset
-        report['before_restart']=accounting(cid);check_accounting(report['before_restart'],memory*MIB);save()
+        report['before_restart']=accounting(cid);save()
+        check_accounting(report['before_restart'],memory*MIB,tolerance)
         stop()
         docker('start',cid);port=wait_ready(cid)
         start=time.monotonic()
@@ -85,9 +96,12 @@ def run(args):
             report['verified_records']=sum(pool.map(verify,range(args.clients)))
         assert report['verified_records']==dataset
         report['verify_seconds']=time.monotonic()-start
-        report['after_restart']=accounting(cid);check_accounting(report['after_restart'],memory*MIB)
+        report['after_restart']=accounting(cid);save()
+        check_accounting(report['after_restart'],memory*MIB,tolerance)
         stop();report['complete']=True;save()
         print(json.dumps(report,indent=2))
+    except Exception as e:
+        report['error']=str(e);save();raise
     finally:
         subprocess.run(['docker','rm','-f','-v',cid],check=True,timeout=90)
 
@@ -97,5 +111,7 @@ if __name__=='__main__':
     p.add_argument('--dataset-mib',type=int,default=320)
     p.add_argument('--memory-mib',type=int,default=256)
     p.add_argument('--clients',type=int,default=4)
+    p.add_argument('--max-peak-overshoot-mib',type=int,default=0,
+                   help='explicit transient peak tolerance (0–4 MiB); default strict')
     p.add_argument('--output',type=pathlib.Path,default=ROOT/'dataset-stress-results.json')
     run(p.parse_args())

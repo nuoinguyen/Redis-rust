@@ -1,3 +1,5 @@
 # BB15 — cache admission and write path
 
 L1 is expendable; disk remains authoritative. Pressure sampling (including failure) sweeps L1, suppresses promotion/publication, and skips oversized values. A skipped replacement invalidates the old value under ordered shard locks. Sweeps are best effort and not hard RSS bounds. New metrics report capacity, skips and sweeps. Unconditional SET uses atomic single-pair MSET staging without materializing old value; conditional/TTL/counter paths unchanged. Group quota uses Stage result directly. Tests cover pressure transitions, sample failure, in-flight writes, oversized replacement, TTL clearing and recovery. Actual CI required; no hardware or full-scale stress result claimed.
+
+Repair of BB14 stress gate: CI failed at peak 269045760 bytes under 268435456-byte memory.max, with no OOM. Linux permits transient overshoot. Explicit CI-only 4 MiB acceptance tolerance, strict default retained; verify actual swap limit and zero OOM events; write partial JSON before assertions and error report on failure. No retroactive PASS; rerun must verify all data.

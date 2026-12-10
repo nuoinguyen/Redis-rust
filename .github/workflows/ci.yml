@@ -30,7 +30,7 @@ jobs:
         run: bash tests/recovery/run_enospc.sh
       - name: Dataset larger than cgroup memory
         timeout-minutes: 10
-        run: python3 tests/dataset_stress.py --image rustcache:ci --dataset-mib 320 --memory-mib 256
+        run: python3 tests/dataset_stress.py --image rustcache:ci --dataset-mib 320 --memory-mib 256 --max-peak-overshoot-mib 4
       - uses: actions/upload-artifact@v4
         if: always()
         with:

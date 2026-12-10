@@ -15,3 +15,7 @@ Commit fb41b8596dc660e63afcc99d7b2c1276fb4d97c2, CI [48499860835](https://github
 ## BB13 verified baseline
 
 Commit ded13945085069f86c18ca63153e3d4636000d7b, [CI 48502050770](https://github.com/nuoinguyen/Redis-rust/actions/runs/48502050770), success. Small CI comparison (95/5 and 50/50 ops/s): Redis AOF always 29231/16069, disk 37988/10131, hybrid 38402/7964, fixed group 33685/5260, adaptive group 40153/26253. Adaptive P99 0.578773/0.58758 ms vs fixed 1.945072/7.292895 ms. Single shared-runner workload; not NVMe or production capacity. Default grouping remains disabled.
+
+## BB14 scaled stress failure
+
+Commit 42af0502589ea7b8654d30d4a6a86f2fd0ecbea7, CI [48504067460](https://github.com/nuoinguyen/Redis-rust/actions/runs/48504067460): workspace, smoke, differential, release, Docker runtime and ENOSPC passed. Dataset stress failed its strict peak assertion after writes: memory.max=268435456, peak=269045760, current=264200192, max=975, oom=0, oom_kill=0. Restart verification NOT_RUN. BB15 revises the test policy explicitly; old failure is not reclassified. New CI evidence required.
