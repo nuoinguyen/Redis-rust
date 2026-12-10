@@ -71,37 +71,77 @@ fn project<'a>(tx:&WriteTransaction,changes:impl IntoIterator<Item=BorrowedChang
         .ok_or_else(||anyhow::anyhow!("invalid quota projection"))?;
     Ok(Projection{before,after})
 }
+#[derive(Default,Debug,PartialEq,Eq)]
+struct ChunkWrites{inserted:u64,replaced:u64,removed:u64,reused:u64}
+
 fn stage<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl IntoIterator<Item=BorrowedChange<'a>>+Clone)->Result<Stage>{
+    Ok(stage_counted(tx,chunk,quota,changes)?.0)
+}
+// Reuse unchanged chunks and metadata. Quota preflight still covers the
+// whole batch; errors require the caller to abort the entire transaction.
+fn stage_counted<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl IntoIterator<Item=BorrowedChange<'a>>+Clone)->Result<(Stage,ChunkWrites)>{
     ensure!(chunk>0,"invalid chunk size");
     let projection=project(tx,changes.clone())?;
-    if !projection.fits(quota){return Ok(Stage::QuotaRejected);}
+    let mut stats=ChunkWrites::default();
+    if !projection.fits(quota){return Ok((Stage::QuotaRejected,stats));}
     {
-        let mut h=tx.open_table(HEAD)?;let mut d=tx.open_table(DATA)?;let mut ttl_index=tx.open_table(TTL)?;let mut m=tx.open_table(META)?;
-        for (id,new) in changes{
+        let mut h=tx.open_table(HEAD)?;let mut d=tx.open_table(DATA)?;let mut t=tx.open_table(TTL)?;let mut m=tx.open_table(META)?;
+        for(id,new)in changes{
             let old=h.get(id)?.map(|v|header(v.value())).transpose()?;
-            if let Some((expiry,len))=old{
-                if expiry!=0{ensure!(ttl_index.remove(ttl(id,expiry).as_slice())?.is_some(),"missing ttl row");}
-                // Remove all old parts on shrink/delete; no orphan tails.
-                for j in 0..parts(len,chunk){
-                    let removed=d.remove(part(id,j).as_slice())?.ok_or_else(||anyhow::anyhow!("missing old chunk"))?;
-                    ensure!(removed.value().len()==(len-j*chunk).min(chunk),"invalid old chunk length");
+            let(old_expiry,old_len)=old.unwrap_or((0,0));
+            let new_expiry=new.map_or(0,|(_,expiry)|expiry);
+            let new_len=new.map_or(0,|(bytes,_)|bytes.len());
+            let old_parts=parts(old_len,chunk);
+            let new_parts=parts(new_len,chunk);
+            // Verify each old chunk before replacing or deleting it. A
+            // missing or malformed chunk is never silently overwritten.
+            for j in 0..old_parts.max(new_parts){
+                let p=part(id,j);
+                let wanted=if j<new_parts{
+                    let bytes=new.expect("nonempty chunked value").0;
+                    let offset=j*chunk;
+                    Some(&bytes[offset..(offset+chunk).min(bytes.len())])
+                }else{None};
+                let same={
+                    let previous=d.get(p.as_slice())?;
+                    if j<old_parts{
+                        let previous=previous.ok_or_else(||anyhow::anyhow!("missing old chunk"))?;
+                        ensure!(previous.value().len()==(old_len-j*chunk).min(chunk),"invalid old chunk length");
+                        wanted.is_some_and(|bytes|bytes==previous.value())
+                    }else{
+                        ensure!(previous.is_none(),"orphan destination chunk");
+                        false
+                    }
+                };
+                if same{stats.reused+=1;continue;}
+                match wanted{
+                    Some(bytes)=>{
+                        d.insert(p.as_slice(),bytes)?;
+                        if j<old_parts{stats.replaced+=1;}else{stats.inserted+=1;}
+                    }
+                    None=>{d.remove(p.as_slice())?;stats.removed+=1;}
                 }
-                h.remove(id)?;
+            }
+            if old_expiry!=0{
+                let index=ttl(id,old_expiry);
+                ensure!(t.get(index.as_slice())?.is_some(),"missing ttl row");
+                if old_expiry!=new_expiry{t.remove(index.as_slice())?;}
+            }
+            if new_expiry!=0&&old_expiry!=new_expiry{
+                ensure!(t.insert(ttl(id,new_expiry).as_slice(),0)?.is_none(),"orphan destination ttl");
             }
             if let Some((bytes,expiry))=new{
                 let mut raw=Vec::with_capacity(16+if bytes.len()<=INLINE{bytes.len()}else{0});
-                raw.extend_from_slice(&expiry.to_be_bytes());raw.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-                if bytes.len()<=INLINE{raw.extend_from_slice(&bytes);}
-                h.insert(id,raw.as_slice())?;
-                if bytes.len()>INLINE{
-                    for (j,b) in bytes.chunks(chunk).enumerate(){d.insert(part(id,j).as_slice(),b)?;}
-                }
-                if expiry!=0{ttl_index.insert(ttl(id,expiry).as_slice(),0)?;}
-            }
+                raw.extend_from_slice(&expiry.to_be_bytes());
+                raw.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+                if bytes.len()<=INLINE{raw.extend_from_slice(bytes);}
+                let same=h.get(id)?.is_some_and(|v|v.value()==raw.as_slice());
+                if !same{h.insert(id,raw.as_slice())?;}
+            }else if old.is_some(){h.remove(id)?;}
         }
         if projection.after!=projection.before{m.insert(USED,projection.after)?;}
     }
-    Ok(Stage::Applied)
+    Ok((Stage::Applied,stats))
 }
 fn apply(db:&Database,chunk:usize,quota:u64,changes:&Changes,commit:bool)->Result<bool>{
     let tx=ExperimentalTransaction{tx:db.begin_write()?,chunk,poisoned:Cell::new(false)};
@@ -341,6 +381,65 @@ fn migrate_v1_inner(source:&Path,destination:&Path,page_cache:usize,chunk:usize,
     fs::File::open(&parent)?.sync_all()?;
     drop(source);
     Ok(expected)
+}
+
+/// Snapshot of physical storage and redb allocator statistics.
+/// File length, allocated filesystem blocks and internal fragmentation are
+/// different measures; none is a measurement of physical SSD write traffic.
+#[derive(Clone,Debug)]
+pub struct StorageStats{
+    pub integrity:Integrity,
+    pub file_bytes:u64,
+    pub allocated_file_bytes:Option<u64>,
+    pub page_size:u64,
+    pub allocated_pages:u64,
+    pub stored_bytes:u64,
+    pub metadata_bytes:u64,
+    pub fragmented_bytes:u64,
+}
+#[derive(Clone,Debug)]
+pub struct CompactionReport{
+    pub before:StorageStats,
+    pub after:StorageStats,
+    pub compacted:bool,
+}
+fn storage_stats(disk:&ExperimentalDisk,path:&Path)->Result<StorageStats>{
+    let integrity=disk.verify()?;
+    let tx=disk.db.begin_write()?;
+    let stats=tx.stats()?;
+    let file=fs::metadata(path)?;
+    #[cfg(unix)]
+    let allocated_file_bytes={
+        use std::os::unix::fs::MetadataExt;
+        Some(file.blocks().checked_mul(512).ok_or_else(||anyhow::anyhow!("allocated bytes overflow"))?)
+    };
+    #[cfg(not(unix))]
+    let allocated_file_bytes=None;
+    let result=StorageStats{integrity,file_bytes:file.len(),allocated_file_bytes,
+        page_size:stats.page_size() as u64,allocated_pages:stats.allocated_pages() as u64,
+        stored_bytes:stats.stored_bytes() as u64,metadata_bytes:stats.metadata_bytes() as u64,
+        fragmented_bytes:stats.fragmented_bytes() as u64};
+    tx.abort()?;
+    Ok(result)
+}
+/// Offline only. Opens the existing V2 file exclusively and validates its
+/// format and structure before and after redb compaction. Does not promise
+/// reduced file size, a hard space bound, or recovery from physical power
+/// loss. Keep a verified backup; no live server should hold the file.
+pub fn compact_offline(path:&Path,page_cache:usize)->Result<CompactionReport>{
+    ensure!(fs::symlink_metadata(path)?.file_type().is_file(),"database must be a regular file");
+    let mut disk=ExperimentalDisk::open(path,page_cache)?;
+    let before=storage_stats(&disk,path)?;
+    let compacted=disk.db.compact()?;
+    let after=storage_stats(&disk,path)?;
+    ensure!(after.integrity==before.integrity,"compaction integrity changed");
+    Ok(CompactionReport{before,after,compacted})
+}
+/// Offline diagnostic only; does not compact or create a database.
+pub fn inspect_storage(path:&Path,page_cache:usize)->Result<StorageStats>{
+    ensure!(fs::symlink_metadata(path)?.file_type().is_file(),"database must be a regular file");
+    let disk=ExperimentalDisk::open(path,page_cache)?;
+    storage_stats(&disk,path)
 }
 
 /// Isolated experimental database. The marker binds chunk size and inline
@@ -596,6 +695,90 @@ impl Transaction for ExperimentalTransaction{
 #[cfg(test)]
 mod tests{
 use super::*;
+
+#[test]
+fn chunk_delta_writes_preserve_unchanged_pages()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-delta-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    for chunk in [60*1024,120*1024,240*1024]{
+        let disk=ExperimentalDisk::create(&root.0.join(format!("{chunk}.redb")),8*1024*1024,chunk)?;
+        let quota=8*1024*1024;
+        let mut bytes=vec![17;2*chunk+7];
+        let run=|bytes:&[u8],expiry:u64|->Result<ChunkWrites>{
+            let tx=disk.begin()?;
+            let (out,stats)=tx.checked(||stage_counted(&tx.tx,chunk,quota,[(b"k".as_slice(),Some((bytes,expiry)))]))?;
+            assert_eq!(out,Stage::Applied);tx.commit()?;
+            assert_eq!(disk.read(b"k")?.unwrap().value.as_ref(),bytes);
+            assert_eq!(disk.verify()?.logical_bytes,charge(b"k",bytes.len()));
+            Ok(stats)
+        };
+        assert_eq!(run(&bytes,100)?,ChunkWrites{inserted:3,..Default::default()});
+        assert_eq!(run(&bytes,100)?,ChunkWrites{reused:3,..Default::default()});
+        assert_eq!(run(&bytes,200)?,ChunkWrites{reused:3,..Default::default()});
+        bytes[chunk+10]=18;
+        assert_eq!(run(&bytes,200)?,ChunkWrites{replaced:1,reused:2,..Default::default()});
+        bytes.truncate(chunk);
+        assert_eq!(run(&bytes,200)?,ChunkWrites{removed:2,reused:1,..Default::default()});
+        bytes.extend(vec![19;chunk+1]);
+        assert_eq!(run(&bytes,0)?,ChunkWrites{inserted:2,reused:1,..Default::default()});
+        bytes.truncate(INLINE);
+        assert_eq!(run(&bytes,0)?,ChunkWrites{removed:3,..Default::default()});
+        assert_eq!(disk.verify()?.ttl_entries,0);
+        // Corrupt an old chunk length; a replacement must not hide it.
+        bytes.resize(chunk+1,21);run(&bytes,0)?;
+        let tx=disk.db.begin_write()?;
+        {let mut d=tx.open_table(DATA)?;d.insert(part(b"k",1).as_slice(),b"bad".as_slice())?;}
+        tx.commit()?;
+        assert!(disk.apply(quota,&Changes::from([(b"k".to_vec(),Some(Value{bytes:vec![3],expiry:0}))])).is_err());
+        assert!(disk.verify().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn offline_compaction_preserves_exact_payload_and_expiry()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-compact-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let path=root.0.join("v2.redb");
+    let page=8*1024*1024;let chunk=60*1024;let quota=32*1024*1024;
+    let disk=ExperimentalDisk::create(&path,page,chunk)?;
+    let mut model=Model::new();
+    for round in 0..3{
+        for i in 0..16{
+            let id=key(i);
+            let v=value(1024*1024,round*16+i as u8,if i%3==0{100}else{0});
+            assert!(disk.apply(quota,&Changes::from([(id.clone(),Some(v.clone()))]))?);
+            model.insert(id,v);
+        }
+    }
+    assert!(disk.prune_expired(100,16)?>0);
+    model.retain(|_,v|v.expiry!=100);
+    for i in [1,2,4,5]{
+        let id=key(i);
+        assert!(disk.apply(quota,&Changes::from([(id.clone(),None)]))?);model.remove(&id);
+    }
+    let id=key(7);let small=value(1024,99,500);
+    assert!(disk.apply(quota,&Changes::from([(id.clone(),Some(small.clone()))]))?);model.insert(id,small);
+    verify(&disk.db,chunk,&model)?;
+    let expected=disk.verify()?;
+    drop(disk);
+    let before=inspect_storage(&path,page)?;
+    let report=compact_offline(&path,page)?;
+    assert_eq!(report.before.integrity,before.integrity);
+    assert_eq!(report.after.integrity,expected);
+    let reopened=ExperimentalDisk::open(&path,page)?;
+    verify(&reopened.db,chunk,&model)?;
+    println!("v2_compaction compacted={} logical_bytes={} file_before={} file_after={} allocated_before={:?} allocated_after={:?} fragmented_before={} fragmented_after={}",
+        report.compacted,expected.logical_bytes,report.before.file_bytes,report.after.file_bytes,
+        report.before.allocated_file_bytes,report.after.allocated_file_bytes,report.before.fragmented_bytes,report.after.fragmented_bytes);
+    // A second compaction is valid even if redb cannot reclaim more space.
+    drop(reopened);assert_eq!(compact_offline(&path,page)?.after.integrity,expected);
+    let missing=root.0.join("missing.redb");
+    assert!(compact_offline(&missing,page).is_err()&&!missing.exists());
+    let v1=root.0.join("v1.redb");drop(Disk::open(v1.to_str().unwrap(),page)?);
+    assert!(compact_offline(&v1,page).is_err());
+    Ok(())
+}
 
 #[cfg(unix)]
 #[test]
