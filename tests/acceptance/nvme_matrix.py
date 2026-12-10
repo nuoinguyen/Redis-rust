@@ -11,6 +11,12 @@ from full_scale import command
 ENGINES=('redis-aof-always','rustcache-disk','rustcache-hybrid')
 PROFILES=(('hot80',.95),('uniform',.50))
 PIPELINES=(1,16)
+V2_ENGINES=ENGINES+('rustcache-v2-disk','rustcache-v2-hybrid')
+CHUNK_KIB=(60,120,240)
+PAGE_MIB=(16,64)
+def tuning_cases():
+    return [(chunk,page) for chunk in CHUNK_KIB for page in PAGE_MIB]
+
 def storage_identity(root):
     mount=json.loads(command(['findmnt','-J','-T',str(root),'-o','MAJ:MIN,FSTYPE,SOURCE,TARGET']))['filesystems']
     require(len(mount)==1,'ambiguous filesystem mapping')
@@ -29,9 +35,9 @@ def storage_identity(root):
     equal(f'{os.major(root.stat().st_dev)}:{os.minor(root.stat().st_dev)}',major,'filesystem device')
     return {'mount':fs,'namespace':disk.name,'sysfs':str(disk),'transport':transport,
             'scope':'OS-reported direct PCIe NVMe; virtualized hardware is not excluded'}
-def validate_profile(clients,keys,size,ops):
+def validate_profile(clients,keys,size,ops,experimental=False):
     require(1<=clients<=32 and 32*clients<=keys<=262144 and keys%clients==0,'invalid worker/key partition')
-    require(128<=size<=65536 and 1<=ops<=1000000 and ops%clients==0 and ops>=clients*16,'invalid payload/operation count')
+    require(128<=size<=(MIB if experimental else 65536) and 1<=ops<=1000000 and ops%clients==0 and ops>=clients*16,'invalid payload/operation count')
     require(keys*size<=5*1024*MIB,'comparison dataset cap is 5 GiB')
 def payload(worker,key,revision,size):
     return hashlib.shake_256(f'{worker}:{key}:{revision}'.encode()).digest(size)
@@ -109,7 +115,7 @@ def server(engine,folder,binary,redis,clients,quota,log,extra=None):
             except subprocess.TimeoutExpired:p.kill();p.wait();raise
             if sys.exc_info()[0] is None:require(p.returncode==0,f'{engine} server exit {p.returncode}')
 
-def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,keys,size,ops):
+def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,keys,size,ops,extra=None):
     per=keys//clients;hot=max(1,per//32);quota=math.ceil(keys*(size+64)/MIB)+64
     revisions=[[0]*per for _ in range(clients)]
     def verify(port):
@@ -118,7 +124,7 @@ def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,
                 for k,rev in enumerate(revisions[w]):
                     require(c.cmd('GET',key(w,k))==payload(w,k,rev,size),f'wrong final value {w}:{k}')
         return keys
-    with server(engine,folder,binary,redis,clients,quota,log) as (p,port):
+    with server(engine,folder,binary,redis,clients,quota,log,extra=extra) as (p,port):
         with connect(port) as c:
             for w in range(clients):
                 for k in range(per):
@@ -130,6 +136,18 @@ def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,
                     for k in range(hot):
                         equal(c.cmd('GET',key(w,k)),payload(w,k,0,size),'warmup')
         before=info(port);resource_before=proc_stats(p.pid)
+        layout={}
+        if engine!=ENGINES[0]:
+            expected_page=int((extra or {}).get('RUSTCACHE_PAGE_CACHE_MB',64))*MIB
+            equal(int(before['page_cache_configured_bytes']),expected_page,'page cache')
+            layout['page_cache_bytes']=expected_page
+            if engine.startswith('rustcache-v2-'):
+                expected_chunk=int((extra or {}).get('RUSTCACHE_V2_CHUNK_KB',60))*1024
+                equal(int(before['storage_format_version']),2,'V2 format')
+                equal(int(before['storage_chunk_bytes']),expected_chunk,'persisted chunk size')
+                layout['storage_chunk_bytes']=expected_chunk
+            else:
+                equal(int(before.get('storage_format_version',1)),1,'V1 format')
         barrier=threading.Barrier(clients,timeout=60)
         def worker(w):
             rng=random.Random(973+w)
@@ -174,30 +192,49 @@ def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,
             equal(after['aof_last_write_status'],'ok','Redis AOF write status')
         verified=verify(port)
     # Restart the same server and verify exact durable final state.
-    with server(engine,folder,binary,redis,clients,quota,log) as (_,port):
+    with server(engine,folder,binary,redis,clients,quota,log,extra=extra) as (_,port):
+        if engine.startswith('rustcache-v2-'):
+            equal(int(info(port)['storage_chunk_bytes']),layout['storage_chunk_bytes'],'reopened chunk size')
         recovered=verify(port)
-    allocated=sum(p.stat().st_blocks*512 for p in folder.rglob('*') if p.is_file())
+    stat_rows=[p.stat() for p in folder.rglob('*') if p.is_file()]
+    allocated=sum(st.st_blocks*512 for st in stat_rows)
+    apparent=sum(st.st_size for st in stat_rows)
+    logical_payload=keys*size
+    write_payload=len(classes['write'])*size
+    read_payload=len(classes['read'])*size
+    write_io=resource_after['write_bytes']-resource_before['write_bytes']
+    read_io=resource_after['read_bytes']-resource_before['read_bytes']
     row={'engine':engine,'distribution':distribution,'read_ratio':ratio,'pipeline':pipeline,
         'operations':ops,'clients':clients,'keys':keys,'value_bytes':size,'seconds':elapsed,'ops_per_sec':ops/elapsed,'latency':summary(all_samples),
         'latency_by_type':{k:summary(v) for k,v in classes.items()},
         'verified_records':verified,'recovered_records':recovered,'errors':0,
         'process_before':resource_before,'process_after':resource_after,
         'process_delta':{k:resource_after[k]-resource_before[k] for k in ('read_bytes','write_bytes','cpu_ticks')},
-        'allocated_file_bytes':allocated,'telemetry_delta':telemetry}
+        'allocated_file_bytes':allocated,'apparent_file_bytes':apparent,'telemetry_delta':telemetry,
+        'layout':layout,'logical_payload_bytes':logical_payload,'write_payload_bytes':write_payload,'read_payload_bytes':read_payload,
+        'allocated_to_payload_ratio':allocated/logical_payload,
+        'process_write_io_to_payload_ratio':write_io/write_payload if write_payload else None,
+        'process_read_io_to_payload_ratio':read_io/read_payload if read_payload else None}
     latency(row['latency'],ops)
     return row
 
 def run(args):
-    validate_profile(args.clients,args.keys,args.value_bytes,args.operations)
+    experimental=args.experimental_v2
+    validate_profile(args.clients,args.keys,args.value_bytes,args.operations,experimental)
+    engines=V2_ENGINES if experimental else ENGINES
+    pipelines=(1,) if args.value_bytes>65536 else PIPELINES
     require(re.fullmatch('[0-9a-f]{40}',args.sha) is not None,'full candidate SHA required')
     repo=args.repo.resolve();root=args.data_root.resolve(strict=True);output=args.output.resolve()
     require(root.is_dir(),'data root must be a directory')
     output.mkdir(parents=True,exist_ok=False)
     report={'candidate_sha':args.sha,'complete':False,'scope':'native-process direct-NVMe comparison; no hard memory cap or power-loss equivalence',
             'clients':args.clients,'keys':args.keys,'value_bytes':args.value_bytes,'operations_per_case':args.operations,'cases':[],
+            'experimental_v2':experimental,'tuning_cases':[],
+            'io_semantics':'Linux process I/O bytes divided by acknowledged payload bytes; not device or NAND write amplification',
             'latency_semantics':'batch send to observed reply; client validation, queueing and scheduling included; hot key is not proven L1 hit'}
     def save():
-        tmp=output/'nvme-matrix.tmp';tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n');tmp.replace(output/'nvme-matrix.json')
+        name='v2-nvme-matrix' if experimental else 'nvme-matrix'
+        tmp=output/(name+'.tmp');tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n');tmp.replace(output/(name+'.json'))
     save()
     with tempfile.TemporaryDirectory(prefix='rustcache-nvme-build-') as tmp:
         checkout=pathlib.Path(tmp)/'source';created=False
@@ -217,13 +254,15 @@ def run(args):
             equal(command(['git','rev-parse','HEAD'],cwd=checkout),args.sha,'checkout SHA')
             require(not command(['git','status','--porcelain'],cwd=checkout),'dirty candidate checkout')
             with (output/'build.log').open('w') as log:
-                subprocess.run(['cargo','build','--locked','--release','-p','rustcache-server','--target-dir',str(pathlib.Path(tmp)/'target')],
+                build=['cargo','build','--locked','--release','-p','rustcache-server','--target-dir',str(pathlib.Path(tmp)/'target')]
+                if experimental:build+=['--features','experimental-v2']
+                subprocess.run(build,
                                cwd=checkout,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=1800)
             binary=pathlib.Path(tmp)/'target/release/rustcache'
             report['binary_sha256']=hashlib.sha256(binary.read_bytes()).hexdigest();save()
-            for engine in ENGINES:
+            for engine in engines:
                 for dist,ratio in PROFILES:
-                    for pipeline in PIPELINES:
+                    for pipeline in pipelines:
                         equal(storage_identity(root),identity,'storage identity changed')
                         require(shutil.disk_usage(root).free>=5*args.keys*args.value_bytes+256*MIB,'insufficient remaining disk space')
                         label=f'{engine}-{dist}-p{pipeline}'
@@ -232,7 +271,21 @@ def run(args):
                             row=run_case(pathlib.Path(folder),output/(label+'.log'),binary,redis,engine,dist,ratio,pipeline,
                                          args.clients,args.keys,args.value_bytes,args.operations)
                         report['cases'].append(row);save()
-            require(len(report['cases'])==12,'incomplete matrix')
+            require(len(report['cases'])==len(engines)*len(PROFILES)*len(pipelines),'incomplete matrix')
+            if experimental:
+                # Same exact workload, independent fresh files, persisted
+                # chunk layout and verified runtime page cache on every run.
+                for chunk,page in tuning_cases():
+                    equal(storage_identity(root),identity,'storage identity changed')
+                    require(shutil.disk_usage(root).free>=5*args.keys*args.value_bytes+256*MIB,'insufficient tuning disk space')
+                    label=f'v2-hybrid-chunk{chunk}-page{page}'
+                    with tempfile.TemporaryDirectory(prefix=label+'-',dir=root) as folder:
+                        equal(storage_identity(pathlib.Path(folder)),identity,'tuning filesystem')
+                        row=run_case(pathlib.Path(folder),output/(label+'.log'),binary,redis,'rustcache-v2-hybrid','uniform',.50,1,
+                                     args.clients,args.keys,args.value_bytes,args.operations,
+                                     extra={'RUSTCACHE_V2_CHUNK_KB':chunk,'RUSTCACHE_PAGE_CACHE_MB':page})
+                    report['tuning_cases'].append(row);save()
+                require(len(report['tuning_cases'])==len(tuning_cases()),'incomplete tuning matrix')
             report['complete']=True
         except Exception as exc:
             report['error']=str(exc);raise
@@ -247,6 +300,7 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--repo',type=pathlib.Path,default=pathlib.Path('.'))
     p.add_argument('--sha',required=True)
+    p.add_argument('--experimental-v2',action='store_true',help='separate V2 evidence, not the existing V1 release gate')
     p.add_argument('--data-root',type=pathlib.Path,required=True,help='dedicated direct NVMe filesystem directory')
     p.add_argument('--output',type=pathlib.Path,required=True,help='new evidence directory')
     p.add_argument('--clients',type=int,default=8)

@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
             use std::path::Path;
             let db=Path::new(&path);
             match args.as_slice(){
-                [flag] if flag=="--init-v2"=>{drop(v2::ExperimentalDisk::create(db,page_bytes,60*1024)?);return Ok(());}
+                [flag] if flag=="--init-v2"=>{drop(v2::ExperimentalDisk::create(db,page_bytes,loader.v2_chunk_bytes()?)?);return Ok(());}
                 [flag] if flag=="--check"||flag=="--storage-stats"=>{
                     let s=v2::inspect_storage(db,page_bytes)?;
                     println!("storage_format_version=2 maintenance_page_cache_configured_bytes={page_bytes}");
@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(unix)]
                 [flag,destination] if flag=="--migrate-v2"=>{
-                    let r=v2::migrate_v1(db,Path::new(destination),page_bytes,60*1024,loader.logical_quota_bytes()?)?;
+                    let r=v2::migrate_v1(db,Path::new(destination),page_bytes,loader.v2_chunk_bytes()?,loader.logical_quota_bytes()?)?;
                     println!("migration=ok entries={} ttl_entries={} logical_bytes={}",r.entries,r.ttl_entries,r.logical_bytes);
                     return Ok(());
                 }

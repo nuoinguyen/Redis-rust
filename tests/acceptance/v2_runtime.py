@@ -3,7 +3,7 @@ import argparse, concurrent.futures, hashlib, json, os, pathlib, shutil, socket,
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from support import Client
 from compatibility.differential import run as differential
-from nvme_matrix import server, run_case, connect, info
+from nvme_matrix import server, run_case, connect, info, tuning_cases
 from evidence import equal,require
 
 ENGINES=('redis-aof-always','rustcache-disk','rustcache-hybrid','rustcache-v2-disk','rustcache-v2-hybrid')
@@ -103,6 +103,12 @@ def acceptance(root,logs,binary,default,redis):
     cli(default,target,'v1','--check',ok=False)
     cli(default,target,'v2','--check',ok=False)
     cli(binary,target,'v2','--check')
+    # Unsupported chunk selection must fail before creating a file.
+    bad=root/'invalid-chunk.redb'
+    env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
+    env.update(RUSTCACHE_DB=str(bad),RUSTCACHE_STORAGE_FORMAT='v2',RUSTCACHE_V2_CHUNK_KB='61')
+    invalid=subprocess.run([str(binary),'--init-v2'],env=env,capture_output=True,timeout=30)
+    require(invalid.returncode!=0 and not bad.exists(),'invalid chunk created database')
     with server('rustcache-v2-hybrid',dst,binary,redis,2,32,logs/'destination.log') as (_,port):
         with connect(port) as c:
             equal(c.cmd('MGET',b'a\x00','empty','missing'),[large,b'',None],'migrated values')
@@ -141,7 +147,7 @@ def main():
         'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),
         'default_binary_sha256':hashlib.sha256(default.read_bytes()).hexdigest(),
         'redis_version':subprocess.check_output([str(redis),'--version'],text=True).strip(),
-        'clients':2,'keys':64,'value_bytes':65536,'operations_per_case':128,'complete':False,'cases':[],'large_value_cases':[]}
+        'clients':2,'keys':64,'value_bytes':65536,'operations_per_case':128,'complete':False,'cases':[],'large_value_cases':[],'tuning_cases':[]}
     def save():
         tmp=a.output.with_suffix('.tmp');tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n');tmp.replace(a.output)
     require(not a.output.exists(),'output already exists');save()
@@ -163,6 +169,13 @@ def main():
                 with tempfile.TemporaryDirectory(prefix=label+'-',dir=root) as folder:
                     row=run_case(pathlib.Path(folder),logs/(label+'.log'),binary,redis,engine,'uniform',.50,1,2,64,1024*1024,64)
                 report['large_value_cases'].append(row);save()
+            for chunk,page in tuning_cases():
+                label=f'v2-tuning-chunk{chunk}-page{page}'
+                with tempfile.TemporaryDirectory(prefix=label+'-',dir=root) as folder:
+                    row=run_case(pathlib.Path(folder),logs/(label+'.log'),binary,redis,'rustcache-v2-hybrid','uniform',.50,1,
+                                 2,64,256*1024,64,extra={'RUSTCACHE_V2_CHUNK_KB':chunk,'RUSTCACHE_PAGE_CACHE_MB':page})
+                report['tuning_cases'].append(row);save()
+        equal(len(report['tuning_cases']),6,'tuning matrix completeness')
         equal(len(report['cases']),20,'matrix completeness')
         equal(len(report['large_value_cases']),4,'large value matrix completeness')
         report['complete']=True

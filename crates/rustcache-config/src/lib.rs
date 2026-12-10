@@ -29,7 +29,7 @@ pub struct Loader { values:toml::Table }
 impl Loader {
  pub fn load()->Result<Self>{
  let values=match env::var_os("RUSTCACHE_CONFIG") {Some(path)=>std::fs::read_to_string(path)?.parse::<toml::Table>()?,None=>toml::Table::new()};
- const ALLOWED:&[&str]=&["ADDR","DB","STORAGE_FORMAT","PAGE_CACHE_MB","HOT_CACHE_MB","L1_MAX_ENTRY_KB","L1_WRITE_POLICY","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","RESPONSE_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE","ACTIVE_REQUEST_BUDGET_MB","MEMORY_BUDGET_MB","AUTH_MAX_FAILURES"];
+ const ALLOWED:&[&str]=&["ADDR","DB","STORAGE_FORMAT","V2_CHUNK_KB","PAGE_CACHE_MB","HOT_CACHE_MB","L1_MAX_ENTRY_KB","L1_WRITE_POLICY","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","RESPONSE_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE","ACTIVE_REQUEST_BUDGET_MB","MEMORY_BUDGET_MB","AUTH_MAX_FAILURES"];
  for (key,value) in &values {if !key.strip_prefix("RUSTCACHE_").is_some_and(|k|ALLOWED.contains(&k)) || !matches!(value,toml::Value::String(_)|toml::Value::Integer(_)){bail!("invalid configuration key or value: {key}");}}
  Ok(Self{values}) }
  fn value(&self,name:&str)->Result<Option<String>>{
@@ -51,6 +51,12 @@ impl Loader {
     let format=self.value("RUSTCACHE_STORAGE_FORMAT")?.unwrap_or_else(||"v1".into());
     if !matches!(format.as_str(),"v1"|"v2"){bail!("storage format must be v1 or v2");}
     Ok(format)
+ }
+ /// Creation/migration only. Existing V2 files retain their persisted layout.
+ pub fn v2_chunk_bytes(&self)->Result<usize>{
+    let kb:usize=self.setting("RUSTCACHE_V2_CHUNK_KB","60")?;
+    if !matches!(kb,60|120|240){bail!("V2 chunk size must be 60, 120 or 240 KiB");}
+    Ok(kb*1024)
  }
  pub fn logical_quota_bytes(&self)->Result<u64>{
     let mb:u64=self.setting("RUSTCACHE_LOGICAL_QUOTA_MB","102400")?;
