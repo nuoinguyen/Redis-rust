@@ -116,6 +116,19 @@ class GateTests(unittest.TestCase):
             summary['runtime_regression_sha256']=sha256(root/'hardened-runtime-results.json');save('summary.json',summary)
             with self.assertRaises(ValueError):image_security(root,sha)
 
+    def test_audited_soak_failure_never_publishes_unbound_success(self):
+        from unittest.mock import patch
+        import audited_soak as runner
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);output=root/'soak.json';sha='a'*40
+            with patch.object(runner,'qualify',side_effect=ValueError('archive mismatch')):
+                with self.assertRaises(ValueError):runner.run(sha,123,root,output)
+            failure=json.loads(output.read_text())
+            self.assertFalse(failure['complete'])
+            self.assertEqual(failure['error'],'archive mismatch')
+            original=output.read_bytes()
+            with self.assertRaises(ValueError):runner.run(sha,123,root,output)
+            self.assertEqual(output.read_bytes(),original)
     def test_same_audited_image_soak_binding(self):
         image={'image_id':'sha256:'+'a'*64,'image_archive_sha256':'b'*64,'scan_sha256':'c'*64}
         soak={'image_id':image['image_id'],'audited_archive_sha256':'b'*64,'audited_scan_sha256':'c'*64}
