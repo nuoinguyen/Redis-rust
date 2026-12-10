@@ -1,11 +1,16 @@
 import copy,datetime,hashlib,io,json,pathlib,tarfile,tempfile,unittest
-from image_audit import validate_scan,validate_db,archive_identity,upgraded_recipe,recipe_path
+from image_audit import validate_scan,validate_db,archive_identity,upgraded_recipe,recipe_path,original_runtime_base
 class ImageAuditTests(unittest.TestCase):
     def test_format_recipe(self):
         root=pathlib.Path('/candidate')
         self.assertEqual(recipe_path(root,'v1'),root/'deploy/Dockerfile')
         self.assertEqual(recipe_path(root,'v2'),root/'deploy/Dockerfile.v2')
         with self.assertRaises(ValueError):recipe_path(root,'unknown')
+    def test_original_recipe_base(self):
+        self.assertEqual(original_runtime_base('FROM rust:1-bookworm AS build\nFROM debian:trixie-slim\nUSER 10001\n'),'trixie')
+        self.assertEqual(original_runtime_base('FROM debian:bookworm-slim\n'),'bookworm')
+        with self.assertRaises(ValueError):original_runtime_base('FROM debian:unknown\n')
+        with self.assertRaises(ValueError):original_runtime_base('FROM debian:bookworm-slim\nFROM debian:trixie-slim\n')
     def test_upgrade_recipe(self):
         original='FROM rust:1-bookworm AS build\nFROM debian:bookworm-slim\nUSER 10001\n'
         patched=upgraded_recipe(original)
