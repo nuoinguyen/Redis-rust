@@ -156,6 +156,32 @@ class GateTests(unittest.TestCase):
                 raw_path.write_text(json.dumps(dict(raw,operations=999)))
                 with self.assertRaises(ValueError):verify_soak_lineage(bound_path,raw_path,summary,sha,42,jobs)
                 with self.assertRaises(ValueError):bind_report(dict(raw,audit_run_id=42),summary,sha,42,'e'*64)
+    def test_collector_download_isolated_until_success(self):
+        from unittest.mock import patch
+        import subprocess
+        from collect_v2_evidence import download
+        with tempfile.TemporaryDirectory() as tmp:
+            dest=pathlib.Path(tmp)/'evidence';issues=[]
+            def partial(args,**kwargs):
+                root=pathlib.Path(args[-1])
+                (root/'summary.json').write_text('partial')
+                raise subprocess.CalledProcessError(1,args)
+            with patch('collect_v2_evidence.command',side_effect=partial):
+                download('owner/repo',1,'audit',dest,issues)
+            self.assertFalse((dest/'summary.json').exists())
+            self.assertEqual(len(issues),1)
+            def success(args,**kwargs):
+                root=pathlib.Path(args[-1])
+                (root/'summary.json').write_text('valid')
+                (root/'logs').mkdir()
+                (root/'logs'/'runtime.log').write_text('log')
+            with patch('collect_v2_evidence.command',side_effect=success):
+                download('owner/repo',1,'audit',dest,issues)
+                self.assertEqual((dest/'summary.json').read_text(),'valid')
+                self.assertTrue((dest/'logs'/'runtime.log').is_file())
+                download('owner/repo',1,'audit',dest,issues)
+            self.assertEqual(len(issues),2)
+            self.assertEqual((dest/'summary.json').read_text(),'valid')
     def test_collector_rejects_wrong_run_and_missing_backup_steps(self):
         from collect_v2_evidence import select_ci,backup_steps,STEPS
         repo='owner/repo';sha='a'*40

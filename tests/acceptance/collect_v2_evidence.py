@@ -1,5 +1,5 @@
 """Collect trusted exact-SHA CI evidence without granting release authority."""
-import argparse,hashlib,json,pathlib,subprocess,re
+import argparse,hashlib,json,os,pathlib,subprocess,re,tempfile
 from v2_release_gate import consolidate,require,equal
 from image_audit import command
 from audited_soak import bind_report
@@ -46,10 +46,27 @@ def verify_soak_lineage(bound_path,raw_path,summary,sha,run,jobs):
     equal(json.dumps(bound,sort_keys=True,allow_nan=False),
           json.dumps(expected,sort_keys=True,allow_nan=False),'raw/bound soak evidence')
 def download(repo,run,name,destination,issues):
+    # Do not expose a partially extracted or failed download to the gate.
+    # Stage each named artifact separately, then publish its regular files.
     destination.mkdir(parents=True,exist_ok=True)
+    published=[]
     try:
-        command(['gh','run','download',str(run),'--repo',repo,'--name',name,'--dir',str(destination)],timeout=180)
-    except (OSError,subprocess.SubprocessError) as e:
+        with tempfile.TemporaryDirectory(prefix='.artifact-',dir=destination.parent) as tmp:
+            stage=pathlib.Path(tmp)
+            command(['gh','run','download',str(run),'--repo',repo,'--name',name,'--dir',str(stage)],timeout=180)
+            entries=[p for p in stage.rglob('*') if not p.is_dir() or p.is_symlink()]
+            require(bool(entries),'empty artifact')
+            for src in entries:
+                require(src.is_file() and not src.is_symlink(),'unexpected artifact entry')
+                target=destination/src.relative_to(stage)
+                require(not target.exists() and not target.is_symlink(),'duplicate artifact file')
+            for src in entries:
+                target=destination/src.relative_to(stage)
+                target.parent.mkdir(parents=True,exist_ok=True)
+                os.link(src,target)
+                published.append(target)
+    except (OSError,ValueError,subprocess.SubprocessError) as e:
+        for target in published:target.unlink()
         issues.append({'artifact':name,'run_id':run,'error':str(e)})
 def run(repo,sha,security_run,output):
     require(re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo) is not None,'repository')

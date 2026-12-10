@@ -3,21 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: ['acceptance/full-scale-bb30']
-    paths:
-      - '.github/workflows/v2-security.yml'
-      - 'tests/acceptance/image_audit.py'
-      - 'tests/acceptance/v2_release_gate.py'
-      - 'tests/acceptance/audited_soak.py'
-      - 'tests/acceptance/collect_v2_evidence.py'
-      - 'tests/acceptance/test_v2_release_gate.py'
-      - '.github/workflows/v2-soak.yml'
-      - 'tests/acceptance/dependency_audit.py'
-      - 'tests/acceptance/hardened_runtime.py'
-      - 'deploy/Dockerfile.v2'
-      - 'deploy/docker-compose.hardened.yml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'crates/**'
+    # Every candidate SHA needs its own audit; path filters leave gaps.
 permissions:
   contents: read
 jobs:
