@@ -8,6 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo metadata --no-deps --format-version 1
       - run: cargo test --workspace
       - run: cargo build
       - run: python3 tests/smoke.py
@@ -19,8 +20,11 @@ jobs:
           fi
           redis-server --version
       - run: python3 tests/differential.py
-      - run: cargo build --release
+      - run: cargo build --release -p rustcache-server
+      - run: docker build -f deploy/Dockerfile -t rustcache:ci .
       - uses: actions/upload-artifact@v4
         with:
           name: rustcache-linux
-          path: target/release/rustcache
+          path: |
+            target/release/rustcache
+            Cargo.lock

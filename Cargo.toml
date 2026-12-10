@@ -1,20 +1,46 @@
 [workspace]
-members = ["."]
+members = [
+    "crates/rustcache-server",
+    "crates/rustcache-protocol",
+    "crates/rustcache-network",
+    "crates/rustcache-command",
+    "crates/rustcache-core",
+    "crates/rustcache-storage",
+    "crates/rustcache-memory",
+    "crates/rustcache-disk",
+    "crates/rustcache-hybrid",
+    "crates/rustcache-expiration",
+    "crates/rustcache-security",
+    "crates/rustcache-config",
+    "crates/rustcache-metrics",
+]
 resolver = "2"
 
-[package]
-name = "rustcache"
-version = "0.1.7"
+[workspace.package]
+version = "0.1.8"
 edition = "2021"
 rust-version = "1.85"
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 bytes = "1"
 moka = { version = "0.12", features = ["sync"] }
 redb = "=2.6.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 subtle = "2"
+toml = "0.8"
+rustcache-protocol = { path = "crates/rustcache-protocol" }
+rustcache-network = { path = "crates/rustcache-network" }
+rustcache-command = { path = "crates/rustcache-command" }
+rustcache-core = { path = "crates/rustcache-core" }
+rustcache-storage = { path = "crates/rustcache-storage" }
+rustcache-memory = { path = "crates/rustcache-memory" }
+rustcache-disk = { path = "crates/rustcache-disk" }
+rustcache-hybrid = { path = "crates/rustcache-hybrid" }
+rustcache-expiration = { path = "crates/rustcache-expiration" }
+rustcache-security = { path = "crates/rustcache-security" }
+rustcache-config = { path = "crates/rustcache-config" }
+rustcache-metrics = { path = "crates/rustcache-metrics" }
 
 [profile.release]
 lto = "thin"

@@ -1,7 +1,7 @@
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml ./
-COPY src ./src
+COPY crates ./crates
 RUN cargo build --release
 FROM debian:bookworm-slim
 RUN useradd --system --uid 10001 rustcache && mkdir /data && chown 10001 /data

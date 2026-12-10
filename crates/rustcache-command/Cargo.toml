@@ -1,0 +1,11 @@
+[package]
+name = "rustcache-command"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+rustcache-protocol.workspace = true
+rustcache-storage.workspace = true

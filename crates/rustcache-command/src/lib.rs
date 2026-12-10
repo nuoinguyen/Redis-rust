@@ -1,4 +1,5 @@
-use crate::{protocol::Reply, storage::{Change, Entry, Store}};
+use rustcache_protocol::Reply;
+use rustcache_storage::{Change,Entry,Engine};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 const MAX_KEY: usize = 4096;
@@ -51,7 +52,7 @@ fn command_info(args: &[Vec<u8>]) -> Result<Reply> {
         _ => Ok(err("unsupported COMMAND subcommand")),
     }
 }
-fn execute_inner(store: &Store, args: &[Vec<u8>]) -> Result<Reply> {
+fn execute_inner(store: &impl Engine, args: &[Vec<u8>]) -> Result<Reply> {
     if args.is_empty() { bail!("empty command"); }
     let cmd = args[0].to_ascii_uppercase();
     let argc = args.len();
@@ -143,6 +144,6 @@ fn execute_inner(store: &Store, args: &[Vec<u8>]) -> Result<Reply> {
         }
     })
 }
-pub fn execute(store: &Store, args: &[Vec<u8>]) -> Reply {
+pub fn execute(store: &impl Engine, args: &[Vec<u8>]) -> Reply {
     match execute_inner(store,args) { Ok(r)=>r, Err(e)=>err(&e.to_string()) }
 }

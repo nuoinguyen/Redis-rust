@@ -1,5 +1,6 @@
 //! Bounded optional group commit for unconditional SET. No success before commit.
-use crate::{protocol::Reply,storage::Store};
+use rustcache_protocol::Reply;
+use rustcache_hybrid::Store;
 use bytes::Bytes;
 use std::{sync::Arc,time::Duration};
 use tokio::{sync::{mpsc,oneshot},time::{timeout_at,Instant}};

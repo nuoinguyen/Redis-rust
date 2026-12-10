@@ -1,10 +1,13 @@
-use crate::storage::Store;
+use std::sync::atomic::AtomicU64;
+#[derive(Default)]
+pub struct Metrics { pub hits: AtomicU64, pub misses: AtomicU64, pub expired: AtomicU64, pub rejected: AtomicU64, pub evicted: AtomicU64, pub physical_rejected: AtomicU64, pub writer_acquires: AtomicU64, pub writer_wait_ns: AtomicU64, pub writer_wait_max_ns: AtomicU64, pub commit_attempts: AtomicU64, pub commit_errors: AtomicU64, pub commit_ns: AtomicU64, pub commit_max_ns: AtomicU64, pub group_commits: AtomicU64, pub group_writes: AtomicU64, pub group_rejections: AtomicU64 }
+pub type Snapshot=Arc<dyn Fn()->anyhow::Result<String>+Send+Sync>;
 use std::{sync::Arc,time::Duration};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::Semaphore,time::timeout};
 
 const LIMIT:usize=4096;
 const IO_TIMEOUT:Duration=Duration::from_secs(2);
-async fn respond(mut socket:TcpStream,store:Arc<Store>,work:Arc<Semaphore>)->anyhow::Result<()> {
+async fn respond(mut socket:TcpStream,store:Snapshot,work:Arc<Semaphore>)->anyhow::Result<()> {
     let mut buf=Vec::with_capacity(1024);
     let mut chunk=[0u8;1024];
     let complete=timeout(IO_TIMEOUT,async {
@@ -23,7 +26,7 @@ async fn respond(mut socket:TcpStream,store:Arc<Store>,work:Arc<Semaphore>)->any
     } else if first!=b"GET /metrics HTTP/1.1\r" && first!=b"GET /metrics HTTP/1.0\r" {
         ("404 Not Found","not found\n".to_owned())
     } else if let Ok(permit)=work.try_acquire_owned() {
-        match tokio::task::spawn_blocking(move||{let _permit=permit;store.prometheus()}).await {
+        match tokio::task::spawn_blocking(move||{let _permit=permit;store()}).await {
             Ok(Ok(body))=>("200 OK",body),
             _=>("503 Service Unavailable","metrics unavailable\n".into()),
         }
@@ -33,7 +36,7 @@ async fn respond(mut socket:TcpStream,store:Arc<Store>,work:Arc<Semaphore>)->any
     Ok(())
 }
 // Loopback-only, one request in flight, bounded HTTP parsing.
-pub async fn serve(listener:TcpListener,store:Arc<Store>,work:Arc<Semaphore>) {
+pub async fn serve(listener:TcpListener,store:Snapshot,work:Arc<Semaphore>) {
     loop {
         match listener.accept().await {
             Ok((socket,_))=>{let _=respond(socket,store.clone(),work.clone()).await;},
