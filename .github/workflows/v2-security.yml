@@ -6,6 +6,10 @@ on:
     paths:
       - '.github/workflows/v2-security.yml'
       - 'tests/acceptance/image_audit.py'
+      - 'tests/acceptance/v2_release_gate.py'
+      - 'tests/acceptance/audited_soak.py'
+      - 'tests/acceptance/test_v2_release_gate.py'
+      - '.github/workflows/v2-soak.yml'
       - 'tests/acceptance/dependency_audit.py'
       - 'tests/acceptance/hardened_runtime.py'
       - 'deploy/Dockerfile.v2'
