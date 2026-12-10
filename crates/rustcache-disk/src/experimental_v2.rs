@@ -238,7 +238,6 @@ fn read_snapshot<T:Clone>(db:&Database,chunk:usize,keys:&[&[u8]],now:Option<u64>
 // Test-only copy from real V1 tables. Source is an offline committed
 // snapshot, destination is a fresh database, one value buffered at a time.
 // A partial destination is never considered a migrated database.
-#[cfg(test)]
 const SOURCE:TableDefinition<&[u8],&[u8]>=TableDefinition::new("entries_v1");
 #[cfg(test)]
 fn copy_v1(source:&Database,dest:&Database,chunk:usize,quota:u64)->Result<()>{
@@ -250,6 +249,98 @@ fn copy_v1(source:&Database,dest:&Database,chunk:usize,quota:u64)->Result<()>{
         let change=BTreeMap::from([(k.value().to_vec(),Some(Value{bytes:raw[8..].to_vec(),expiry}))]);
         ensure!(apply(dest,chunk,quota,&change,true)?,"migration quota rejected");
     }Ok(())
+}
+
+/// Offline migration into a fresh destination (Unix only).
+/// Stop every source writer first and use trusted directories. The source
+/// redb handle remains exclusively open through publication. Opening redb
+/// may perform recovery; no application-level writes are made to V1.
+/// On an error after publication (e.g. directory fsync), a valid destination
+/// may remain. Inspect it rather than retrying with overwrite.
+#[cfg(unix)]
+pub fn migrate_v1(source:&Path,destination:&Path,page_cache:usize,chunk:usize,quota:u64)->Result<Integrity>{
+    migrate_v1_inner(source,destination,page_cache,chunk,quota,|_|Ok(()))
+}
+#[cfg(unix)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum MigrationPhase{CopiedRecord,Verified,Published}
+#[cfg(unix)]
+fn migrate_v1_inner(source:&Path,destination:&Path,page_cache:usize,chunk:usize,quota:u64,
+    mut checkpoint:impl FnMut(MigrationPhase)->Result<()>)->Result<Integrity>{
+    use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
+    use std::sync::atomic::{AtomicU64,Ordering};
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    // Resolve only the parent; the final component must not exist, even
+    // as a dangling symlink. hard_link below is the definitive no-clobber.
+    let name=destination.file_name().ok_or_else(||anyhow::anyhow!("missing destination filename"))?;
+    let parent=destination.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+    let destination=parent.join(name);
+    match fs::symlink_metadata(&destination){
+        Ok(_)=>anyhow::bail!("destination already exists"),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into()),
+    }
+    ensure!(fs::symlink_metadata(source)?.file_type().is_file(),"source must be a regular file");
+    let source=Database::builder().set_cache_size(page_cache).open(source)?;
+    let expected=crate::verify_schema(&source)?;
+    ensure!(expected.logical_bytes<=quota,"migration exceeds logical quota");
+    let dir=parent.join(format!(".rustcache-migrate-{}-{}-{}",std::process::id(),rustcache_expiration::now_ms(),NEXT.fetch_add(1,Ordering::Relaxed)));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    struct Staging(std::path::PathBuf);
+    impl Drop for Staging{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let staging=Staging(dir);
+    let path=staging.0.join("candidate.redb");
+    let target=ExperimentalDisk::create(&path,page_cache,chunk)?;
+    fs::set_permissions(&path,fs::Permissions::from_mode(0o600))?;
+    // Stream one borrowed V1 payload per write transaction. No whole
+    // dataset allocation and no intermediate full payload clone.
+    {
+        let read=source.begin_read()?;let rows=read.open_table(SOURCE)?;
+        for row in rows.iter()?{
+            let(k,v)=row?;let raw=v.value();
+            let expiry=Entry::expiry(raw)?.unwrap_or(0);
+            let tx=target.begin()?;
+            ensure!(tx.checked(||stage(&tx.tx,chunk,quota,[(k.value(),Some((&raw[8..],expiry)))]))?==Stage::Applied,"migration quota rejected");
+            tx.commit()?;
+            checkpoint(MigrationPhase::CopiedRecord)?;
+        }
+    }
+    // Close/reopen before checking both structure and exact bytes, not
+    // merely aggregate counts. Expired physical rows are preserved too.
+    drop(target);
+    let target=ExperimentalDisk::open(&path,page_cache)?;
+    ensure!(target.verify()?==expected,"migration integrity mismatch");
+    {
+        let src=source.begin_read()?;let old=src.open_table(SOURCE)?;
+        let dst=target.db.begin_read()?;let h=dst.open_table(HEAD)?;let d=dst.open_table(DATA)?;
+        for row in old.iter()?{
+            let(k,v)=row?;let id=k.value();let raw=v.value();
+            let expiry=Entry::expiry(raw)?.unwrap_or(0);let bytes=&raw[8..];
+            let head=h.get(id)?.ok_or_else(||anyhow::anyhow!("missing migrated key"))?;
+            ensure!(header(head.value())?==(expiry,bytes.len()),"migrated metadata mismatch");
+            if bytes.len()<=INLINE{
+                ensure!(&head.value()[16..]==bytes,"migrated inline mismatch");
+            }else{
+                for(j,part_bytes)in bytes.chunks(chunk).enumerate(){
+                    let p=part(id,j);let got=d.get(p.as_slice())?.ok_or_else(||anyhow::anyhow!("missing migrated chunk"))?;
+                    ensure!(got.value()==part_bytes,"migrated chunk mismatch");
+                }
+            }
+        }
+    }
+    drop(target);
+    ensure!(crate::verify_schema(&source)?==expected,"source integrity changed");
+    fs::File::open(&path)?.sync_all()?;
+    checkpoint(MigrationPhase::Verified)?;
+    // A same-filesystem hard link publishes atomically without replacing
+    // an existing name. The private staging name is never a live database.
+    fs::hard_link(&path,&destination)?;
+    fs::File::open(&parent)?.sync_all()?;
+    checkpoint(MigrationPhase::Published)?;
+    drop(staging);
+    fs::File::open(&parent)?.sync_all()?;
+    drop(source);
+    Ok(expected)
 }
 
 /// Isolated experimental database. The marker binds chunk size and inline
@@ -505,6 +596,105 @@ impl Transaction for ExperimentalTransaction{
 #[cfg(test)]
 mod tests{
 use super::*;
+
+#[cfg(unix)]
+#[test]
+fn offline_migration_publish_and_failure_contract()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-migrate-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let source=root.0.join("v1.redb");let dest=root.0.join("v2.redb");
+    let page=8*1024*1024;let chunk=60*1024;let quota=8*1024*1024;
+    let v1=Disk::open(source.to_str().unwrap(),page)?;
+    let changes=Mutations::from([
+        (vec![],Some(entry(vec![],0))),
+        (vec![0,255],Some(entry(vec![7;1024],1))),
+        (vec![0,255,0],Some(entry(vec![8;chunk+1],123))),
+        (vec![255;4096],Some(entry(vec![9;MAX],0))),
+    ]);
+    let tx=v1.begin()?;assert_eq!(tx.stage(quota,&changes)?,Stage::Applied);tx.commit()?;
+    let expected=v1.verify()?;drop(v1);
+    assert!(migrate_v1(&source,&dest,page,chunk,expected.logical_bytes-1).is_err());
+    assert!(!dest.exists());
+    for failure in [MigrationPhase::CopiedRecord,MigrationPhase::Verified]{
+        assert!(migrate_v1_inner(&source,&dest,page,chunk,quota,|phase|{
+            ensure!(phase!=failure,"injected migration error");Ok(())
+        }).is_err());
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(&root.0)?.count(),1);
+    }
+    // Another file appearing after verification must never be overwritten.
+    assert!(migrate_v1_inner(&source,&dest,page,chunk,quota,|phase|{
+        if phase==MigrationPhase::Verified{fs::write(&dest,b"external file")?;}
+        Ok(())
+    }).is_err());
+    assert_eq!(fs::read(&dest)?,b"external file");
+    fs::remove_file(&dest)?;
+    assert_eq!(migrate_v1(&source,&dest,page,chunk,quota)?,expected);
+    assert!(migrate_v1(&source,&dest,page,chunk,quota).is_err());
+    assert!(migrate_v1(&source,&source,page,chunk,quota).is_err());
+    let v2=ExperimentalDisk::open(&dest,page)?;
+    assert_eq!(v2.verify()?,expected);
+    let v1=Disk::open(source.to_str().unwrap(),page)?;
+    assert_eq!(v1.verify()?,expected);
+    for (id,want) in &changes{
+        let want=want.as_ref().unwrap();
+        for got in [v1.read(id)?.unwrap(),v2.read(id)?.unwrap()]{
+            assert_eq!(got.value,want.value);assert_eq!(got.expires_ms,want.expires_ms);
+        }
+    }
+    assert!(v2.read_live(&[0,255],1)?.is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_crash_child()->Result<()>{
+    let Some(root)=std::env::var_os("RUSTCACHE_TEST_V2_MIGRATION_CRASH_ROOT") else{return Ok(());};
+    let root=std::path::PathBuf::from(root);
+    let after=std::env::var("RUSTCACHE_TEST_V2_MIGRATION_CRASH_PHASE")?=="published";
+    migrate_v1_inner(&root.join("v1.redb"),&root.join("v2.redb"),8*1024*1024,60*1024,8*1024*1024,|phase|{
+        if (!after&&phase==MigrationPhase::CopiedRecord)||(after&&phase==MigrationPhase::Published){
+            // Exit without destructors, including staging cleanup.
+            std::process::exit(77);
+        }
+        Ok(())
+    })?;
+    anyhow::bail!("crash checkpoint not reached")
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_process_exit_before_and_after_publication()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-crash-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    for phase in ["copy","published"]{
+        let folder=root.0.join(phase);fs::create_dir(&folder)?;
+        let source=folder.join("v1.redb");let dest=folder.join("v2.redb");
+        let v1=Disk::open(source.to_str().unwrap(),8*1024*1024)?;
+        let changes=Mutations::from([(b"large".to_vec(),Some(entry(vec![11;1024*1024],100))),
+            (b"small".to_vec(),Some(entry(vec![12],0)))]);
+        let tx=v1.begin()?;assert_eq!(tx.stage(8*1024*1024,&changes)?,Stage::Applied);tx.commit()?;
+        let expected=v1.verify()?;drop(v1);
+        let status=std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact","experimental_v2::tests::migration_crash_child","--nocapture"])
+            .env("RUSTCACHE_TEST_V2_MIGRATION_CRASH_ROOT",&folder)
+            .env("RUSTCACHE_TEST_V2_MIGRATION_CRASH_PHASE",phase).status()?;
+        assert_eq!(status.code(),Some(77));
+        let v1=Disk::open(source.to_str().unwrap(),8*1024*1024)?;
+        assert_eq!(v1.verify()?,expected);drop(v1);
+        if phase=="copy"{
+            assert!(!dest.exists());
+            assert_eq!(migrate_v1(&source,&dest,8*1024*1024,60*1024,8*1024*1024)?,expected);
+        }
+        let v2=ExperimentalDisk::open(&dest,8*1024*1024)?;
+        assert_eq!(v2.verify()?,expected);
+        for(id,want)in &changes{
+            let got=v2.read(id)?.unwrap();let want=want.as_ref().unwrap();
+            assert_eq!(got.value,want.value);assert_eq!(got.expires_ms,want.expires_ms);
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn backend_trait_contract_v2()->Result<()>{
