@@ -11,3 +11,19 @@ Docker Desktop runs Linux in a VM; host resource numbers differ. Do not publish 
 ## Optional pressure admission
 
 Use RUSTCACHE_MEMORY_SAMPLE_FILE, MEMORY_HIGH_MB and MEMORY_LOW_MB (RUSTCACHE_ prefix) only with a verified cgroup memory.current source. Sample interval 250 ms; initial read failure prevents startup, subsequent failures block most requests. Hysteresis avoids repeated transitions near the high threshold. PING/INFO/DEL and connection control remain available; DEL still needs disk transaction headroom. Reclaimable page cache is included, so a sustained high reading may require operator action. The 2 GiB compose profile does not enable this guard by default. Smoke uses a synthetic sample file; real cgroup stress remains a separate gate.
+
+## Filesystem-full fault injection (manual Linux gate)
+
+Use a disposable 64 MiB tmpfs mount, never root or a shared mount. The test rejects non-tmpfs, nonempty and out-of-range mounts. It allocates an 8 MiB recovery reserve, writes 1 MiB transactions until storage rejects a write, releases the reserve, checks the database and verifies every acknowledged value after restart. The failing key may be committed or absent but never partially written.
+
+```sh
+cargo build
+mount_dir=$(mktemp -d)
+sudo mount -t tmpfs -o size=64m,uid=$(id -u),gid=$(id -g),mode=0700 tmpfs "$mount_dir"
+python3 tests/disk_full.py --mount "$mount_dir"
+# clean up even if the test fails
+sudo umount "$mount_dir"
+rmdir "$mount_dir"
+```
+
+This exercises real filesystem capacity when run, not SSD hardware fault or power loss. A failure blocks the gate. Script authoring is not acceptance evidence.

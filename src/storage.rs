@@ -3,7 +3,7 @@ use moka::sync::Cache;
 use bytes::Bytes;
 use crate::frequency::Frequency;
 use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
-use std::{collections::{BTreeMap, BinaryHeap, hash_map::RandomState}, hash::{Hash, Hasher}, sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{BTreeMap, BinaryHeap, hash_map::RandomState}, hash::{Hash, Hasher}, sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Instant, SystemTime, UNIX_EPOCH}};
 
 const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_v1");
 const EXPIRY: TableDefinition<&[u8], u8> = TableDefinition::new("expiry_v1");
@@ -33,7 +33,7 @@ impl Entry {
 pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64 }
 fn expiry_key(ts: u64, key: &[u8]) -> Vec<u8> { let mut b=ts.to_be_bytes().to_vec(); b.extend_from_slice(key); b }
 #[derive(Default)]
-struct Metrics { hits: AtomicU64, misses: AtomicU64, expired: AtomicU64, rejected: AtomicU64, evicted: AtomicU64, physical_rejected: AtomicU64 }
+struct Metrics { hits: AtomicU64, misses: AtomicU64, expired: AtomicU64, rejected: AtomicU64, evicted: AtomicU64, physical_rejected: AtomicU64, writer_acquires: AtomicU64, writer_wait_ns: AtomicU64, writer_wait_max_ns: AtomicU64, commit_attempts: AtomicU64, commit_errors: AtomicU64, commit_ns: AtomicU64, commit_max_ns: AtomicU64 }
 pub struct Store {
     db: Database,
     cache: Option<Cache<Vec<u8>, Arc<Entry>>>,
@@ -104,6 +104,29 @@ impl Store {
         } else {
             self.lock_keys(keys)
         }
+    }
+    fn lock_writer(&self)->Result<MutexGuard<'_,()>> {
+        let start=Instant::now();
+        let guard=self.writer_gate.lock().map_err(|_|anyhow!("writer gate poisoned"))?;
+        let ns=start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.metrics.writer_acquires.fetch_add(1,Ordering::Relaxed);
+        self.metrics.writer_wait_ns.fetch_add(ns,Ordering::Relaxed);
+        self.metrics.writer_wait_max_ns.fetch_max(ns,Ordering::Relaxed);
+        Ok(guard)
+    }
+    fn commit_measured(&self,tx:WriteTransaction)->Result<()> {
+        self.metrics.commit_attempts.fetch_add(1,Ordering::Relaxed);
+        let start=Instant::now();
+        let result=tx.commit();
+        let ns=start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.metrics.commit_ns.fetch_add(ns,Ordering::Relaxed);
+        self.metrics.commit_max_ns.fetch_max(ns,Ordering::Relaxed);
+        if let Err(e)=result {
+            self.metrics.commit_errors.fetch_add(1,Ordering::Relaxed);
+            self.fail_commit();
+            return Err(e.into());
+        }
+        Ok(())
     }
     fn ensure_healthy(&self)->Result<()> {
         if self.uncertain.load(Ordering::Acquire) {bail!("storage commit outcome uncertain; restart and verify database");}
@@ -214,7 +237,7 @@ impl Store {
         if changes.is_empty() {return Ok(());}
         // Lock order is shard(s) -> writer gate -> redb. The gate covers the
         // commit outcome so a new writer cannot pass admission before failure is latched.
-        let _writer=self.writer_gate.lock().map_err(|_|anyhow!("writer gate poisoned"))?;
+        let _writer=self.lock_writer()?;
         self.ensure_healthy()?;
         let tx=self.db.begin_write()?;
         // Soft pre-write file-length guard, not a filesystem-enforced quota.
@@ -226,7 +249,7 @@ impl Store {
         }
         let victims=self.plan_evictions(&tx,&mut changes)?;
         self.mutate(&tx,&changes)?;
-        if let Err(e)=tx.commit() {self.fail_commit();return Err(e.into());}
+        self.commit_measured(tx)?;
         self.metrics.evicted.fetch_add(victims as u64,Ordering::Relaxed);
         if let Some(c)=&self.cache { for (k,v) in changes { if let Some(e)=v {c.insert(k,Arc::new(e));} else {c.invalidate(&k);} } }
         Ok(())
@@ -307,7 +330,7 @@ impl Store {
         let now=now_ms(); let mut changes=BTreeMap::new();
         // Lock order is shard(s) -> writer gate -> redb. The gate covers the
         // commit outcome so a new writer cannot pass admission before failure is latched.
-        let _writer=self.writer_gate.lock().map_err(|_|anyhow!("writer gate poisoned"))?;
+        let _writer=self.lock_writer()?;
         self.ensure_healthy()?;
         let tx=self.db.begin_write()?;
         {
@@ -326,7 +349,7 @@ impl Store {
             }
         }
         self.mutate(&tx,&changes)?;
-        if let Err(e)=tx.commit() {self.fail_commit();return Err(e.into());}
+        self.commit_measured(tx)?;
         if let Some(cache)=&self.cache {
             for key in changes.keys() {cache.invalidate(key);}
         }
@@ -348,6 +371,8 @@ impl Store {
             ("memory_sample_bytes","gauge",""),("memory_high_bytes","gauge",""),("memory_low_bytes","gauge",""),
             ("memory_pressure_rejections","counter","_total"),("memory_sample_errors","counter","_total"),
             ("lfu_tracking_bytes","gauge",""),
+            ("writer_acquires","counter","_total"),("writer_wait_ns","counter","_total"),("writer_wait_max_ns","gauge",""),
+            ("commit_attempts","counter","_total"),("commit_errors","counter","_total"),("commit_ns","counter","_total"),("commit_max_ns","gauge",""),
         ] {
             let prefix=format!("{key}:");
             if let Some(value)=info.lines().find_map(|line| line.strip_prefix(&prefix)) {
@@ -366,6 +391,11 @@ impl Store {
         output.push_str(&format!("storage_commit_uncertain:{}\r\n",self.uncertain.load(Ordering::Acquire) as u8));
         output.push_str(&self.pressure.info());
         output.push_str(&format!("lfu_tracking_bytes:{}\r\n",self.frequency.as_ref().map_or(0,Frequency::tracking_bytes)));
+        for (name,counter) in [
+            ("writer_acquires",&self.metrics.writer_acquires),("writer_wait_ns",&self.metrics.writer_wait_ns),
+            ("writer_wait_max_ns",&self.metrics.writer_wait_max_ns),("commit_attempts",&self.metrics.commit_attempts),
+            ("commit_errors",&self.metrics.commit_errors),("commit_ns",&self.metrics.commit_ns),("commit_max_ns",&self.metrics.commit_max_ns)
+        ] {output.push_str(&format!("{name}:{}\r\n",counter.load(Ordering::Relaxed)));}
         Ok(output.into_bytes())
     }
 }

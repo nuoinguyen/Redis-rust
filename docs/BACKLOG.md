@@ -54,3 +54,5 @@ B1: optional sampled pressure admission with hysteresis, absolute frame deadline
 ## v0.1.6 increment
 
 B2/B3: shared immutable payloads, stack parser ranges, borrowed MSET, optional fixed-memory approximate LFU policy and rollback regression. Remaining: measured single-writer contention and eviction quality, real ENOSPC/cgroup test, fair NVMe benchmark, unified acceptance. No storage sharding without cross-key atomicity design and evidence.
+
+BB07 follow-up: writer wait and commit timing instrumentation implemented; isolated filesystem-full recovery test authored. ENOSPC execution, real cgroup stress and comparative NVMe measurements remain open.
