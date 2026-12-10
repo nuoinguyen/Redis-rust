@@ -1,6 +1,7 @@
 mod command;
 mod protocol;
 mod storage;
+mod metrics;
 
 use anyhow::{bail, Context, Result};
 use bytes::BytesMut;
@@ -85,6 +86,14 @@ async fn main() -> Result<()> {
     let hot:u64=setting("RUSTCACHE_HOT_CACHE_MB","128")?;
     let mode=env::var("RUSTCACHE_MODE").unwrap_or_else(|_| "hybrid".into());
     let quota_mb:u64=setting("RUSTCACHE_LOGICAL_QUOTA_MB","102400")?;
+    let physical_mb:u64=setting("RUSTCACHE_PHYSICAL_HIGH_WATER_MB","0")?;
+    if physical_mb>u64::MAX/(1024*1024) {bail!("invalid physical high-water mark");}
+    let eviction=match env::var("RUSTCACHE_DISK_EVICTION").unwrap_or_else(|_| "noeviction".into()).as_str() {
+        "noeviction"=>false, "allkeys-storage-order"=>true, _=>bail!("invalid disk eviction policy")
+    };
+    let metrics_addr=env::var("RUSTCACHE_METRICS_ADDR").ok().filter(|s|!s.is_empty())
+        .map(|s| s.parse::<std::net::SocketAddr>()).transpose()?;
+    if metrics_addr.is_some_and(|a|!a.ip().is_loopback()) {bail!("metrics address must be loopback");}
     let cleanup_ms:u64=setting("RUSTCACHE_CLEANUP_MS","1000")?;
     let cleanup_batch:usize=setting("RUSTCACHE_CLEANUP_BATCH","256")?;
     if quota_mb==0 || quota_mb>u64::MAX/(1024*1024) || !(10..=60000).contains(&cleanup_ms) || !(1..=4096).contains(&cleanup_batch) {bail!("invalid storage limits");}
@@ -99,9 +108,13 @@ async fn main() -> Result<()> {
     let password=env::var("RUSTCACHE_PASSWORD").ok().filter(|s| !s.is_empty()).map(|s| Arc::new(s.into_bytes()));
     if password.as_ref().is_some_and(|p| p.len()>4096) {bail!("password too long");}
     if !addr.ip().is_loopback() && password.is_none() {bail!("password required for non-loopback bind");}
-    let store=Arc::new(storage::Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024).context("open storage")?);
+    let store=Arc::new(storage::Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?);
     let work=Arc::new(Semaphore::new(max_work)); let slots=Arc::new(Semaphore::new(max_conn));
     let listener=TcpListener::bind(addr).await?;
+    let metrics_task=if let Some(addr)=metrics_addr {
+        let listener=TcpListener::bind(addr).await.context("bind metrics")?;
+        Some(tokio::spawn(metrics::serve(listener,store.clone(),work.clone())))
+    } else {None};
     let cleanup_store=store.clone(); let cleanup_work=work.clone();
     let cleaner=tokio::spawn(async move {
         let mut ticker=tokio::time::interval(Duration::from_millis(cleanup_ms));
@@ -130,6 +143,7 @@ async fn main() -> Result<()> {
             _=&mut shutdown=>break,
         }
     }
+    if let Some(task)=metrics_task {task.abort(); let _=task.await;}
     cleaner.abort();
     let _ = cleaner.await;
     drop(listener);

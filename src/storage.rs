@@ -27,18 +27,21 @@ impl Entry {
 pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64 }
 fn expiry_key(ts: u64, key: &[u8]) -> Vec<u8> { let mut b=ts.to_be_bytes().to_vec(); b.extend_from_slice(key); b }
 #[derive(Default)]
-struct Metrics { hits: AtomicU64, misses: AtomicU64, expired: AtomicU64, rejected: AtomicU64 }
+struct Metrics { hits: AtomicU64, misses: AtomicU64, expired: AtomicU64, rejected: AtomicU64, evicted: AtomicU64, physical_rejected: AtomicU64 }
 pub struct Store {
     db: Database,
     cache: Option<Cache<Vec<u8>, Arc<Entry>>>,
     locks: Vec<Mutex<()>>,
     hasher: RandomState,
     quota: u64,
+    path: std::path::PathBuf,
+    physical_high_water: u64,
+    eviction: bool,
     metrics: Metrics,
 }
 pub enum Change<T> { Keep(T), Put(Entry, T), Delete(T) }
 impl Store {
-    pub fn open(path: &str, page_cache: usize, hot_cache: u64, quota: u64) -> Result<Self> {
+    pub fn open(path: &str, page_cache: usize, hot_cache: u64, quota: u64, physical_high_water: u64, eviction: bool) -> Result<Self> {
         let db = Database::builder().set_cache_size(page_cache).create(path)?;
         // Upgrade an old v1 database once, without loading the dataset into RAM.
         let txn = db.begin_write()?;
@@ -60,7 +63,7 @@ impl Store {
         txn.commit()?;
         let cache = (hot_cache > 0).then(|| Cache::builder().max_capacity(hot_cache)
             .weigher(|k: &Vec<u8>, v: &Arc<Entry>| (k.len().saturating_add(v.value.len()).saturating_add(128)).min(u32::MAX as usize) as u32).build());
-        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, metrics: Metrics::default() })
+        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, metrics: Metrics::default() })
     }
     fn shard(&self, key: &[u8]) -> usize {
         use std::hash::BuildHasher;
@@ -69,6 +72,15 @@ impl Store {
     fn lock_keys<'a>(&'a self, keys: impl IntoIterator<Item=&'a [u8]>) -> Result<Vec<MutexGuard<'a, ()>>> {
         let ids:BTreeSet<_>=keys.into_iter().map(|k| self.shard(k)).collect();
         ids.into_iter().map(|id| self.locks[id].lock().map_err(|_| anyhow!("shard lock poisoned"))).collect()
+    }
+    // Optional eviction can affect unrelated keys. Use ordered global shard
+    // acquisition in that mode to keep victim invalidation and publication atomic.
+    fn lock_for_mutation<'a>(&'a self, keys: impl IntoIterator<Item=&'a [u8]>) -> Result<Vec<MutexGuard<'a, ()>>> {
+        if self.eviction {
+            self.locks.iter().map(|lock| lock.lock().map_err(|_| anyhow!("shard lock poisoned"))).collect()
+        } else {
+            self.lock_keys(keys)
+        }
     }
     fn read(&self,key:&[u8]) -> Result<Option<Arc<Entry>>> {
         if let Some(e)=self.cache.as_ref().and_then(|c| c.get(key)) { self.metrics.hits.fetch_add(1,Ordering::Relaxed); return Ok(Some(e)); }
@@ -104,14 +116,55 @@ impl Store {
         meta.insert(USED,total)?;
         Ok(())
     }
-    fn commit_changes(&self, changes:BTreeMap<Vec<u8>,Option<Entry>>) -> Result<()> {
+    // Plan a bounded allkeys eviction inside the same transaction as the
+    // incoming write. Victims are chosen in storage order, not advertised as LRU.
+    // Incoming keys are protected; failed admissions roll back all victims.
+    fn plan_evictions(&self, tx:&WriteTransaction, changes:&mut BTreeMap<Vec<u8>,Option<Entry>>) -> Result<usize> {
+        if !self.eviction || !changes.values().any(Option::is_some) { return Ok(0); }
+        let table=tx.open_table(TABLE)?;
+        let meta=tx.open_table(META)?;
+        let before=meta.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
+        let mut total=before;
+        for (key,new) in changes.iter() {
+            if let Some(old)=table.get(key.as_slice())? {
+                total=total.checked_sub((key.len()+old.value().len()) as u64).ok_or_else(||anyhow!("quota underflow"))?;
+            }
+            if let Some(e)=new { total=total.checked_add(e.size(key)).ok_or_else(||anyhow!("quota overflow"))?; }
+        }
+        if total<=self.quota || total<=before { return Ok(0); }
+        let mut victims=0usize;
+        for row in table.iter()?.take(4096) {
+            let (key,value)=row?;
+            if changes.contains_key(key.value()) { continue; }
+            total=total.checked_sub((key.value().len()+value.value().len()) as u64).ok_or_else(||anyhow!("quota underflow"))?;
+            changes.insert(key.value().to_vec(),None);
+            victims+=1;
+            if total<=self.quota || victims>=256 { break; }
+        }
+        if total>self.quota {
+            self.metrics.rejected.fetch_add(1,Ordering::Relaxed);
+            bail!("logical disk quota exceeded; eviction budget exhausted");
+        }
+        Ok(victims)
+    }
+    fn commit_changes(&self, mut changes:BTreeMap<Vec<u8>,Option<Entry>>) -> Result<()> {
         if changes.is_empty() {return Ok(());}
-        let tx=self.db.begin_write()?; self.mutate(&tx,&changes)?; tx.commit()?;
+        let tx=self.db.begin_write()?;
+        // Soft pre-write file-length guard, not a filesystem-enforced quota.
+        // Deletions/expiration remain available for recovery.
+        if self.physical_high_water>0 && changes.values().any(Option::is_some)
+            && std::fs::metadata(&self.path)?.len()>=self.physical_high_water {
+            self.metrics.physical_rejected.fetch_add(1,Ordering::Relaxed);
+            bail!("physical file high-water mark reached");
+        }
+        let victims=self.plan_evictions(&tx,&mut changes)?;
+        self.mutate(&tx,&changes)?; tx.commit()?;
+        self.metrics.evicted.fetch_add(victims as u64,Ordering::Relaxed);
         if let Some(c)=&self.cache { for (k,v) in changes { if let Some(e)=v {c.insert(k,Arc::new(e));} else {c.invalidate(&k);} } }
         Ok(())
     }
     pub fn apply<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<Change<T>>) -> Result<T> {
-        let _guard=self.lock_keys([key])?;
+        let _guard=self.lock_for_mutation([key])?;
         let old=self.read(key)?; let now=now_ms();
         let expired=old.as_ref().is_some_and(|e|!e.live(now));
         let change=f(old.as_deref().filter(|e|e.live(now)),now)?;
@@ -136,7 +189,7 @@ impl Store {
         Ok(result)
     }
     pub fn mset(&self, pairs:&[(Vec<u8>,Vec<u8>)]) -> Result<()> {
-        let _guards=self.lock_keys(pairs.iter().map(|(k,_)|k.as_slice()))?;
+        let _guards=self.lock_for_mutation(pairs.iter().map(|(k,_)|k.as_slice()))?;
         let changes=pairs.iter().map(|(k,v)|(k.clone(),Some(Entry{value:v.clone(),expires_ms:None}))).collect();
         self.commit_changes(changes)
     }
@@ -164,10 +217,30 @@ impl Store {
         let count=changes.len(); self.commit_changes(changes)?;
         self.metrics.expired.fetch_add(count as u64,Ordering::Relaxed); Ok(count)
     }
+    pub fn prometheus(&self) -> Result<String> {
+        let info=String::from_utf8(self.info()?)?;
+        let mut out=String::new();
+        for (key,kind,suffix) in [
+            ("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),
+            ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),
+            ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),
+            ("l1_hits","counter","_total"),("l1_misses","counter","_total"),
+            ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
+            ("evicted_keys","counter","_total"),("physical_rejections","counter","_total"),
+        ] {
+            let prefix=format!("{key}:");
+            if let Some(value)=info.lines().find_map(|line| line.strip_prefix(&prefix)) {
+                let name=format!("rustcache_{key}{suffix}");
+                out.push_str(&format!("# TYPE {name} {kind}\n{name} {value}\n"));
+            }
+        }
+        Ok(out)
+    }
     pub fn info(&self) -> Result<Vec<u8>> {
         let tx=self.db.begin_read()?; let t=tx.open_table(META)?;
         let used=t.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
+        let physical=std::fs::metadata(&self.path)?.len();
         let (entries,weight)=self.cache.as_ref().map(|c|(c.entry_count(),c.weighted_size())).unwrap_or((0,0));
-        Ok(format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed)).into_bytes())
+        Ok(format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\nphysical_file_bytes:{physical}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed)).into_bytes())
     }
 }

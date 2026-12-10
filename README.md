@@ -35,3 +35,10 @@ Use a dedicated branch, run GitHub Actions and review build evidence before merg
 - `RUSTCACHE_CONNECTION_BUDGET_MB` (default 4096) limits configured connections at 32 MiB reservation per connection. This is an admission bound, **not** a hard RSS/cgroup limit. Storage caches, allocations and OS page cache need separate budgeting.
 - Unix SIGTERM follows the shutdown path; clients get a bounded drain interval. Large empty receive buffers are released.
 - Physical disk quotas/eviction, Prometheus HTTP endpoint and full performance benchmarks are still pending. Use a filesystem quota and container memory limit where appropriate.
+
+## Batch 04 (v0.1.3)
+
+- `RUSTCACHE_DISK_EVICTION=noeviction` (default) rejects logical quota growth; opt in to `allkeys-storage-order` for atomic bounded victim deletion (up to 256 victims, 4096 rows scanned). This policy is not LRU/LFU. It locks all shards on single-key and MSET operations in this mode; benchmark before enabling.
+- `RUSTCACHE_PHYSICAL_HIGH_WATER_MB=0` disables the soft pre-write file-length guard. Positive values reject puts once current file length reaches the threshold; commits can overshoot, deletes can also allocate pages, and no hard physical capacity or compaction is promised. Use an OS filesystem quota and leave recovery headroom.
+- `RUSTCACHE_METRICS_ADDR=127.0.0.1:9091` enables a bounded loopback-only HTTP /metrics endpoint. It is disabled by default.
+- `python3 tests/benchmark.py --port 6380 --clients 8 --operations 10000` runs an opt-in latency/throughput workload against an isolated cache. Set password via environment if needed; eviction can affect unrelated keys, so never run on a shared instance.

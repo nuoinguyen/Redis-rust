@@ -25,9 +25,10 @@ class Client:
         raise AssertionError(line)
     def cmd(self,*args):self.s.sendall(self.frame(*args));return self.read()
 
-def start(path,mode,quota=16):
+def start(path,mode,quota=16,extra=None):
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     env={**os.environ,'RUSTCACHE_ADDR':f'127.0.0.1:{port}','RUSTCACHE_DB':str(path),'RUSTCACHE_MODE':mode,'RUSTCACHE_PASSWORD':'test-only','RUSTCACHE_HOT_CACHE_MB':'1','RUSTCACHE_PAGE_CACHE_MB':'8','RUSTCACHE_LOGICAL_QUOTA_MB':str(quota),'RUSTCACHE_CLEANUP_MS':'50'}
+    env.update(extra or {})
     p=subprocess.Popen([str(BIN)],env=env)
     for _ in range(100):
         if p.poll() is not None:raise RuntimeError(f'server exited {p.returncode}')
@@ -105,10 +106,48 @@ def quota_test(path):
             assert c.cmd('MSET','a',b'y'*200000,'b',b'z'*200000)==b'OK'
     finally:p.kill();p.wait()
     print('quota atomic rollback: PASS')
+def eviction_test(path):
+    p,port=start(path,'hybrid',1,{'RUSTCACHE_DISK_EVICTION':'allkeys-storage-order'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('SET','victim',b'x'*700000)==b'OK'
+            assert c.cmd('GET','victim')==b'x'*700000
+            assert c.cmd('SET','new',b'y'*500000)==b'OK'
+            assert c.cmd('MGET','victim','new')==[None,b'y'*500000]
+            assert c.cmd('SET','too-big',b'z'*1200000)[0]=='error'
+            assert c.cmd('GET','new')==b'y'*500000
+            assert b'evicted_keys:1' in c.cmd('INFO')
+    finally:p.kill();p.wait()
+    print('atomic eviction and rollback: PASS')
+
+def metrics_test(path):
+    import urllib.request, urllib.error
+    with socket.socket() as s:s.bind(('127.0.0.1',0));metrics_port=s.getsockname()[1]
+    p,port=start(path,'disk',16,{'RUSTCACHE_METRICS_ADDR':f'127.0.0.1:{metrics_port}'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('SET','key','value')==b'OK'
+            assert c.cmd('GET','key')==b'value'
+        url=f'http://127.0.0.1:{metrics_port}'
+        with urllib.request.urlopen(url+'/metrics',timeout=5) as response:
+            body=response.read()
+            assert b'rustcache_logical_bytes 16' in body
+            assert b'rustcache_physical_file_bytes ' in body
+            assert b'rustcache_l1_misses_total ' in body
+        try:urllib.request.urlopen(url+'/unknown',timeout=5)
+        except urllib.error.HTTPError as e:assert e.code==404
+        else:raise AssertionError('unknown metrics path accepted')
+    finally:p.kill();p.wait()
+    print('Prometheus endpoint: PASS')
+
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as temp:
         for mode in ('disk','hybrid'):run(pathlib.Path(temp)/f'{mode}.redb',mode)
         quota_test(pathlib.Path(temp)/'quota.redb')
+        eviction_test(pathlib.Path(temp)/'eviction.redb')
+        metrics_test(pathlib.Path(temp)/'metrics.redb')
         p,port=start(pathlib.Path(temp)/'shutdown.redb','disk')
         try:
             with Client(port) as c:
