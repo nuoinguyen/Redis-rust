@@ -434,9 +434,9 @@ pub struct CompactionReport{
     pub before:StorageStats,
     pub after:StorageStats,
     pub compacted:bool,
+    pub content_verified:bool,
 }
-fn storage_stats(disk:&ExperimentalDisk,path:&Path)->Result<StorageStats>{
-    let integrity=disk.verify()?;
+fn storage_stats(disk:&ExperimentalDisk,path:&Path,integrity:Integrity)->Result<StorageStats>{
     let tx=disk.db.begin_write()?;
     let stats=tx.stats()?;
     let file=fs::metadata(path)?;
@@ -461,17 +461,24 @@ fn storage_stats(disk:&ExperimentalDisk,path:&Path)->Result<StorageStats>{
 pub fn compact_offline(path:&Path,page_cache:usize)->Result<CompactionReport>{
     ensure!(fs::symlink_metadata(path)?.file_type().is_file(),"database must be a regular file");
     let mut disk=ExperimentalDisk::open(path,page_cache)?;
-    let before=storage_stats(&disk,path)?;
+    // Compare content under the same process-local hash seeds. This is a
+    // bounded-memory accidental-corruption check, not a cryptographic digest
+    // or portable evidence of authenticity.
+    let seeds=[std::collections::hash_map::RandomState::new(),std::collections::hash_map::RandomState::new()];
+    let (integrity,before_content)=disk.verify_content(Some(&seeds))?;
+    let before=storage_stats(&disk,path,integrity)?;
     let compacted=disk.db.compact()?;
-    let after=storage_stats(&disk,path)?;
+    let (integrity,after_content)=disk.verify_content(Some(&seeds))?;
+    let after=storage_stats(&disk,path,integrity)?;
     ensure!(after.integrity==before.integrity,"compaction integrity changed");
-    Ok(CompactionReport{before,after,compacted})
+    ensure!(before_content==after_content,"compaction content changed");
+    Ok(CompactionReport{before,after,compacted,content_verified:true})
 }
 /// Offline diagnostic only; does not compact or create a database.
 pub fn inspect_storage(path:&Path,page_cache:usize)->Result<StorageStats>{
     ensure!(fs::symlink_metadata(path)?.file_type().is_file(),"database must be a regular file");
     let disk=ExperimentalDisk::open(path,page_cache)?;
-    storage_stats(&disk,path)
+    storage_stats(&disk,path,disk.verify()?)
 }
 
 /// Isolated experimental database. The marker binds chunk size and inline
@@ -583,12 +590,26 @@ impl ExperimentalDisk{
     /// No payload materialization; checks structural integrity, not a
     /// cryptographic checksum of user payload bytes.
     pub fn verify(&self)->Result<Integrity>{
+        Ok(self.verify_content(None)?.0)
+    }
+    // Hash the ordered logical record representation during structural
+    // verification. Each key, header and chunk is length-delimited by Hash
+    // for byte slices. No per-value materialization or additional disk pass.
+    fn verify_content(&self,seeds:Option<&[std::collections::hash_map::RandomState;2]>)->Result<(Integrity,Option<[u64;2]>)>{
+        use std::hash::{BuildHasher,Hash,Hasher};
+        let mut hashes=seeds.map(|s|[s[0].build_hasher(),s[1].build_hasher()]);
+        if let Some(hashes)=&mut hashes{
+            for hash in hashes{VERSION.hash(hash);self.chunk.hash(hash);INLINE.hash(hash);}
+        }
         let tx=self.db.begin_read()?;
         let h=tx.open_table(HEAD)?;let d=tx.open_table(DATA)?;let t=tx.open_table(TTL)?;let m=tx.open_table(META)?;
         let(mut count,mut expiries,mut chunks,mut logical)=(0u64,0u64,0u64,0u64);
         for row in h.iter()?{
             let(k,v)=row?;let id=k.value();ensure!(id.len()<=4096,"oversized key");
             let(expiry,len)=header(v.value())?;
+            if let Some(hashes)=&mut hashes{
+                for hash in hashes{0u8.hash(hash);id.hash(hash);v.value().hash(hash);}
+            }
             count=count.checked_add(1).ok_or_else(||anyhow::anyhow!("entry count overflow"))?;
             logical=logical.checked_add(charge(id,len)).ok_or_else(||anyhow::anyhow!("quota overflow"))?;
             let count_parts=parts(len,self.chunk);
@@ -596,13 +617,17 @@ impl ExperimentalDisk{
             for j in 0..count_parts{
                 let v=d.get(key.as_mut().expect("chunk key initialized").at(j))?.ok_or_else(||anyhow::anyhow!("missing chunk"))?;
                 ensure!(v.value().len()==(len-j*self.chunk).min(self.chunk),"invalid chunk length");
+                if let Some(hashes)=&mut hashes{
+                    for hash in hashes{1u8.hash(hash);j.hash(hash);v.value().hash(hash);}
+                }
                 chunks+=1;
             }
             if expiry!=0{ensure!(t.get(ttl(id,expiry).as_slice())?.is_some(),"missing expiry index");expiries+=1;}
         }
         ensure!(h.len()?==count&&d.len()?==chunks&&t.len()?==expiries,"orphan record");
         ensure!(m.get(USED)?.map(|v|v.value())==Some(logical),"quota mismatch");
-        Ok(Integrity{entries:count,ttl_entries:expiries,logical_bytes:logical})
+        let integrity=Integrity{entries:count,ttl_entries:expiries,logical_bytes:logical};
+        Ok((integrity,hashes.map(|h|[h[0].finish(),h[1].finish()])))
     }
 }
 fn entry(bytes:Vec<u8>,expiry:u64)->Entry{
@@ -936,6 +961,37 @@ fn chunk_delta_writes_preserve_unchanged_pages()->Result<()>{
 }
 
 #[test]
+fn content_verification_detects_equal_length_payload_and_expiry_changes()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-content-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let chunk=60*1024;
+    let disk=ExperimentalDisk::create(&root.0.join("db"),8*1024*1024,chunk)?;
+    let quota=8*1024*1024;
+    let seeds=[std::collections::hash_map::RandomState::new(),std::collections::hash_map::RandomState::new()];
+    let original=value(chunk+1,3,100);
+    let inline=value(INLINE,4,200);
+    assert!(disk.apply(quota,&Changes::from([(b"a".to_vec(),Some(original.clone())),(b"b".to_vec(),Some(inline.clone()))]))?);
+    let before=disk.verify_content(Some(&seeds))?;
+    assert_eq!(disk.verify_content(Some(&seeds))?,before);
+    assert_eq!(disk.verify_content(None)?,(before.0,None));
+    let mut changed=original.clone();changed.bytes[chunk]^=1;
+    assert!(disk.apply(quota,&Changes::from([(b"a".to_vec(),Some(changed))]))?);
+    let after=disk.verify_content(Some(&seeds))?;
+    assert_eq!(after.0,before.0);assert_ne!(after.1,before.1);
+    assert!(disk.apply(quota,&Changes::from([(b"a".to_vec(),Some(original))]))?);
+    assert_eq!(disk.verify_content(Some(&seeds))?,before);
+    let mut changed=inline.clone();changed.bytes[0]^=1;
+    assert!(disk.apply(quota,&Changes::from([(b"b".to_vec(),Some(changed))]))?);
+    let after=disk.verify_content(Some(&seeds))?;
+    assert_eq!(after.0,before.0);assert_ne!(after.1,before.1);
+    assert!(disk.apply(quota,&Changes::from([(b"b".to_vec(),Some(inline))]))?);
+    assert!(disk.change_expiry(b"b",(200,INLINE),201)?);
+    let after=disk.verify_content(Some(&seeds))?;
+    assert_eq!(after.0,before.0);assert_ne!(after.1,before.1);
+    Ok(())
+}
+
+#[test]
 fn offline_compaction_preserves_exact_payload_and_expiry()->Result<()>{
     let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-compact-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
     fs::create_dir(&root.0)?;
@@ -966,6 +1022,7 @@ fn offline_compaction_preserves_exact_payload_and_expiry()->Result<()>{
     let report=compact_offline(&path,page)?;
     assert_eq!(report.before.integrity,before.integrity);
     assert_eq!(report.after.integrity,expected);
+    assert!(report.content_verified);
     let reopened=ExperimentalDisk::open(&path,page)?;
     verify(&reopened.db,chunk,&model)?;
     println!("v2_compaction compacted={} logical_bytes={} file_before={} file_after={} allocated_before={:?} allocated_after={:?} fragmented_before={} fragmented_after={}",

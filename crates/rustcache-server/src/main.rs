@@ -49,7 +49,7 @@ async fn main() -> Result<()> {
                 }
                 [flag] if flag=="--compact"=>{
                     let r=v2::compact_offline(db,page_bytes)?;
-                    println!("integrity=ok compacted={} file_before_bytes={} file_after_bytes={} allocated_before={:?} allocated_after={:?}",r.compacted,r.before.file_bytes,r.after.file_bytes,r.before.allocated_file_bytes,r.after.allocated_file_bytes);
+                    println!("integrity=ok compacted={} content_verified={} file_before_bytes={} file_after_bytes={} allocated_before={:?} allocated_after={:?}",r.compacted,r.content_verified,r.before.file_bytes,r.after.file_bytes,r.before.allocated_file_bytes,r.after.allocated_file_bytes);
                     return Ok(());
                 }
                 #[cfg(unix)]
