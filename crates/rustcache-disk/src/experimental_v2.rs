@@ -722,23 +722,51 @@ impl Transaction for ExperimentalTransaction{
             Ok((last,count))
         })
     }
-    fn prune_expired(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
+    fn prune_expired(&self,_quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
         self.checked(||{
-            let mut changes=Mutations::new();let mut dirty=false;
-            {
-                let h=self.tx.open_table(HEAD)?;let mut t=self.tx.open_table(TTL)?;
-                for(ts,id)in candidates{
-                    ensure!(*ts!=0&&id.len()<=4096,"invalid expiry candidate");
-                    let expiry=h.get(id.as_slice())?.map(|v|meta(id,v.value())).transpose()?.and_then(|m|m.expires_ms);
-                    if expiry==Some(*ts)&&*ts<=now{changes.insert(id.clone(),None);}
-                    else if expiry!=Some(*ts){dirty|=t.remove(ttl(id,*ts).as_slice())?.is_some();}
+            ensure!(candidates.len()<=4096,"expiry batch too large");
+            if candidates.is_empty(){return Ok((Vec::new(),false));}
+            let mut h=self.tx.open_table(HEAD)?;
+            let mut d=self.tx.open_table(DATA)?;
+            let mut t=self.tx.open_table(TTL)?;
+            let mut m=self.tx.open_table(META)?;
+            let before=m.get(USED)?.ok_or_else(||anyhow::anyhow!("missing quota"))?.value();
+            let mut used=before;
+            let mut deleted=Vec::new();
+            let mut dirty=false;
+            for(ts,id)in candidates{
+                ensure!(*ts!=0&&id.len()<=4096,"invalid expiry candidate");
+                let current=h.get(id.as_slice())?.map(|v|header(v.value())).transpose()?;
+                let index=ttl(id,*ts);
+                match current{
+                    Some((actual,len)) if actual==*ts=>{
+                        if *ts>now{continue;}
+                        // The current write snapshot still matches the
+                        // candidate. Validate quota and index before deleting.
+                        used=used.checked_sub(charge(id,len)).ok_or_else(||anyhow::anyhow!("quota underflow"))?;
+                        ensure!(t.get(index.as_slice())?.is_some(),"missing expiry index");
+                        let count=parts(len,self.chunk);
+                        let mut key=(count!=0).then(||PartKey::new(id));
+                        for j in 0..count{
+                            let p=key.as_mut().expect("chunk key initialized").at(j);
+                            let removed=d.remove(p)?.ok_or_else(||anyhow::anyhow!("missing expired chunk"))?;
+                            ensure!(removed.value().len()==(len-j*self.chunk).min(self.chunk),"invalid expired chunk length");
+                        }
+                        ensure!(h.remove(id.as_slice())?.is_some(),"missing expired header");
+                        ensure!(t.remove(index.as_slice())?.is_some(),"missing expiry index");
+                        deleted.push(id.clone());dirty=true;
+                    }
+                    _=>{
+                        // Renewed, removed or duplicate candidate: remove
+                        // only the stale index, never the replacement value.
+                        dirty|=t.remove(index.as_slice())?.is_some();
+                    }
                 }
             }
-            if !changes.is_empty(){
-                ensure!(stage(&self.tx,self.chunk,quota,entries(&changes))?==Stage::Applied,"cleanup quota rejected");
-                dirty=true;
-            }
-            Ok((changes.into_keys().collect(),dirty))
+            // Deletions always shrink quota, even above a lowered limit.
+            if used!=before{m.insert(USED,used)?;}
+            deleted.sort_unstable();
+            Ok((deleted,dirty))
         })
     }
     fn commit(self)->Result<()>{ExperimentalTransaction::commit(self)}
@@ -748,6 +776,56 @@ impl Transaction for ExperimentalTransaction{
 mod tests{
 use super::*;
 
+#[test]
+fn online_prune_single_pass_preserves_renewals_and_rolls_back_corruption()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-online-prune-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let chunk=60*1024;
+    let disk=ExperimentalDisk::create(&root.0.join("db"),8*1024*1024,chunk)?;
+    let quota=8*1024*1024;
+    let renewed=value(chunk+1,3,300);
+    assert!(disk.apply(quota,&Changes::from([
+        (b"a".to_vec(),Some(value(0,1,100))),
+        (b"b".to_vec(),Some(value(chunk+1,2,100))),
+        (b"r".to_vec(),Some(renewed.clone())),
+    ]))?);
+    let before=disk.verify()?;
+    let tx=disk.db.begin_write()?;
+    {let mut t=tx.open_table(TTL)?;t.insert(ttl(b"r",100).as_slice(),0)?;}
+    tx.commit()?;
+    // Mixed stale, duplicate, future and valid candidates. Lowered quota
+    // cannot reject a deletion, and renewed payload remains untouched.
+    let candidates=vec![(100,b"r".to_vec()),(100,b"b".to_vec()),(100,b"a".to_vec()),
+                        (100,b"b".to_vec()),(300,b"r".to_vec())];
+    let tx=disk.begin()?;
+    let(deleted,dirty)=Transaction::prune_expired(&tx,1,&candidates,100)?;
+    assert_eq!(deleted,vec![b"a".to_vec(),b"b".to_vec()]);assert!(dirty);
+    tx.commit()?;
+    assert_eq!(disk.read_many(&[b"r"],0,MAX)?[0].as_deref(),Some(&renewed));
+    let remaining=disk.verify()?;
+    assert_eq!(remaining.entries,1);assert_eq!(remaining.ttl_entries,1);
+    assert_eq!(remaining.logical_bytes,before.logical_bytes-charge(b"a",0)-charge(b"b",chunk+1));
+    let tx=disk.begin()?;
+    assert_eq!(Transaction::prune_expired(&tx,quota,&candidates,100)?,(Vec::new(),false));
+    tx.commit()?;
+    // First candidate is valid; second has a missing chunk. Verify
+    // poisoning prevents committing even the first staged deletion.
+    assert!(disk.apply(quota,&Changes::from([
+        (b"x".to_vec(),Some(value(1,4,200))),
+        (b"y".to_vec(),Some(value(chunk+1,5,200))),
+    ]))?);
+    let before=disk.verify()?;
+    let raw=disk.db.begin_write()?;
+    {let mut d=raw.open_table(DATA)?;d.remove(part(b"y",1).as_slice())?;}
+    raw.commit()?;
+    let tx=disk.begin()?;
+    assert!(Transaction::prune_expired(&tx,quota,&[(200,b"x".to_vec()),(200,b"y".to_vec())],200).is_err());
+    assert!(tx.commit().is_err());
+    assert_eq!(disk.logical_bytes()?,before.logical_bytes);
+    assert!(disk.read_meta(b"x")?.is_some()&&disk.read_meta(b"y")?.is_some());
+    assert_eq!(disk.expiry_candidates(200,8)?,vec![(200,b"x".to_vec()),(200,b"y".to_vec())]);
+    Ok(())
+}
 #[test]
 fn expiry_only_stack_header_and_corrupt_index_rollback()->Result<()>{
     let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-expiry-index-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
