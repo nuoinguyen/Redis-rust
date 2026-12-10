@@ -2,7 +2,7 @@
 use anyhow::{ensure,Result};
 use redb::{Database,ReadableTable,ReadableTableMetadata,TableDefinition,WriteTransaction};
 use std::{cell::Cell,collections::BTreeMap,fs::{self,OpenOptions},path::Path,sync::Arc};
-use rustcache_storage::{EntryMeta,Integrity,Projection,Stage};
+use rustcache_storage::{Backend,Entry,EntryMeta,ExpiryCandidate,Integrity,Mutations,Projection,Stage,Transaction};
 const HEAD:TableDefinition<&[u8],&[u8]>=TableDefinition::new("experimental_head");
 const DATA:TableDefinition<&[u8],&[u8]>=TableDefinition::new("experimental_data");
 const TTL:TableDefinition<&[u8],u8>=TableDefinition::new("experimental_ttl");
@@ -45,33 +45,40 @@ fn init(db:&Database,chunk:usize)->Result<()>{
     tx.commit()?;Ok(())
 }
 // Projection reads the current write snapshot, including earlier stages.
-fn project(tx:&WriteTransaction,changes:&Changes)->Result<Projection>{
+type BorrowedChange<'a>=(&'a [u8],Option<(&'a [u8],u64)>);
+fn borrowed(changes:&Changes)->impl Iterator<Item=BorrowedChange<'_>>+Clone{
+    changes.iter().map(|(k,v)|(k.as_slice(),v.as_ref().map(|v|(v.bytes.as_slice(),v.expiry))))
+}
+fn entries(changes:&Mutations)->impl Iterator<Item=BorrowedChange<'_>>+Clone{
+    changes.iter().map(|(k,v)|(k.as_slice(),v.as_ref().map(|v|(v.value.as_ref(),v.expires_ms.unwrap_or(0)))))
+}
+fn project<'a>(tx:&WriteTransaction,changes:impl IntoIterator<Item=BorrowedChange<'a>>)->Result<Projection>{
     let h=tx.open_table(HEAD)?;let m=tx.open_table(META)?;
     let before=m.get(USED)?.ok_or_else(||anyhow::anyhow!("missing quota"))?.value();
     let(mut removed,mut added)=(0u64,0u64);
     for(id,new) in changes{
         ensure!(id.len()<=4096,"key too large");
-        if let Some(old)=h.get(id.as_slice())?{
+        if let Some(old)=h.get(id)?{
             let(_,len)=header(old.value())?;
             removed=removed.checked_add(charge(id,len)).ok_or_else(||anyhow::anyhow!("quota overflow"))?;
         }
-        if let Some(v)=new{
-            ensure!(v.bytes.len()<=MAX,"value too large");
-            added=added.checked_add(charge(id,v.bytes.len())).ok_or_else(||anyhow::anyhow!("quota overflow"))?;
+        if let Some((bytes,_))=new{
+            ensure!(bytes.len()<=MAX,"value too large");
+            added=added.checked_add(charge(id,bytes.len())).ok_or_else(||anyhow::anyhow!("quota overflow"))?;
         }
     }
     let after=before.checked_sub(removed).and_then(|v|v.checked_add(added))
         .ok_or_else(||anyhow::anyhow!("invalid quota projection"))?;
     Ok(Projection{before,after})
 }
-fn stage(tx:&WriteTransaction,chunk:usize,quota:u64,changes:&Changes)->Result<Stage>{
+fn stage<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl IntoIterator<Item=BorrowedChange<'a>>+Clone)->Result<Stage>{
     ensure!(chunk>0,"invalid chunk size");
-    let projection=project(tx,changes)?;
+    let projection=project(tx,changes.clone())?;
     if !projection.fits(quota){return Ok(Stage::QuotaRejected);}
     {
         let mut h=tx.open_table(HEAD)?;let mut d=tx.open_table(DATA)?;let mut ttl_index=tx.open_table(TTL)?;let mut m=tx.open_table(META)?;
         for (id,new) in changes{
-            let old=h.get(id.as_slice())?.map(|v|header(v.value())).transpose()?;
+            let old=h.get(id)?.map(|v|header(v.value())).transpose()?;
             if let Some((expiry,len))=old{
                 if expiry!=0{ensure!(ttl_index.remove(ttl(id,expiry).as_slice())?.is_some(),"missing ttl row");}
                 // Remove all old parts on shrink/delete; no orphan tails.
@@ -79,20 +86,20 @@ fn stage(tx:&WriteTransaction,chunk:usize,quota:u64,changes:&Changes)->Result<St
                     let removed=d.remove(part(id,j).as_slice())?.ok_or_else(||anyhow::anyhow!("missing old chunk"))?;
                     ensure!(removed.value().len()==(len-j*chunk).min(chunk),"invalid old chunk length");
                 }
-                h.remove(id.as_slice())?;
+                h.remove(id)?;
             }
-            if let Some(v)=new{
-                let mut raw=Vec::with_capacity(16+if v.bytes.len()<=INLINE{v.bytes.len()}else{0});
-                raw.extend_from_slice(&v.expiry.to_be_bytes());raw.extend_from_slice(&(v.bytes.len() as u64).to_be_bytes());
-                if v.bytes.len()<=INLINE{raw.extend_from_slice(&v.bytes);}
-                h.insert(id.as_slice(),raw.as_slice())?;
-                if v.bytes.len()>INLINE{
-                    for (j,b) in v.bytes.chunks(chunk).enumerate(){d.insert(part(id,j).as_slice(),b)?;}
+            if let Some((bytes,expiry))=new{
+                let mut raw=Vec::with_capacity(16+if bytes.len()<=INLINE{bytes.len()}else{0});
+                raw.extend_from_slice(&expiry.to_be_bytes());raw.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+                if bytes.len()<=INLINE{raw.extend_from_slice(&bytes);}
+                h.insert(id,raw.as_slice())?;
+                if bytes.len()>INLINE{
+                    for (j,b) in bytes.chunks(chunk).enumerate(){d.insert(part(id,j).as_slice(),b)?;}
                 }
-                if v.expiry!=0{ttl_index.insert(ttl(id,v.expiry).as_slice(),0)?;}
+                if expiry!=0{ttl_index.insert(ttl(id,expiry).as_slice(),0)?;}
             }
         }
-        m.insert(USED,projection.after)?;
+        if projection.after!=projection.before{m.insert(USED,projection.after)?;}
     }
     Ok(Stage::Applied)
 }
@@ -117,8 +124,8 @@ impl ExperimentalTransaction{
         if result.is_ok(){self.poisoned.set(false);}
         result
     }
-    pub fn project(&self,changes:&Changes)->Result<Projection>{self.checked(||project(&self.tx,changes))}
-    pub fn stage(&self,quota:u64,changes:&Changes)->Result<Stage>{self.checked(||stage(&self.tx,self.chunk,quota,changes))}
+    pub fn project(&self,changes:&Changes)->Result<Projection>{self.checked(||project(&self.tx,borrowed(changes)))}
+    pub fn stage(&self,quota:u64,changes:&Changes)->Result<Stage>{self.checked(||stage(&self.tx,self.chunk,quota,borrowed(changes)))}
     pub fn metadata(&self,id:&[u8])->Result<Option<EntryMeta>>{
         self.checked(||{
             ensure!(id.len()<=4096,"key too large");
@@ -193,20 +200,25 @@ pub type ReadResult=Vec<Option<Arc<Value>>>;
 // allocating each distinct value; repeated keys share payload but count
 // separately toward the logical response budget.
 fn read_many(db:&Database,chunk:usize,keys:&[&[u8]],now:u64,budget:usize)->Result<ReadResult>{
+    read_snapshot(db,chunk,keys,Some(now),budget,|bytes,expiry|Arc::new(Value{bytes,expiry}))
+}
+fn read_snapshot<T:Clone>(db:&Database,chunk:usize,keys:&[&[u8]],now:Option<u64>,budget:usize,make:impl Fn(Vec<u8>,u64)->T)->Result<Vec<Option<T>>>{
     ensure!(chunk>0,"invalid chunk size");
     let tx=db.begin_read()?;
     let h=tx.open_table(HEAD)?;let d=tx.open_table(DATA)?;
-    let mut seen:BTreeMap<&[u8],Option<Arc<Value>>>=BTreeMap::new();
+    let mut seen:BTreeMap<&[u8],(Option<T>,usize)>=BTreeMap::new();
     let mut out=Vec::with_capacity(keys.len());let mut remaining=budget;
     for &id in keys{
         ensure!(id.len()<=4096,"key too large");
-        if let Some(v)=seen.get(id){
-            if let Some(v)=v{remaining=remaining.checked_sub(v.bytes.len()).ok_or_else(||anyhow::anyhow!("response too large"))?;}
+        if let Some((v,len))=seen.get(id){
+            remaining=remaining.checked_sub(*len).ok_or_else(||anyhow::anyhow!("response too large"))?;
             out.push(v.clone());continue;
         }
+        let mut charged=0;
         let value=if let Some(raw)=h.get(id)?{
             let (expiry,len)=header(raw.value())?;
-            if expiry!=0&&expiry<=now{None}else{
+            if expiry!=0&&now.is_some_and(|now|expiry<=now){None}else{
+                charged=len;
                 remaining=remaining.checked_sub(len).ok_or_else(||anyhow::anyhow!("response too large"))?;
                 let mut bytes=Vec::with_capacity(len);
                 if len<=INLINE{bytes.extend_from_slice(&raw.value()[16..]);}
@@ -216,10 +228,10 @@ fn read_many(db:&Database,chunk:usize,keys:&[&[u8]],now:u64,budget:usize)->Resul
                     ensure!(v.value().len()==expected,"invalid chunk length");
                     bytes.extend_from_slice(v.value());
                 }}
-                Some(Arc::new(Value{bytes,expiry}))
+                Some(make(bytes,expiry))
             }
         }else{None};
-        seen.insert(id,value.clone());out.push(value);
+        seen.insert(id,(value.clone(),charged));out.push(value);
     }
     Ok(out)
 }
@@ -357,9 +369,203 @@ impl ExperimentalDisk{
         Ok(Integrity{entries:count,ttl_entries:expiries,logical_bytes:logical})
     }
 }
+fn entry(bytes:Vec<u8>,expiry:u64)->Entry{
+    Entry{value:bytes.into(),expires_ms:(expiry!=0).then_some(expiry)}
+}
+fn meta(id:&[u8],raw:&[u8])->Result<EntryMeta>{
+    ensure!(id.len()<=4096,"key too large");
+    let(expiry,len)=header(raw)?;
+    Ok(EntryMeta{expires_ms:(expiry!=0).then_some(expiry),logical_bytes:charge(id,len)})
+}
+impl Backend for ExperimentalDisk{
+    type Tx=ExperimentalTransaction;
+    fn begin(&self)->Result<Self::Tx>{ExperimentalDisk::begin(self)}
+    fn begin_expiry(&self,id:&[u8],expected:EntryMeta,expiry:Option<u64>)->Result<Self::Tx>{
+        ensure!(expiry!=Some(0),"invalid expiry sentinel");
+        let tx=self.begin()?;
+        ensure!(tx.metadata(id)?==Some(expected),"expiry target metadata changed");
+        let len=usize::try_from(expected.logical_bytes.checked_sub(charge(id,0)).ok_or_else(||anyhow::anyhow!("invalid metadata charge"))?)?;
+        ensure!(tx.change_expiry(id,(expected.expires_ms.unwrap_or(0),len),expiry.unwrap_or(0))?,"expiry target missing");
+        Ok(tx)
+    }
+    fn read(&self,id:&[u8])->Result<Option<Entry>>{
+        Ok(read_snapshot(&self.db,self.chunk,&[id],None,MAX,entry)?.pop().flatten())
+    }
+    fn read_live(&self,id:&[u8],now:u64)->Result<Option<Entry>>{
+        Ok(read_snapshot(&self.db,self.chunk,&[id],Some(now),MAX,entry)?.pop().flatten())
+    }
+    fn read_live_many(&self,keys:&[&[u8]],now:u64,max_bytes:usize)->Result<Vec<Option<Entry>>>{
+        read_snapshot(&self.db,self.chunk,keys,Some(now),max_bytes,entry)
+    }
+    fn read_meta(&self,id:&[u8])->Result<Option<EntryMeta>>{
+        ensure!(id.len()<=4096,"key too large");
+        let tx=self.db.begin_read()?;let h=tx.open_table(HEAD)?;
+        let result=h.get(id)?.map(|v|meta(id,v.value())).transpose()?;
+        Ok(result)
+    }
+    fn logical_bytes(&self)->Result<u64>{
+        let tx=self.db.begin_read()?;let m=tx.open_table(META)?;
+        let used=m.get(USED)?.ok_or_else(||anyhow::anyhow!("missing quota"))?.value();
+        Ok(used)
+    }
+    fn count_keys(&self,keys:&[impl AsRef<[u8]>],delete:bool,now:u64)->Result<(i64,Mutations)>{
+        let tx=self.db.begin_read()?;let h=tx.open_table(HEAD)?;
+        let mut count=0i64;let mut changes=Mutations::new();
+        for id in keys{
+            let id=id.as_ref();ensure!(id.len()<=4096,"key too large");
+            if delete&&changes.contains_key(id){continue;}
+            if let Some(row)=h.get(id)?{
+                if meta(id,row.value())?.live(now){count=count.checked_add(1).ok_or_else(||anyhow::anyhow!("count overflow"))?;}
+                if delete{changes.insert(id.to_vec(),None);}
+            }
+        }
+        Ok((count,changes))
+    }
+    fn expiry_candidates(&self,now:u64,limit:usize)->Result<Vec<ExpiryCandidate>>{
+        let tx=self.db.begin_read()?;let t=tx.open_table(TTL)?;let mut out=Vec::new();
+        for row in t.iter()?.take(limit){
+            let(k,_)=row?;let raw=k.value();
+            ensure!((8..=4104).contains(&raw.len()),"invalid expiry index key");
+            let ts=u64::from_be_bytes(raw[..8].try_into()?);
+            ensure!(ts!=0,"invalid zero expiry index");
+            if ts>now{break;}
+            out.push((ts,raw[8..].to_vec()));
+        }
+        Ok(out)
+    }
+    fn verify(&self)->Result<Integrity>{ExperimentalDisk::verify(self)}
+}
+impl Transaction for ExperimentalTransaction{
+    fn project(&self,changes:&Mutations)->Result<Projection>{
+        self.checked(||{
+            ensure!(changes.values().flatten().all(|v|v.expires_ms!=Some(0)),"invalid expiry sentinel");
+            project(&self.tx,entries(changes))
+        })
+    }
+    fn project_entry(&self,id:&[u8],v:&Entry)->Result<Projection>{
+        self.checked(||{
+            ensure!(v.expires_ms!=Some(0),"invalid expiry sentinel");
+            project(&self.tx,[(id,Some((v.value.as_ref(),v.expires_ms.unwrap_or(0))))])
+        })
+    }
+    fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>{
+        self.checked(||{
+            ensure!(changes.values().flatten().all(|v|v.expires_ms!=Some(0)),"invalid expiry sentinel");
+            stage(&self.tx,self.chunk,quota,entries(changes))
+        })
+    }
+    fn visit_window(&self,cursor:Option<&[u8]>,limit:usize,mut visit:impl FnMut(&[u8],EntryMeta)->Result<()>)->Result<(Option<Vec<u8>>,usize)>{
+        self.checked(||{
+            use std::ops::Bound::{Excluded,Included,Unbounded};
+            let h=self.tx.open_table(HEAD)?;
+            let mut last=None;let mut count=0;
+            let mut accept=|id:&[u8],raw:&[u8]|->Result<()>{
+                visit(id,meta(id,raw)?)?;
+                let buf=last.get_or_insert_with(Vec::new);buf.clear();buf.extend_from_slice(id);
+                Ok(())
+            };
+            if let Some(start)=cursor{
+                ensure!(start.len()<=4096,"cursor too large");
+                for row in h.range::<&[u8]>((Excluded(start),Unbounded))?.take(limit){
+                    let(k,v)=row?;accept(k.value(),v.value())?;count+=1;
+                }
+                if count<limit{
+                    for row in h.range::<&[u8]>((Unbounded,Included(start)))?.take(limit-count){
+                        let(k,v)=row?;accept(k.value(),v.value())?;count+=1;
+                    }
+                }
+            }else{
+                for row in h.iter()?.take(limit){let(k,v)=row?;accept(k.value(),v.value())?;count+=1;}
+            }
+            Ok((last,count))
+        })
+    }
+    fn prune_expired(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
+        self.checked(||{
+            let mut changes=Mutations::new();let mut dirty=false;
+            {
+                let h=self.tx.open_table(HEAD)?;let mut t=self.tx.open_table(TTL)?;
+                for(ts,id)in candidates{
+                    ensure!(*ts!=0&&id.len()<=4096,"invalid expiry candidate");
+                    let expiry=h.get(id.as_slice())?.map(|v|meta(id,v.value())).transpose()?.and_then(|m|m.expires_ms);
+                    if expiry==Some(*ts)&&*ts<=now{changes.insert(id.clone(),None);}
+                    else if expiry!=Some(*ts){dirty|=t.remove(ttl(id,*ts).as_slice())?.is_some();}
+                }
+            }
+            if !changes.is_empty(){
+                ensure!(stage(&self.tx,self.chunk,quota,entries(&changes))?==Stage::Applied,"cleanup quota rejected");
+                dirty=true;
+            }
+            Ok((changes.into_keys().collect(),dirty))
+        })
+    }
+    fn commit(self)->Result<()>{ExperimentalTransaction::commit(self)}
+}
+
 #[cfg(test)]
 mod tests{
 use super::*;
+
+#[test]
+fn backend_trait_contract_v2()->Result<()>{
+    fn exercise<B:Backend>(disk:&B)->Result<Integrity>{
+        let large=vec![7;60*1024+1];
+        let changes=Mutations::from([
+            (b"a".to_vec(),Some(entry(large.clone(),100))),
+            (b"b".to_vec(),Some(entry(vec![],0))),
+            (b"c".to_vec(),Some(entry(vec![9],200))),
+        ]);
+        let tx=disk.begin()?;
+        let p=tx.project(&changes)?;
+        assert_eq!(p.before,0);
+        assert_eq!(tx.stage(p.after-1,&changes)?,Stage::QuotaRejected);
+        assert_eq!(tx.stage(p.after,&changes)?,Stage::Applied);
+        tx.commit()?;
+        assert_eq!(disk.logical_bytes()?,p.after);
+        assert_eq!(disk.read(b"a")?.unwrap().value.as_ref(),large.as_slice());
+        assert!(disk.read_live(b"a",100)?.is_none());
+        assert!(disk.read_live_many(&[b"a",b"a"],0,2*large.len()-1).is_err());
+        let rows=disk.read_live_many(&[b"a",b"b",b"a",b"missing"],0,2*large.len())?;
+        assert_eq!(rows[0].as_ref().unwrap().value.as_ptr(),rows[2].as_ref().unwrap().value.as_ptr());
+        assert!(rows[1].as_ref().unwrap().value.is_empty()&&rows[3].is_none());
+        let keys=[b"a",b"a",b"b"];
+        assert_eq!(disk.count_keys(&keys,false,0)?.0,3);
+        assert_eq!(disk.count_keys(&keys,true,0)?.0,2);
+        let old=disk.read_meta(b"a")?.unwrap();
+        let tx=disk.begin_expiry(b"a",old,Some(300))?;
+        assert_eq!(disk.read_meta(b"a")?,Some(old));
+        drop(tx);
+        disk.begin_expiry(b"a",old,Some(300))?.commit()?;
+        assert!(disk.begin_expiry(b"a",old,None).is_err());
+        let tx=disk.begin()?;
+        let mut visited=Vec::new();
+        let(cursor,n)=tx.visit_window(Some(b"b"),8,|k,_|{visited.push(k.to_vec());Ok(())})?;
+        assert_eq!(visited,vec![b"c".to_vec(),b"a".to_vec(),b"b".to_vec()]);
+        assert_eq!((cursor,n),(Some(b"b".to_vec()),3));
+        let (deleted,dirty)=tx.prune_expired(p.after,&[(100,b"a".to_vec())],100)?;
+        assert!(deleted.is_empty()&&!dirty);
+        let candidates=disk.expiry_candidates(200,8)?;
+        assert_eq!(candidates,vec![(200,b"c".to_vec())]);
+        let (deleted,dirty)=tx.prune_expired(p.after,&candidates,200)?;
+        assert_eq!(deleted,vec![b"c".to_vec()]);assert!(dirty);
+        tx.commit()?;
+        assert!(disk.read(b"c")?.is_none());
+        let tx=disk.begin()?;
+        assert!(tx.visit_window(None,1,|_,_|anyhow::bail!("visitor failure")).is_err());
+        assert!(tx.commit().is_err());
+        disk.verify()
+    }
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-backend-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let v1=Disk::open(root.0.join("v1.redb").to_str().unwrap(),8*1024*1024)?;
+    let path=root.0.join("v2.redb");
+    let v2=ExperimentalDisk::create(&path,8*1024*1024,60*1024)?;
+    let expected=exercise(&v1)?;
+    assert_eq!(exercise(&v2)?,expected);
+    drop(v2);
+    assert_eq!(ExperimentalDisk::open(&path,8*1024*1024)?.verify()?,expected);
+    Ok(())
+}
 
 #[test]
 fn staged_write_snapshot_quota_and_poisoning()->Result<()>{
@@ -510,7 +716,7 @@ fn inline_header_and_bounded_expiry_atomic_cleanup()->Result<()>{
     Ok(())
 }
 use crate::Disk;
-use rustcache_storage::{Backend,Entry,Mutations,Stage,Transaction};
+
 use std::path::PathBuf;
 struct Temp(PathBuf);
 impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
