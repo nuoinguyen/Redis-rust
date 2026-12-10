@@ -111,20 +111,13 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
             })
         });
     }
-    // Mutations hold shard locks through commit and L1 publication.
-    store.apply(key, |old, now| {
-        let keep = |r| Ok(Change::Keep(r));
-        let int = |n| Reply::Integer(n);
-        match cmd.as_slice() {
-            b"PERSIST" => { arity(2)?; if let Some(e) = old.filter(|e| e.expires_ms.is_some()) { let mut e = e.clone(); e.expires_ms=None; Ok(Change::Put(e,int(1))) } else { keep(int(0)) } }
-            b"EXPIRE" | b"PEXPIRE" => { arity(3)?; let n=integer(&args[2])?; if let Some(e)=old { if n <= 0 { return Ok(Change::Delete(int(1))); } let mut e=e.clone(); e.expires_ms=Some(expires(now,&args[2],if cmd==b"EXPIRE" {1000} else {1})?); Ok(Change::Put(e,int(1))) } else { keep(int(0)) } }
-            b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {
-                let delta = if cmd==b"INCR" || cmd==b"DECR" { arity(2)?; 1 } else { arity(3)?; integer(&args[2])? };
-                let current = old.map(|e| integer(&e.value)).transpose()?.unwrap_or(0);
-                let n = if cmd==b"DECR" || cmd==b"DECRBY" { current.checked_sub(delta) } else { current.checked_add(delta) }.ok_or_else(|| anyhow!("increment or decrement would overflow"))?;
-                Ok(Change::Put(Entry{value:Bytes::from(n.to_string()),expires_ms:old.and_then(|e|e.expires_ms)},int(n)))
-            }
-            b"SET" | b"SETNX" | b"SETEX" | b"PSETEX" => {
+    // SET replacements need only existence and expiry of the prior entry.
+    // Parse and decide under the mutation lock, never inspect then write in
+    // separate operations. Failed NX/XX do not allocate or promote old values.
+    if matches!(cmd.as_slice(),b"SET"|b"SETNX"|b"SETEX"|b"PSETEX"){
+        return store.apply_meta(key,|old,now|{
+            let keep=|r|Ok(Change::Keep(r));
+            let int=|n|Reply::Integer(n);
                 let (value, mut nx, mut xx, mut expiration, mut keepttl) = match cmd.as_slice() {
                     b"SETNX" => {arity(3)?; (&args[2],true,false,None,false)},
                     b"SETEX" | b"PSETEX" => {arity(4)?; (&args[3],false,false,Some(expires(now,&args[2],if cmd==b"SETEX" {1000} else {1})?),false)},
@@ -147,6 +140,20 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
                 if (nx && old.is_some()) || (xx && old.is_none()) {return keep(if cmd==b"SETNX" {int(0)} else {Reply::Bulk(None)});}
                 if keepttl { expiration=old.and_then(|e|e.expires_ms); }
                 Ok(Change::Put(Entry{value:Bytes::copy_from_slice(value),expires_ms:expiration},if cmd==b"SETNX" {int(1)} else {ok()}))
+        });
+    }
+    // Mutations hold shard locks through commit and L1 publication.
+    store.apply(key, |old, now| {
+        let keep = |r| Ok(Change::Keep(r));
+        let int = |n| Reply::Integer(n);
+        match cmd.as_slice() {
+            b"PERSIST" => { arity(2)?; if let Some(e) = old.filter(|e| e.expires_ms.is_some()) { let mut e = e.clone(); e.expires_ms=None; Ok(Change::Put(e,int(1))) } else { keep(int(0)) } }
+            b"EXPIRE" | b"PEXPIRE" => { arity(3)?; let n=integer(&args[2])?; if let Some(e)=old { if n <= 0 { return Ok(Change::Delete(int(1))); } let mut e=e.clone(); e.expires_ms=Some(expires(now,&args[2],if cmd==b"EXPIRE" {1000} else {1})?); Ok(Change::Put(e,int(1))) } else { keep(int(0)) } }
+            b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {
+                let delta = if cmd==b"INCR" || cmd==b"DECR" { arity(2)?; 1 } else { arity(3)?; integer(&args[2])? };
+                let current = old.map(|e| integer(&e.value)).transpose()?.unwrap_or(0);
+                let n = if cmd==b"DECR" || cmd==b"DECRBY" { current.checked_sub(delta) } else { current.checked_add(delta) }.ok_or_else(|| anyhow!("increment or decrement would overflow"))?;
+                Ok(Change::Put(Entry{value:Bytes::from(n.to_string()),expires_ms:old.and_then(|e|e.expires_ms)},int(n)))
             }
             _ => unreachable!(),
         }

@@ -30,6 +30,9 @@ pub trait Engine: Send + Sync {
  fn inspect<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<T>)->Result<T>;
  fn inspect_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<T>)->Result<T>;
  fn apply<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<Change<T>>)->Result<T>;
+ /// Conditional replacement without materializing the old payload. The
+ /// metadata decision and mutation must share the same mutation lock scope.
+ fn apply_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<Change<T>>)->Result<T>;
  fn mget(&self,keys:&[impl AsRef<[u8]>])->Result<Vec<Option<Bytes>>>;
  fn mset(&self,pairs:&[impl AsRef<[u8]>])->Result<()>;
  fn count_keys(&self,keys:&[impl AsRef<[u8]>],delete:bool)->Result<i64>;

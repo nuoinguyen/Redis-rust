@@ -209,3 +209,54 @@ def metadata_and_batch_read_test(path):
             assert c.cmd('MGET','b','empty','missing','b')==[b'new',b'replaced',None,b'new']
     finally:p.kill();p.wait()
     print('metadata-only and bounded snapshot MGET: PASS')
+
+def conditional_metadata_write_test(path):
+    p,port=start(path,'hybrid',8,{'RUSTCACHE_L1_WRITE_POLICY':'read-fill','RUSTCACHE_HOT_CACHE_MB':'8','RUSTCACHE_CLEANUP_MS':'60000'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            def info():return {k:int(v) for k,v in (line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line) if v.isdigit()}
+            big=b'\x00x'*(2*1024*1024)
+            assert c.cmd('SET','cold',big,'EX',600)==b'OK'
+            ttl=c.cmd('PTTL','cold')
+            before=info()
+            assert c.cmd('SET','cold','no','NX') is None
+            assert c.cmd('SETNX','cold','no')==0
+            assert c.cmd('SET','missing','no','XX') is None
+            assert c.cmd('SET','cold','bad','NX','XX')[0]=='error'
+            assert c.cmd('SET','cold','bad','EX',0)[0]=='error'
+            after=info()
+            assert after[b'commit_attempts']==before[b'commit_attempts']
+            assert after[b'l1_misses']==before[b'l1_misses']
+            assert after[b'l1_entries']==0
+            assert after[b'metadata_mutations']-before[b'metadata_mutations']==5
+            assert c.cmd('SET','cold','new','XX','KEEPTTL')==b'OK'
+            assert 0<c.cmd('PTTL','cold')<=ttl
+            assert info()[b'l1_entries']==0
+            assert c.cmd('GET','cold')==b'new'
+            assert c.cmd('SET','cold','updated','XX')==b'OK'
+            assert c.cmd('TTL','cold')==-1
+            assert c.cmd('GET','cold')==b'updated'
+            assert c.cmd('PSETEX','expired',10,'old')==b'OK'
+            time.sleep(.03)
+            assert c.cmd('SET','expired','no','XX') is None
+            assert c.cmd('SET','expired','yes','NX','KEEPTTL')==b'OK'
+            assert c.cmd('TTL','expired')==-1
+            assert c.cmd('SETEX','quota',600,big)==b'OK'
+            assert c.cmd('SET','quota2',big,'NX')[0]=='error'
+            assert c.cmd('GET','quota2') is None
+            assert c.cmd('GET','quota')==big
+        p.terminate();assert p.wait(timeout=30)==0
+    finally:
+        if p.poll() is None:p.kill();p.wait()
+    p,port=start(path,'disk',8)
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('GET','cold')==b'updated'
+            assert c.cmd('GET','expired')==b'yes'
+            assert c.cmd('GET','quota')==big
+            assert c.cmd('GET','quota2') is None
+            assert 0<c.cmd('TTL','quota')<=600
+    finally:p.kill();p.wait()
+    print('metadata conditional writes, quota, TTL and restart: PASS')

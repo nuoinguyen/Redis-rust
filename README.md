@@ -138,3 +138,7 @@ Changed values are encoded directly in redb's reserved value buffer without an i
 ## BB24 read optimization
 
 TYPE/TTL/PTTL read metadata without copying cold values or promoting them to L1. MGET uses one bounded disk snapshot for cache misses, charging every repeated value against the existing response payload limit before copying. Ordered results, expiration and shard consistency preserved. See docs/BIG-BATCH-24.md.
+
+## BB25 conditional write path
+
+SET with options, SETNX, SETEX and PSETEX use metadata-only decisions under the existing mutation locks, avoiding decoding the previous payload. Quota/TTL and durable commit remain unchanged; failed live-key conditions do not promote cold values or commit. Expired physical rows retain existing cleanup policy. See docs/BIG-BATCH-25.md.

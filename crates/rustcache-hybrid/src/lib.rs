@@ -290,31 +290,52 @@ impl Store {
         let now=now_ms();
         f(entry.as_deref().filter(|e|e.live(now)),now)
     }
+    /// Caller holds the key shard (and all shards when required by eviction).
+    /// Raw metadata includes expired rows so mutation cleanup can distinguish
+    /// physical presence from logical absence. No payload promotion.
+    fn read_metadata(&self,key:&[u8])->Result<Option<EntryMeta>>{
+        self.ensure_healthy()?;
+        self.metrics.metadata_reads.fetch_add(1,Ordering::Relaxed);
+        if let Some(e)=self.cache.as_ref().and_then(|c|c.get(key)){
+            Ok(Some(EntryMeta{expires_ms:e.expires_ms,logical_bytes:e.size(key)}))
+        }else{
+            self.metrics.metadata_disk_reads.fetch_add(1,Ordering::Relaxed);
+            self.db.read_meta(key)
+        }
+    }
     /// TYPE/TTL/PTTL should never allocate a cold value or promote it to L1.
     pub fn inspect_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<T>)->Result<T>{
         let _guard=self.locks[self.shard(key)].lock().map_err(|_|anyhow!("shard lock poisoned"))?;
-        self.ensure_healthy()?;
-        self.metrics.metadata_reads.fetch_add(1,Ordering::Relaxed);
-        let meta=if let Some(e)=self.cache.as_ref().and_then(|c|c.get(key)){
-            Some(EntryMeta{expires_ms:e.expires_ms,logical_bytes:e.size(key)})
-        }else{
-            self.metrics.metadata_disk_reads.fetch_add(1,Ordering::Relaxed);
-            self.db.read_meta(key)?
-        };
+        let meta=self.read_metadata(key)?;
         let now=now_ms();
         let live=meta.filter(|e|e.live(now));
         if live.is_some(){self.record_access(key);}
         f(live,now)
+    }
+    pub fn apply_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<Change<T>>)->Result<T>{
+        let _guards=self.lock_for_mutation([key])?;
+        self.metrics.metadata_mutations.fetch_add(1,Ordering::Relaxed);
+        let old=self.read_metadata(key)?;
+        let now=now_ms();
+        let live=old.filter(|e|e.live(now));
+        if live.is_some(){self.record_access(key);}
+        let change=f(live,now)?;
+        self.finish_change(key,old.is_some(),old.is_some()&&live.is_none(),change)
     }
     pub fn apply<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<Change<T>>) -> Result<T> {
         let _guard=self.lock_for_mutation([key])?;
         let old=self.read(key,None)?; let now=now_ms();
         let expired=old.as_ref().is_some_and(|e|!e.live(now));
         let change=f(old.as_deref().filter(|e|e.live(now)),now)?;
+        self.finish_change(key,old.is_some(),expired,change)
+    }
+    // Both payload and metadata mutation paths share the same commit and
+    // expired-row cleanup policy. Caller retains mutation locks throughout.
+    fn finish_change<T>(&self,key:&[u8],existed:bool,expired:bool,change:Change<T>)->Result<T>{
         match change {
             Change::Keep(result) if !expired => Ok(result),
             Change::Keep(result)|Change::Delete(result) => {
-                if old.is_some() { self.commit_changes(BTreeMap::from([(key.to_vec(),None)]))?; }
+                if existed { self.commit_changes(BTreeMap::from([(key.to_vec(),None)]))?; }
                 if expired {self.metrics.expired.fetch_add(1,Ordering::Relaxed);}
                 Ok(result)
             }
@@ -478,7 +499,7 @@ impl Store {
             ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
             ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("auth_failures","counter","_total"),("auth_limit_disconnects","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
             ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_entry_limit_bytes","gauge",""),("l1_write_allocate","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
-            ("l1_hits","counter","_total"),("l1_misses","counter","_total"),("metadata_reads","counter","_total"),("metadata_disk_reads","counter","_total"),("mget_disk_batches","counter","_total"),("mget_disk_keys","counter","_total"),
+            ("l1_hits","counter","_total"),("l1_misses","counter","_total"),("metadata_reads","counter","_total"),("metadata_disk_reads","counter","_total"),("metadata_mutations","counter","_total"),("mget_disk_batches","counter","_total"),("mget_disk_keys","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
             ("evicted_keys","counter","_total"),("physical_rejections","counter","_total"),
             ("storage_commit_uncertain","gauge",""),("memory_pressure_enabled","gauge",""),
@@ -513,7 +534,7 @@ impl Store {
         for (name,counter) in [
             ("active_request_slots",&self.metrics.active_request_slots),("active_request_peak",&self.metrics.active_request_peak),("request_slot_limit",&self.metrics.request_slot_limit),("request_admission_rejections",&self.metrics.request_admission_rejections),("response_timeouts",&self.metrics.response_timeouts),("auth_failures",&self.metrics.auth_failures),("auth_limit_disconnects",&self.metrics.auth_limit_disconnects),("planned_memory_mb",&self.metrics.planned_memory_mb),("memory_budget_mb",&self.metrics.memory_budget_mb),
             ("disk_reserve_rejections",&self.metrics.disk_reserve_rejections),("disk_sample_errors",&self.metrics.disk_sample_errors),
-            ("metadata_reads",&self.metrics.metadata_reads),("metadata_disk_reads",&self.metrics.metadata_disk_reads),("mget_disk_batches",&self.metrics.mget_disk_batches),("mget_disk_keys",&self.metrics.mget_disk_keys),
+            ("metadata_reads",&self.metrics.metadata_reads),("metadata_disk_reads",&self.metrics.metadata_disk_reads),("metadata_mutations",&self.metrics.metadata_mutations),("mget_disk_batches",&self.metrics.mget_disk_batches),("mget_disk_keys",&self.metrics.mget_disk_keys),
             ("l1_pressure_sweeps",&self.metrics.l1_pressure_sweeps),("l1_admission_skips",&self.metrics.l1_admission_skips),
             ("writer_acquires",&self.metrics.writer_acquires),("writer_wait_ns",&self.metrics.writer_wait_ns),
             ("writer_wait_max_ns",&self.metrics.writer_wait_max_ns),("commit_attempts",&self.metrics.commit_attempts),
@@ -546,6 +567,42 @@ mod integrity_tests {
             assert_eq!(store.db.verify()?.logical_bytes,0);
             store.configure_disk_reserve(0)?;
             store.mset(&[b"key".as_slice(),b"new".as_slice()])?;
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn conditional_metadata_mutation_preserves_cold_admission_and_rollback()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-meta-write-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,8*1024*1024,5*1024*1024,0,false)?;
+            store.configure_cache_write_allocate(false);
+            let expiry=now_ms()+600000;
+            let big=Bytes::from(vec![42;4*1024*1024]);
+            store.apply_meta(b"key",|old,_|{assert!(old.is_none());Ok(Change::Put(Entry{value:big.clone(),expires_ms:Some(expiry)},()))})?;
+            let cache=store.cache.as_ref().unwrap();
+            assert!(!cache.contains_key(b"key".as_slice()));
+            let commits=store.metrics.commit_attempts.load(Ordering::Relaxed);
+            store.apply_meta(b"key",|old,_|{assert_eq!(old.unwrap().expires_ms,Some(expiry));Ok(Change::Keep(()))})?;
+            assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits);
+            assert!(!cache.contains_key(b"key".as_slice()));
+            assert!(store.apply_meta(b"other",|_,_|Ok(Change::Put(Entry{value:big.clone(),expires_ms:None},()))).is_err());
+            assert!(store.db.read_meta(b"other")?.is_none());
+            store.apply_meta(b"key",|old,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"replacement"),expires_ms:old.unwrap().expires_ms},())))?;
+            assert!(!cache.contains_key(b"key".as_slice()));
+            let stored=store.db.read(b"key")?.unwrap();
+            assert_eq!(stored.value.as_ref(),b"replacement");
+            assert_eq!(stored.expires_ms,Some(expiry));
+            assert_eq!(store.db.verify()?.ttl_entries,1);
+            // Expired physical row with a failed XX decision still cleans up.
+            let tx=store.db.begin()?;
+            assert_eq!(tx.stage(store.quota,&BTreeMap::from([(b"expired".to_vec(),Some(Entry{value:big,expires_ms:Some(1)}))]))?,Stage::Applied);
+            tx.commit()?;
+            store.apply_meta(b"expired",|old,_|{assert!(old.is_none());Ok(Change::Keep(()))})?;
+            assert!(store.db.read_meta(b"expired")?.is_none());
+            assert_eq!(store.db.verify()?.entries,1);
+            assert_eq!(store.metrics.metadata_mutations.load(Ordering::Relaxed),5);
+            assert_eq!(store.metrics.misses.load(Ordering::Relaxed),0);
             Ok(())
         })();
         let _=std::fs::remove_file(path);result
@@ -756,6 +813,7 @@ impl Engine for Store {
  fn inspect<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<T>)->Result<T>{Store::inspect(self,key,f)}
  fn inspect_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<T>)->Result<T>{Store::inspect_meta(self,key,f)}
  fn apply<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<Change<T>>)->Result<T>{Store::apply(self,key,f)}
+ fn apply_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<Change<T>>)->Result<T>{Store::apply_meta(self,key,f)}
  fn mget(&self,keys:&[impl AsRef<[u8]>])->Result<Vec<Option<Bytes>>>{Store::mget(self,keys)}
  fn mset(&self,pairs:&[impl AsRef<[u8]>])->Result<()>{Store::mset(self,pairs)}
  fn count_keys(&self,keys:&[impl AsRef<[u8]>],delete:bool)->Result<i64>{Store::count_keys(self,keys,delete)}

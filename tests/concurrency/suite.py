@@ -63,3 +63,26 @@ def group_commit_test(path,mode='fixed'):
     finally:p.kill();p.wait()
     print(f'group commit {mode} concurrency and restart: PASS')
 
+
+def conditional_write_race_test(path):
+    p,port=start(path,'hybrid',16,{'RUSTCACHE_L1_WRITE_POLICY':'read-fill','RUSTCACHE_GROUP_COMMIT_US':'1000','RUSTCACHE_GROUP_COMMIT_MODE':'adaptive'})
+    try:
+        import threading
+        for round_id in range(8):
+            barrier=threading.Barrier(8,timeout=15)
+            key=f'race:{round_id}'
+            def writer(i):
+                with Client(port) as c:
+                    assert c.cmd('AUTH','test-only')==b'OK'
+                    barrier.wait()
+                    return i,c.cmd('SET',key,str(i),'NX','EX',600)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                results=list(pool.map(writer,range(8)))
+            winners=[i for i,r in results if r==b'OK']
+            assert len(winners)==1 and all(r in (None,b'OK') for _,r in results),results
+            with Client(port) as c:
+                assert c.cmd('AUTH','test-only')==b'OK'
+                assert c.cmd('GET',key)==str(winners[0]).encode()
+                assert 0<c.cmd('TTL',key)<=600
+    finally:p.kill();p.wait()
+    print('concurrent metadata NX single winner: PASS')

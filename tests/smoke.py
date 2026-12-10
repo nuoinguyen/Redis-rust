@@ -1,6 +1,6 @@
 from support import *
-from integration.suite import run,quota_test,eviction_test,metrics_test,physical_guard_test,lfu_test,disk_reserve_test,metadata_and_batch_read_test
-from concurrency.suite import concurrent_snapshot_test,group_commit_test
+from integration.suite import run,quota_test,eviction_test,metrics_test,physical_guard_test,lfu_test,disk_reserve_test,metadata_and_batch_read_test,conditional_metadata_write_test
+from concurrency.suite import concurrent_snapshot_test,group_commit_test,conditional_write_race_test
 from recovery.suite import maintenance_test
 from security.suite import pressure_and_frame_test,active_request_budget_test,authentication_config_test
 
@@ -18,6 +18,8 @@ if __name__=='__main__':
         physical_guard_test(pathlib.Path(temp)/'physical.redb')
         disk_reserve_test(pathlib.Path(temp)/'reserve.redb')
         metadata_and_batch_read_test(pathlib.Path(temp)/'batch-read.redb')
+        conditional_metadata_write_test(pathlib.Path(temp)/'conditional.redb')
+        conditional_write_race_test(pathlib.Path(temp)/'conditional-race.redb')
         pressure_and_frame_test(pathlib.Path(temp))
         active_request_budget_test(pathlib.Path(temp)/'active-budget.redb')
         authentication_config_test(pathlib.Path(temp))
