@@ -77,3 +77,5 @@ RUSTCACHE_L1_MAX_ENTRY_KB (default 0) sets max weighted entry size, clamped to t
 ## BB22 dataset resource evidence
 
 Dataset stress configures max_connections=max(8,clients+2), page cache 8 MiB, L1 16 MiB, group disabled, active slots=clients and total planned reservation 64+max_connections+8+16+32*clients MiB. Rejects insufficient envelope before starting Docker; use fewer clients for small memory caps. CI 320/256 with four clients plans 224 MiB. Validates effective INFO budget, no increase in write errors/rejections/timeouts, records every 256 acknowledgements and optional cgroup io.stat before/after each phase. Block-device counters may be unavailable or virtualized; no flash amplification claim. 20 GiB/2 GiB still requires an isolated host with at least 100 GiB+256 MiB free volume space.
+
+BB27 page-cache sensitivity: 8/32/64 MiB static redb cache, read-fill hybrid L1 16 MiB, 4 active slots, 320 MiB planning envelope. Host-process matrix is not a cgroup-constrained workload; VmHWM excludes kernel filesystem cache. No live page-cache resize or default tuning from unverified results.

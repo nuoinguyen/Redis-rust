@@ -160,3 +160,7 @@ Metadata-based SET family mutation under existing shard/eviction locks, shared c
 ## BB26 increment
 
 Expiry-only metadata decisions for EXPIRE/PEXPIRE/PERSIST, fresh staged disk transaction copies old value directly from committed read guard to reserved write buffer; unchanged logical quota, atomic expiry index, physical admission and post-commit hot cache publication. No-op/delete avoids old payload materialization. BB25 full CI passed. New unit, smoke and differential tests; final CI, final SHA soak and full-scale hardware gates remain open.
+
+## BB27 increment
+
+Repair BB26 compile E0282 (unused generic closure), page cache configured-byte gauge and mandatory six-case TTL/read page-cache matrix. Tests verify exact expiry-only commits, no L1 allocation on cold TTL phase, logical quota, final bytes, TTL index and offline integrity. No default cache size changes or physical amplification reduction claimed. Final SHA CI/soak, full dataset and NVMe remain open.

@@ -77,6 +77,17 @@ jobs:
           name: workload-matrix-evidence
           path: workload-matrix-results.json
           if-no-files-found: ignore
+      - name: TTL mutation and page cache sensitivity matrix
+        timeout-minutes: 5
+        env:
+          RUSTCACHE_BIN: target/release/rustcache
+        run: python3 tests/ttl_page_matrix.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ttl-page-matrix-evidence
+          path: ttl-page-matrix-results.json
+          if-no-files-found: ignore
       - name: Comparative durable workload baseline
         env:
           RUSTCACHE_BIN: target/release/rustcache

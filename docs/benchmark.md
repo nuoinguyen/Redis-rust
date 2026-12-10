@@ -35,3 +35,7 @@ BB24: metadata_reads/metadata_disk_reads are separate from value read hit/miss c
 BB23 boundary probe results (CI 48511971764): 8-byte key at 1023 KiB payload ~1.01x allocated delta/logical, 1024-byte key at same payload ~2.01x; both at 1 MiB ~2.01x. All 32 values and offline integrity checks passed. See acceptance-report.md for exact ratios. Key length matters; avoid a hard-coded universal cutoff or transparent value truncation.
 
 BB24 final: duplicate-key MGET now shares decoded payload allocations without changing wire bytes, and pure GET skips decoding expired cold values. Pointer-identity and budget regressions verify ownership; no measured throughput/RSS improvement claimed until benchmarked. Verified BB24 matrix and BB21 soak results in acceptance-report.md.
+
+## BB27 TTL/page cache sensitivity
+
+`python3 tests/ttl_page_matrix.py` after release build (RUSTCACHE_BIN=target/release/rustcache). Six isolated disk/hybrid cases at 8/32/64 MiB redb cache, 32 x 1 MiB values, 4 workers, 128 expiry-only updates and 128 hot/cold reads per case. Read-fill L1 16 MiB in hybrid; verify effective configured page budget and memory plan, no value-read counter increments during cold TTL phase, exact commit counts and unchanged logical size, all final values and TTLs, offline schema integrity. Capture latency, throughput, L1 hits, file allocation and optional Linux process VmHWM (not cgroup peak or cache residency). Evidence JSON; no performance cutoff on shared CI. No default change until results measured.

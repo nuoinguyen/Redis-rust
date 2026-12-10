@@ -175,3 +175,5 @@ Engine::apply_meta observes raw metadata under the same mutation lock scope as c
 ## BB26 expiry-only mutation
 
 Engine Change::SetExpiry is applied under mutation locks; Disk::begin_expiry obtains a fresh exclusive write transaction before opening a committed read snapshot. The old guard pins the base value while reserved destination is filled with new 8-byte expiry and unchanged payload. No prior staged changes allowed by construction. Expected metadata is checked, index changes are atomic, logical length unchanged, and all read handles drop before commit. Physical guard/reserve remain conservative. Hot cache entry shares immutable payload after commit; cold values never promoted merely to change expiry. Not an in-place disk header update; redb copy-on-write still rewrites pages.
+
+BB27 observability: Store records configured redb cache bytes at open and reports page_cache_configured_bytes via INFO/Prometheus. This is the configuration passed to redb, not live residency or a hard allocator cap. TTL/page matrix checks it against the requested configuration.

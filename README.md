@@ -146,3 +146,7 @@ SET with options, SETNX, SETEX and PSETEX use metadata-only decisions under the 
 ## BB26 expiry-only writes
 
 EXPIRE, PEXPIRE and PERSIST use metadata decisions and a dedicated fresh disk transaction for TTL updates. The old payload is copied from a committed read guard directly to the reserved write buffer, not decoded into an intermediate application Entry. Logical quota and v1 format unchanged; physical reserve still applies. No-op and deletion avoid old payload copies. Cold TTL changes do not populate L1. See docs/BIG-BATCH-26.md.
+
+## BB27 page-cache tuning evidence
+
+INFO/Prometheus now expose `page_cache_configured_bytes` (configured capacity, not measured usage). The TTL/page-cache matrix compares 8/32/64 MiB cache settings for disk and hybrid mode with 1 MiB values and exact integrity verification. See docs/BIG-BATCH-27.md.
