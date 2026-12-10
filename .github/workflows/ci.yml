@@ -18,6 +18,9 @@ jobs:
       - run: python3 tests/acceptance/test_evidence.py
       - run: python3 tests/acceptance/test_storage_evidence.py
       - run: python3 tests/acceptance/test_release_gate.py
+      - name: Offline backup and restore regression
+        timeout-minutes: 5
+        run: python3 tests/acceptance/test_offline_backup.py
       - run: python3 tests/smoke.py
       - name: Server ambiguous acknowledgement and MSET recovery
         timeout-minutes: 5
