@@ -10,13 +10,14 @@ class MatrixTests(unittest.TestCase):
         self.assertIsNone(summary([]))
     def test_real_small_processes(self):
         binary=pathlib.Path('target/release/rustcache').resolve(strict=True)
-        redis=pathlib.Path(shutil.which('redis-server')).resolve(strict=True)
+        redis=pathlib.Path(shutil.which('redis-server')).absolute()
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp)
             for engine in ENGINES:
                 for pipeline in (1,16):
                     folder=root/f'{engine}-{pipeline}';folder.mkdir()
-                    row=run_case(folder,root/(folder.name+'.log'),binary,redis,engine,'hot80',.8,pipeline,2,64,128,64)
+                    with self.subTest(engine=engine,pipeline=pipeline):
+                        row=run_case(folder,root/(folder.name+'.log'),binary,redis,engine,'hot80',.8,pipeline,2,64,128,64)
                     self.assertEqual(row['operations'],64)
                     self.assertEqual(row['recovered_records'],64)
                     self.assertEqual(row['errors'],0)

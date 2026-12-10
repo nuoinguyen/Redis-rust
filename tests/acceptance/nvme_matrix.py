@@ -59,9 +59,9 @@ def server(engine,folder,binary,redis,clients,quota,log):
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
     if engine==ENGINES[0]:
-        argv=[str(redis),'--bind','127.0.0.1','--port',str(port),'--protected-mode','yes',
+        argv=[str(redis),'--bind','127.0.0.1','--port',str(port),
               '--save','','--appendonly','yes','--appendfsync','always','--auto-aof-rewrite-percentage','0',
-              '--maxmemory','0','--maxmemory-policy','noeviction','--dir',str(folder),'--requirepass','test-only']
+              '--dir',str(folder),'--requirepass','test-only']
     else:
         slots=clients+2
         env.update(RUSTCACHE_ADDR=f'127.0.0.1:{port}',RUSTCACHE_DB=str(folder/'cache.redb'),
@@ -72,6 +72,7 @@ def server(engine,folder,binary,redis,clients,quota,log):
             RUSTCACHE_GROUP_COMMIT_US='0',RUSTCACHE_DISK_EVICTION='noeviction',
             RUSTCACHE_CLEANUP_MS='60000')
         argv=[str(binary)]
+    folder=folder.resolve(strict=True)
     with log.open('ab') as sink:
         p=subprocess.Popen(argv,env=env,cwd=folder,stdout=sink,stderr=subprocess.STDOUT)
         try:
@@ -83,12 +84,23 @@ def server(engine,folder,binary,redis,clients,quota,log):
                 except (OSError,AssertionError,RuntimeError):pass
                 time.sleep(.1)
             else:raise RuntimeError('server startup timeout')
+            if engine==ENGINES[0]:
+                with connect(port) as c:
+                    for k,v in [('appendonly',b'yes'),('appendfsync',b'always'),('auto-aof-rewrite-percentage',b'0'),('maxmemory',b'0'),('maxmemory-policy',b'noeviction')]:
+                        equal(c.cmd('CONFIG','GET',k),[k.encode(),v],f'Redis {k}')
             yield p,port
+        except BaseException:
+            # Preserve the originating exception and a bounded log tail.
+            sink.flush()
+            with log.open('rb') as source:
+                source.seek(max(0,log.stat().st_size-8192))
+                print(f'{engine} diagnostic:\n'+source.read().decode(errors='replace'),file=sys.stderr)
+            raise
         finally:
             if p.poll() is None:p.terminate()
             try:p.wait(timeout=60)
             except subprocess.TimeoutExpired:p.kill();p.wait();raise
-            require(p.returncode==0,f'server exit {p.returncode}')
+            if sys.exc_info()[0] is None:require(p.returncode==0,f'{engine} server exit {p.returncode}')
 
 def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,keys,size,ops):
     per=keys//clients;hot=max(1,per//32);quota=math.ceil(keys*(size+64)/MIB)+64
@@ -188,7 +200,8 @@ def run(args):
             cpu=len(os.sched_getaffinity(0))
             require(cpu>=8 and mem>=30*1024*MIB,'dedicated host requires >=8 available CPUs and approximately 32 GiB RAM')
             require(shutil.disk_usage(root).free>=5*args.keys*args.value_bytes+256*MIB,'insufficient benchmark volume space')
-            redis=pathlib.Path(shutil.which('redis-server') or '/nonexistent').resolve(strict=True)
+            redis=pathlib.Path(shutil.which('redis-server') or '/nonexistent').absolute()
+            require(redis.is_file(),'redis-server missing')
             report['host']={'cpus_available':cpu,'memory_bytes':mem,'kernel':os.uname().release,
                             'redis_version':command([str(redis),'--version']),'redis_sha256':hashlib.sha256(redis.read_bytes()).hexdigest(),
                             'rustc':command(['rustc','--version']),'clock_ticks_per_second':os.sysconf('SC_CLK_TCK')}
