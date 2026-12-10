@@ -7,6 +7,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - run: python3 -m compileall -q tests benches
+      - run: python3 tests/acceptance/test_evidence.py
+      - run: python3 tests/acceptance/test_storage_evidence.py
+      - run: python3 tests/acceptance/test_release_gate.py
+      - run: python3 tests/acceptance/test_v2_release_gate.py
+      - run: python3 tests/acceptance/test_dependency_audit.py
+      - run: python3 tests/acceptance/test_image_audit.py
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo metadata --no-deps --format-version 1
       - run: cargo metadata --locked --format-version 1
@@ -20,13 +27,6 @@ jobs:
       - name: Controlled transaction crash boundary evidence
         run: cargo test --locked -p rustcache-disk --test crash_boundary -- --nocapture
       - run: cargo build --locked
-      - run: python3 -m compileall -q tests benches
-      - run: python3 tests/acceptance/test_evidence.py
-      - run: python3 tests/acceptance/test_storage_evidence.py
-      - run: python3 tests/acceptance/test_release_gate.py
-      - run: python3 tests/acceptance/test_v2_release_gate.py
-      - run: python3 tests/acceptance/test_dependency_audit.py
-      - run: python3 tests/acceptance/test_image_audit.py
       - name: Offline backup and restore regression
         timeout-minutes: 5
         run: python3 tests/acceptance/test_offline_backup.py

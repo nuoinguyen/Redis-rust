@@ -11,6 +11,10 @@ class ImageAuditTests(unittest.TestCase):
         self.assertEqual(original_runtime_base('FROM debian:bookworm-slim\n'),'bookworm')
         with self.assertRaises(ValueError):original_runtime_base('FROM debian:unknown\n')
         with self.assertRaises(ValueError):original_runtime_base('FROM debian:bookworm-slim\nFROM debian:trixie-slim\n')
+        self.assertEqual(original_runtime_base('FROM  debian:trixie-slim  \r\n'),'trixie')
+        with self.assertRaises(ValueError):original_runtime_base('FROM debian:trixie-slim AS extra\n')
+        with self.assertRaises(ValueError):original_runtime_base('FROM debian:bookworm-slim\nFROM debian:unknown\n')
+        self.assertIn('FROM debian:bookworm-slim\n',upgraded_recipe('FROM  debian:trixie-slim  \r\nUSER 10001\n'))
     def test_upgrade_recipe(self):
         original='FROM rust:1-bookworm AS build\nFROM debian:bookworm-slim\nUSER 10001\n'
         patched=upgraded_recipe(original)

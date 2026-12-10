@@ -43,6 +43,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Preflight image audit and release evidence
+        run: |
+          python3 -B tests/acceptance/test_image_audit.py
+          python3 -B tests/acceptance/test_v2_release_gate.py
       - name: Download pinned scanner release
         run: |
           set -eu

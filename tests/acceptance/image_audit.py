@@ -69,11 +69,26 @@ def validate_db(meta,now):
     require(-300<=age<=72*3600,'advisory DB stale or timestamp in future')
     return age
 def original_runtime_base(recipe):
-    matches=re.findall(r'^FROM debian:(bookworm|trixie)-slim[ \t]*
+    # Deliberately accept only the two supported literal runtime recipes.
+    # Reject multiple Debian stages or an unknown runtime rather than guess.
+    matches=[]
+    for line in recipe.splitlines():
+        fields=line.split()
+        if len(fields)>=2 and fields[0]=='FROM' and fields[1].startswith('debian:'):
+            require(len(fields)==2,'unexpected candidate runtime stage')
+            require(fields[1] in ('debian:bookworm-slim','debian:trixie-slim'),
+                    'unsupported candidate runtime base')
+            matches.append(fields[1].split(':',1)[1].removesuffix('-slim'))
+    require(len(matches)==1,'unexpected candidate runtime recipe')
+    return matches[0]
+def upgraded_recipe(original,runtime_base='bookworm'):
+    base=original_runtime_base(original)
     require(runtime_base in ('bookworm','trixie'),'unsupported runtime base')
-    replacement=f'FROM debian:{runtime_base}-slim\n'
-    return original.replace(anchor,replacement+
-        'RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*\n',1)
+    lines=original.splitlines(keepends=True)
+    index=next(i for i,line in enumerate(lines) if line.split()==['FROM','debian:'+base+'-slim'])
+    lines[index]=f'FROM debian:{runtime_base}-slim\n'+(
+        'RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*\n')
+    return ''.join(lines)
 def recipe_path(candidate,storage_format):
     require(storage_format in ('v1','v2'),'invalid storage format')
     return candidate/'deploy'/('Dockerfile.v2' if storage_format=='v2' else 'Dockerfile')
