@@ -151,6 +151,10 @@ def mixed(x,duration):
     if duration==1800:
         require(re.fullmatch('sha256:[0-9a-f]{64}',x['image_id']) is not None,'soak image identity')
         equal(x['image_revision'],x['sha'],'soak image revision')
+        integer(x['audit_run_id'],'source audit run',1)
+        digest(x['audited_archive_sha256'],'audited archive digest')
+        digest(x['audited_scan_sha256'],'audited scan digest')
+        return x
 def hardened(x):
     equal(x['storage_format'],'v2','hardened format')
     require(re.fullmatch('sha256:[0-9a-f]{64}',x['image_id']) is not None,'image identity')
@@ -223,6 +227,11 @@ def image_security(root,sha):
     equal(x['triage'],trivy.triage_findings(raw),'triage evidence')
     return x
 
+def match_soak_image(soak,image):
+    equal(soak['image_id'],image['image_id'],'same scanned and soaked image')
+    equal(soak['audited_archive_sha256'],image['image_archive_sha256'],'same scanned archive')
+    equal(soak['audited_scan_sha256'],image['scan_sha256'],'same raw scan')
+
 def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,tolerance=0,dependency=None,image=None):
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA')
     require(type(tolerance) is int and 0<=tolerance<=4*MIB and tolerance%MIB==0,'invalid tolerance')
@@ -244,7 +253,7 @@ def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,toler
         path=development/filename
         gate(name,[path],lambda path=path,check=check:check(load(path,sha)))
     scaled=all(g['status']=='PASS' for g in gates.values())
-    gate('soak_30min',[soak],lambda:mixed(load(soak,sha),1800))
+    soak_result=gate('soak_30min',[soak],lambda:mixed(load(soak,sha),1800))
     gate('dataset_20gib',[full/'dataset-stress-results.json',full/'full-scale-acceptance.json'] if full else [],lambda:full_scale(full,sha,tolerance))
     rows=gate('nvme',[nvme],lambda:hardware(read_json(nvme),sha))
     if targets is None:gates['performance_targets']={'status':'PENDING'}
@@ -258,6 +267,9 @@ def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,toler
     if dep is not None and img is not None:
         gates['audit_lock_consistency']={'status':'PASS' if dep['lock_sha256']==img['lock_sha256'] else 'FAIL'}
     else:gates['audit_lock_consistency']={'status':'BLOCKED'}
+    if soak_result is not None and img is not None:
+        gate('audited_soak_identity',[soak,image/'summary.json'],lambda:match_soak_image(soak_result,img))
+    else:gates['audited_soak_identity']={'status':'BLOCKED'}
     return {'candidate_sha':sha,'storage_format':'v2','gates':gates,'scaled_evidence_complete':scaled,
             'technical_content_complete':all(g['status']=='PASS' for g in gates.values()),
             'external_gates':dict.fromkeys(('ci_provenance','backup_enospc_ci_steps','dependency_review','v2_image_scan','manual_approval'),'PENDING'),

@@ -116,6 +116,12 @@ class GateTests(unittest.TestCase):
             summary['runtime_regression_sha256']=sha256(root/'hardened-runtime-results.json');save('summary.json',summary)
             with self.assertRaises(ValueError):image_security(root,sha)
 
+    def test_same_audited_image_soak_binding(self):
+        image={'image_id':'sha256:'+'a'*64,'image_archive_sha256':'b'*64,'scan_sha256':'c'*64}
+        soak={'image_id':image['image_id'],'audited_archive_sha256':'b'*64,'audited_scan_sha256':'c'*64}
+        match_soak_image(soak,image)
+        for k,v in [('image_id','sha256:'+'d'*64),('audited_archive_sha256','d'*64),('audited_scan_sha256','d'*64)]:
+            with self.assertRaises(ValueError):match_soak_image(dict(soak,**{k:v}),image)
     def test_policy_targets(self):
         row={'engine':'rustcache-v2-hybrid','distribution':'uniform','read_ratio':.5,'pipeline':1,
              'ops_per_sec':10,'latency':{'p99_ms':2},'allocated_to_payload_ratio':1.5}
