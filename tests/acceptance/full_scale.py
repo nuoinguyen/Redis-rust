@@ -62,7 +62,7 @@ def validate_report(x,sha,tolerance,storage_format='v1'):
     equal(int(fields['ttl_entries']),0,'offline TTL')
     equal(int(fields['logical_bytes']),expected,'offline logical bytes')
     equal(int(fields['maintenance_page_cache_configured_bytes']),PAGE*MIB,'offline page cache')
-    return {'candidate_sha':sha,'records':DATASET,'logical_bytes':expected,'complete':True,
+    return {'candidate_sha':sha,'storage_format':storage_format,'records':DATASET,'logical_bytes':expected,'complete':True,
             'scope':'full-scale dataset and recovery; not NVMe latency or manual approval'}
 
 def command(args,*,cwd=None,timeout=60):

@@ -60,4 +60,21 @@ class FullScaleTests(unittest.TestCase):
         with self.assertRaises(ValueError):validate_report(y,sha,0)
         y=copy.deepcopy(x);y['write_checkpoints'][5]['records']=256
         with self.assertRaises(ValueError):validate_report(y,sha,0)
+        # V2 proof cannot satisfy the legacy V1 gate, or omit any V2-specific evidence.
+        v2=copy.deepcopy(x)
+        v2.update(storage_format='v2',initialization={'exit_code':0},
+                  restart_initial=copy.deepcopy(mem),
+                  read_checkpoints=[{'records':i,'memory':copy.deepcopy(mem)}
+                                    for i in range(DATASET//CLIENTS,DATASET+1,DATASET//CLIENTS)])
+        v2['offline_check']['stdout']+=' storage_format_version=2'
+        self.assertEqual(validate_report(v2,sha,0,'v2')['storage_format'],'v2')
+        with self.assertRaises(ValueError):validate_report(v2,sha,0)
+        with self.assertRaises(ValueError):validate_report(x,sha,0,'v2')
+        for field in ('initialization','restart_initial','read_checkpoints'):
+            y=copy.deepcopy(v2);del y[field]
+            with self.assertRaises((KeyError,ValueError)):validate_report(y,sha,0,'v2')
+        y=copy.deepcopy(v2);y['read_checkpoints'][0]['memory']['events']['oom_kill']=1
+        with self.assertRaises(ValueError):validate_report(y,sha,0,'v2')
+        y=copy.deepcopy(v2);y['offline_check']['stdout']=y['offline_check']['stdout'].replace('storage_format_version=2','storage_format_version=1')
+        with self.assertRaises(ValueError):validate_report(y,sha,0,'v2')
 if __name__=='__main__':unittest.main()
