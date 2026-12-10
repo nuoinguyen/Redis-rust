@@ -4,8 +4,9 @@ Never use a shared mount or production data. Tests filesystem ENOSPC, not NVMe
 hardware faults or power-loss durability.
 """
 import argparse, os, pathlib, subprocess, tempfile
-from support import BIN, Client, start
+from support import BIN, Client, start, init_v2
 MIB=1024*1024
+FMT=os.getenv('RUSTCACHE_TEST_FORMAT','v1')
 
 def validate(root):
     if not root.is_dir() or not os.path.ismount(root) or root==pathlib.Path('/'):
@@ -27,7 +28,8 @@ def run(root):
         reserve=path/'recovery.reserve'
         with reserve.open('wb') as f:os.posix_fallocate(f.fileno(),0,8*MIB)
         db=path/'test.redb'
-        opts={'RUSTCACHE_PHYSICAL_HIGH_WATER_MB':'0','RUSTCACHE_DISK_EVICTION':'noeviction',
+        if FMT=='v2':init_v2(db)
+        opts={'RUSTCACHE_STORAGE_FORMAT':FMT,'RUSTCACHE_PHYSICAL_HIGH_WATER_MB':'0','RUSTCACHE_DISK_EVICTION':'noeviction',
               'RUSTCACHE_CLEANUP_MS':'60000'}
         ack=[];failed=None;reason=None
         p,port=start(db,'disk',1024,opts)
@@ -48,7 +50,7 @@ def run(root):
         finally:
             if p.poll() is None:p.kill()
             p.wait();reserve.unlink()
-        env={**os.environ,'RUSTCACHE_DB':str(db)}
+        env={**os.environ,'RUSTCACHE_DB':str(db),'RUSTCACHE_STORAGE_FORMAT':FMT}
         checked=subprocess.run([str(BIN),'--check'],env=env,check=True,capture_output=True,timeout=60)
         assert b'integrity=ok' in checked.stdout,checked.stdout
         p,port=start(db,'disk',1024,opts)
@@ -58,6 +60,8 @@ def run(root):
                 for i in ack:assert c.cmd('GET',f'key:{i}')==value(i),f'lost acknowledged key {i}'
                 # An ambiguous commit may be present or absent, never partial.
                 assert c.cmd('GET',f'key:{failed}') in (None,value(failed))
+                assert c.cmd('SET','recovery-write','ok')==b'OK'
+                assert c.cmd('GET','recovery-write')==b'ok'
         finally:
             if p.poll() is None:p.kill()
             p.wait()

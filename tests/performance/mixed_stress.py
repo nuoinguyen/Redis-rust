@@ -2,7 +2,7 @@
 No production endpoint; all writes stay within a disposable Docker volume.
 SIGKILL is issued after acknowledged workload drains, not during a commit.
 """
-import argparse, concurrent.futures, hashlib, json, os, pathlib, subprocess, threading, time
+import argparse, concurrent.futures, hashlib, json, os, pathlib, subprocess, threading, time, uuid
 from support import Client
 from integration.container_runtime import docker, inspect, wait_ready
 from performance.dataset_stress import accounting, check_accounting, disk_accounting, MIB
@@ -22,9 +22,10 @@ def info(port):
         return {k.decode():int(v) for k,v in (line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line) if v.isdigit()}
 def run(args):
     if not 5<=args.seconds<=1800:raise ValueError('duration must be 5–1800 seconds')
-    cid=docker('run','-d','--memory','256m','--memory-swap','256m','--cpus','2',
+    fmt=args.storage_format
+    cid=docker('create','--memory','256m','--memory-swap','256m','--cpus','2',
         '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
-        '-p','127.0.0.1::6380','-e','RUSTCACHE_PASSWORD=test-only',
+        '-p','127.0.0.1::6380','-e','RUSTCACHE_PASSWORD=test-only','-e',f'RUSTCACHE_STORAGE_FORMAT={fmt}',
         '-e','RUSTCACHE_PAGE_CACHE_MB=8','-e','RUSTCACHE_HOT_CACHE_MB=16',
         '-e','RUSTCACHE_MAX_CONNECTIONS=8','-e','RUSTCACHE_CONNECTION_BUDGET_MB=256',
         '-e','RUSTCACHE_MEMORY_BUDGET_MB=256','-e','RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB=128',
@@ -32,11 +33,22 @@ def run(args):
         '-e','RUSTCACHE_DISK_EVICTION=noeviction','-e','RUSTCACHE_GROUP_COMMIT_US=1000',
         '-e','RUSTCACHE_GROUP_COMMIT_MODE=adaptive','-e','RUSTCACHE_CLEANUP_MS=50',
         '-e','RUSTCACHE_RESPONSE_TIMEOUT_MS=10000',args.image)
-    report={'sha':os.getenv('GITHUB_SHA','local'),'scope':'bounded mixed workload; drained SIGKILL recovery, not power-loss or mid-commit fault',
+    report={'sha':os.getenv('GITHUB_SHA','local'),'storage_format':fmt,'scope':'bounded mixed workload; drained SIGKILL recovery, not power-loss or mid-commit fault',
         'duration_requested_seconds':args.seconds,'workers':WORKERS,'memory_mib':256,'complete':False}
     def save():args.output.write_text(json.dumps(report,indent=2)+'\n')
     try:
+        save()
+        if fmt=='v2':
+            name='rustcache-mixed-init-'+uuid.uuid4().hex
+            try:
+                docker('run','--rm','--name',name,'--network','none','--memory','256m','--memory-swap','256m',
+                       '--cap-drop','ALL','--security-opt','no-new-privileges','--volumes-from',cid,
+                       '-e','RUSTCACHE_STORAGE_FORMAT=v2','-e','RUSTCACHE_PAGE_CACHE_MB=8',args.image,'--init-v2')
+            finally:
+                subprocess.run(['docker','rm','-f',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
+        docker('start',cid)
         port=wait_ready(cid)
+        assert info(port).get('storage_format_version',1)==(2 if fmt=='v2' else 1)
         report['initial_memory']=accounting(cid);check_accounting(report['initial_memory'],256*MIB,4*MIB)
         report['initial_disk']=disk_accounting(cid);save()
         if report['initial_disk']['filesystem_available_bytes']<1024*MIB:raise RuntimeError('insufficient disposable volume headroom')
@@ -113,6 +125,7 @@ def run(args):
         assert state['ExitCode']==137 and not state['OOMKilled'],state
         report['kill_exit_code']=state['ExitCode'];save()
         docker('start',cid);port=wait_ready(cid)
+        assert info(port).get('storage_format_version',1)==(2 if fmt=='v2' else 1)
         time.sleep(.6)
         checked=0
         with connect(port) as c:
@@ -138,6 +151,7 @@ def run(args):
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--image',default='rustcache:ci')
+    p.add_argument('--storage-format',choices=('v1','v2'),default='v1')
     p.add_argument('--seconds',type=int,default=15)
     p.add_argument('--output',type=pathlib.Path,default=ROOT/'mixed-stress-results.json')
     run(p.parse_args())

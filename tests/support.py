@@ -25,6 +25,11 @@ class Client:
         raise AssertionError(line)
     def cmd(self,*args):self.s.sendall(self.frame(*args));return self.read()
 
+def init_v2(path,binary=BIN):
+    env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
+    env.update(RUSTCACHE_DB=str(path),RUSTCACHE_STORAGE_FORMAT='v2',RUSTCACHE_PAGE_CACHE_MB='8')
+    subprocess.run([str(binary),'--init-v2'],env=env,check=True,capture_output=True,timeout=60)
+
 def start(path,mode,quota=16,extra=None):
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     env={**os.environ,'RUSTCACHE_ADDR':f'127.0.0.1:{port}','RUSTCACHE_DB':str(path),'RUSTCACHE_MODE':mode,'RUSTCACHE_PASSWORD':'test-only','RUSTCACHE_HOT_CACHE_MB':'1','RUSTCACHE_PAGE_CACHE_MB':'8','RUSTCACHE_LOGICAL_QUOTA_MB':str(quota),'RUSTCACHE_CLEANUP_MS':'50'}

@@ -5,9 +5,10 @@ This is a timing experiment, not proof of interruption inside redb's commit.
 All data lives in temporary files, no production endpoint.
 """
 import hashlib,json,os,pathlib,signal,subprocess,tempfile,time
-from support import BIN,Client,start
+from support import BIN,Client,start,init_v2
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 QUOTA=32
+FMT=os.getenv('RUSTCACHE_TEST_FORMAT','v1')
 def payload(label,size):
     seed=hashlib.sha256(label.encode()).digest()
     return (seed*((size+31)//32))[:size]
@@ -17,14 +18,15 @@ def connect(port):
         c.close();raise RuntimeError('authentication failed')
     return c
 def offline_check(path):
-    r=subprocess.run([str(BIN),'--check'],env={**os.environ,'RUSTCACHE_DB':str(path)},
+    r=subprocess.run([str(BIN),'--check'],env={**os.environ,'RUSTCACHE_DB':str(path),'RUSTCACHE_STORAGE_FORMAT':FMT},
                      check=True,capture_output=True,text=True,timeout=60)
     assert 'integrity=ok' in r.stdout,r.stdout
     return r.stdout.strip()
 def trial(path,size,delay):
     old_a=payload('old-a',size);old_b=payload('old-b',size)
     new_a=payload('new-a',size);new_b=payload('new-b',size)
-    opts={'RUSTCACHE_GROUP_COMMIT_US':'0','RUSTCACHE_DISK_EVICTION':'noeviction',
+    if FMT=='v2':init_v2(path)
+    opts={'RUSTCACHE_STORAGE_FORMAT':FMT,'RUSTCACHE_GROUP_COMMIT_US':'0','RUSTCACHE_DISK_EVICTION':'noeviction',
           'RUSTCACHE_CLEANUP_MS':'60000'}
     p,port=start(path,'hybrid',QUOTA,opts)
     try:
@@ -68,8 +70,8 @@ def trial(path,size,delay):
             'pair_verified':True,'ttl_verified':True,'recovery_write_verified':True,
             'integrity_after_crash':integrity,'integrity_after_recovery_write':final_integrity}
 def main():
-    output=ROOT/'ambiguous-ack-results.json'
-    report={'sha':os.getenv('GITHUB_SHA','local'),'scope':'real server SIGKILL after request send, no response read; internal commit phase unknown','complete':False,'trials':[]}
+    output=ROOT/('v2-ambiguous-ack-results.json' if FMT=='v2' else 'ambiguous-ack-results.json')
+    report={'sha':os.getenv('GITHUB_SHA','local'),'storage_format':FMT,'scope':'real server SIGKILL after request send, no response read; internal commit phase unknown','complete':False,'trials':[]}
     try:
         with tempfile.TemporaryDirectory() as tmp:
             for i,(size,delay) in enumerate(((256*1024,0),(1024*1024,.001),(2*1024*1024,.005))):

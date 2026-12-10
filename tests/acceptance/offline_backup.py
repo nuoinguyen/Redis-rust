@@ -47,14 +47,16 @@ def copy_file(source,dest,lock=False):
         require(count==before[2] and identity(os.fstat(src.fileno()))==before,'source changed during copy')
         require(identity(os.stat(source,follow_symlinks=False))==before,'source path changed during copy')
     return {'bytes':count,'sha256':h.hexdigest()}
-def verify(binary,path,page):
+def verify(binary,path,page,storage_format='v1'):
+    require(storage_format in ('v1','v2'),'invalid storage format')
     require(type(page) is int and 1<=page<=512,'maintenance cache must be 1..512 MiB')
     env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
-    env.update(RUSTCACHE_DB=str(path),RUSTCACHE_PAGE_CACHE_MB=str(page))
+    env.update(RUSTCACHE_DB=str(path),RUSTCACHE_PAGE_CACHE_MB=str(page),RUSTCACHE_STORAGE_FORMAT=storage_format)
     result=subprocess.run([str(binary),'--check'],cwd=path.parent,env=env,
                           capture_output=True,text=True,check=True,timeout=600)
     fields=dict(token.split('=',1) for token in result.stdout.split() if '=' in token)
     require(fields.get('integrity')=='ok','database integrity not verified')
+    require(fields.get('storage_format_version','1')==('2' if storage_format=='v2' else '1'),'database format mismatch')
     require(int(fields['maintenance_page_cache_configured_bytes'])==page*CHUNK,'maintenance cache mismatch')
     values={k:int(fields[k]) for k in ('entries','ttl_entries','logical_bytes')}
     require(0<=values['ttl_entries']<=values['entries'] and values['logical_bytes']>=0,'invalid integrity summary')
@@ -65,7 +67,8 @@ def write_manifest(path,manifest):
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
     with os.fdopen(fd,'w') as out:
         json.dump(manifest,out,indent=2,allow_nan=False);out.write('\n');out.flush();os.fsync(out.fileno())
-def backup(binary,source,directory,page,sha):
+def backup(binary,source,directory,page,sha,storage_format='v1'):
+    require(storage_format in ('v1','v2'),'invalid storage format')
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
     binary=binary.resolve(strict=True);source=source.absolute();directory=directory.absolute()
     # Exclusive new directory. Manifest written last, incomplete backups
@@ -75,8 +78,8 @@ def backup(binary,source,directory,page,sha):
         dest=directory/'database.redb'
         copied=copy_file(source,dest,True)
         require(hash_file(dest)==copied['sha256'],'backup copy checksum mismatch')
-        summary=verify(binary,dest,page)
-        manifest={'schema':1,'candidate_sha':sha,'complete':True,'scope':'operator-stopped offline backup',
+        summary=verify(binary,dest,page,storage_format)
+        manifest={'schema':1,'storage_format':storage_format,'candidate_sha':sha,'complete':True,'scope':'operator-stopped offline backup',
                   'source_copy':copied,'backup_bytes':dest.stat().st_size,'backup_sha256':hash_file(dest),
                   'binary_sha256':hash_file(binary),'integrity':summary,'page_cache_mib':page,
                   'created_unix_seconds':int(time.time())}
@@ -85,7 +88,8 @@ def backup(binary,source,directory,page,sha):
         return manifest
     except BaseException:
         shutil.rmtree(directory);raise
-def restore(binary,directory,dest,sha,page):
+def restore(binary,directory,dest,sha,page,storage_format='v1'):
+    require(storage_format in ('v1','v2'),'invalid storage format')
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
     binary=binary.resolve(strict=True);directory=directory.absolute();dest=dest.absolute()
     require(not os.path.lexists(dest),'restore destination already exists')
@@ -94,6 +98,7 @@ def restore(binary,directory,dest,sha,page):
     require(len(raw)<=65536,'manifest too large')
     m=json.loads(raw)
     require(type(m['schema']) is int and m['schema']==1 and m['complete'] is True and m['candidate_sha']==sha,'invalid backup identity')
+    require(m.get('storage_format','v1')==storage_format,'backup storage format mismatch')
     require(m['binary_sha256']==hash_file(binary),'checker binary differs from backup')
     require(type(m['backup_bytes']) is int and m['backup_bytes']>0,'invalid backup length')
     # Private temporary directory on the destination filesystem. Hard-link
@@ -103,23 +108,24 @@ def restore(binary,directory,dest,sha,page):
         staged=pathlib.Path(tmp)/'database.redb'
         copied=copy_file(directory/'database.redb',staged)
         require(copied['bytes']==m['backup_bytes'] and copied['sha256']==m['backup_sha256'],'backup checksum mismatch')
-        summary=verify(binary,staged,page)
+        summary=verify(binary,staged,page,storage_format)
         require(summary==m['integrity'],'restored integrity summary differs')
         digest=hash_file(staged)
         os.link(staged,dest,follow_symlinks=False)
         sync_dir(dest.parent)
-    return {'candidate_sha':sha,'complete':True,'backup_sha256':m['backup_sha256'],
+    return {'candidate_sha':sha,'storage_format':storage_format,'complete':True,'backup_sha256':m['backup_sha256'],
             'restored_sha256':digest,'integrity':summary,'scope':'offline restore to new path; no automatic activation'}
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary',type=pathlib.Path,required=True)
     p.add_argument('--sha',required=True)
+    p.add_argument('--storage-format',choices=('v1','v2'),default='v1')
     p.add_argument('--page-cache-mib',type=int,default=64)
     sub=p.add_subparsers(dest='operation',required=True)
     b=sub.add_parser('backup');b.add_argument('--source',type=pathlib.Path,required=True);b.add_argument('--directory',type=pathlib.Path,required=True)
     b.add_argument('--confirm-stopped',action='store_true',required=True,help='all database writers stopped for entire operation')
     r=sub.add_parser('restore');r.add_argument('--directory',type=pathlib.Path,required=True);r.add_argument('--destination',type=pathlib.Path,required=True)
     a=p.parse_args()
-    result=backup(a.binary,a.source,a.directory,a.page_cache_mib,a.sha) if a.operation=='backup' else restore(a.binary,a.directory,a.destination,a.sha,a.page_cache_mib)
+    result=backup(a.binary,a.source,a.directory,a.page_cache_mib,a.sha,a.storage_format) if a.operation=='backup' else restore(a.binary,a.directory,a.destination,a.sha,a.page_cache_mib,a.storage_format)
     print(json.dumps(result,indent=2))
 if __name__=='__main__':main()

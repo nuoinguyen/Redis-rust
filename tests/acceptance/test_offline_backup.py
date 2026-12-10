@@ -1,14 +1,17 @@
 import fcntl,os,pathlib,sys,tempfile,time,unittest
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
-from support import BIN,Client,start
+from support import BIN,Client,start,init_v2
 from offline_backup import backup,restore,hash_file
 SHA='a'*40
+FMT=os.getenv('RUSTCACHE_TEST_FORMAT','v1')
 class BackupTests(unittest.TestCase):
     def test_real_binary_backup_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp);source=root/'source.redb';target=root/'restored.redb';archive=root/'backup'
             value=b'\x00\xff'*524288
-            p,port=start(source,'disk',16,{'RUSTCACHE_CLEANUP_MS':'60000'})
+            if FMT=='v2':init_v2(source)
+            opts={'RUSTCACHE_STORAGE_FORMAT':FMT,'RUSTCACHE_CLEANUP_MS':'60000'}
+            p,port=start(source,'disk',16,opts)
             try:
                 with Client(port) as c:
                     self.assertEqual(c.cmd('AUTH','test-only'),b'OK')
@@ -22,20 +25,23 @@ class BackupTests(unittest.TestCase):
             original=hash_file(source)
             with source.open('rb') as locked:
                 fcntl.flock(locked,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                with self.assertRaises(ValueError):backup(BIN,source,root/'locked',8,SHA)
+                with self.assertRaises(ValueError):backup(BIN,source,root/'locked',8,SHA,FMT)
             self.assertFalse((root/'locked').exists())
-            m=backup(BIN,source,archive,8,SHA)
+            m=backup(BIN,source,archive,8,SHA,FMT)
             self.assertEqual(hash_file(source),original)
             self.assertTrue(m['complete'])
             self.assertEqual(m['source_copy']['sha256'],original)
-            with self.assertRaises(FileExistsError):backup(BIN,source,archive,8,SHA)
-            with self.assertRaises(ValueError):restore(BIN,archive,source,SHA,8)
-            with self.assertRaises(ValueError):restore(BIN,archive,target,'b'*40,8)
+            with self.assertRaises(FileExistsError):backup(BIN,source,archive,8,SHA,FMT)
+            with self.assertRaises(ValueError):restore(BIN,archive,source,SHA,8,FMT)
+            with self.assertRaises(ValueError):restore(BIN,archive,target,'b'*40,8,FMT)
             self.assertFalse(target.exists())
-            result=restore(BIN,archive,target,SHA,8)
+            with self.assertRaises(ValueError):restore(BIN,archive,target,SHA,8,'v1' if FMT=='v2' else 'v2')
+            self.assertFalse(target.exists())
+            result=restore(BIN,archive,target,SHA,8,FMT)
+            self.assertEqual(result['storage_format'],FMT)
             self.assertEqual(result['integrity'],m['integrity'])
             self.assertEqual(hash_file(target),result['restored_sha256'])
-            p,port=start(target,'hybrid',16)
+            p,port=start(target,'hybrid',16,opts)
             try:
                 with Client(port) as c:
                     self.assertEqual(c.cmd('AUTH','test-only'),b'OK')
@@ -51,6 +57,6 @@ class BackupTests(unittest.TestCase):
             with (archive/'database.redb').open('r+b') as out:
                 out.seek(0);b=out.read(1);out.seek(0);out.write(bytes([b[0]^1]))
             corrupt=root/'corrupt-restore.redb'
-            with self.assertRaises(ValueError):restore(BIN,archive,corrupt,SHA,8)
+            with self.assertRaises(ValueError):restore(BIN,archive,corrupt,SHA,8,FMT)
             self.assertFalse(corrupt.exists())
 if __name__=='__main__':unittest.main()

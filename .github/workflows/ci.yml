@@ -70,6 +70,30 @@ jobs:
             v2-runtime-results.json
             v2-runtime-logs/
           if-no-files-found: ignore
+      - name: V2 offline backup and restore
+        timeout-minutes: 5
+        env:
+          RUSTCACHE_BIN: target/v2/release/rustcache
+          RUSTCACHE_TEST_FORMAT: v2
+        run: python3 tests/acceptance/test_offline_backup.py
+      - name: V2 ambiguous acknowledgement recovery
+        timeout-minutes: 5
+        env:
+          RUSTCACHE_BIN: target/v2/release/rustcache
+          RUSTCACHE_TEST_FORMAT: v2
+        run: python3 tests/ambiguous_ack.py
+      - name: V2 isolated filesystem ENOSPC recovery
+        timeout-minutes: 5
+        env:
+          RUSTCACHE_BIN: target/v2/release/rustcache
+          RUSTCACHE_TEST_FORMAT: v2
+        run: bash tests/recovery/run_enospc.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-ambiguous-ack-evidence
+          path: v2-ambiguous-ack-results.json
+          if-no-files-found: ignore
       - name: Native comparison runner scaled regression (not NVMe)
         timeout-minutes: 5
         run: python3 tests/acceptance/test_nvme_matrix.py
@@ -115,6 +139,15 @@ jobs:
         with:
           name: mixed-stress-evidence
           path: mixed-stress-results.json
+          if-no-files-found: ignore
+      - name: V2 mixed workload and drained SIGKILL recovery
+        timeout-minutes: 5
+        run: python3 tests/mixed_stress.py --image rustcache:v2-ci --storage-format v2 --seconds 15 --output v2-mixed-stress-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-mixed-stress-evidence
+          path: v2-mixed-stress-results.json
           if-no-files-found: ignore
       - name: Changed-value hot cold and pipeline workload matrix
         timeout-minutes: 5
