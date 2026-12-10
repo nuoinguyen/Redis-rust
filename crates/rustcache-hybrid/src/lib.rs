@@ -654,7 +654,7 @@ mod v2_integration_tests{
             let _writer=store.lock_writer().unwrap();
             let tx=store.db.begin().unwrap();
             let entry=Entry{value:Bytes::from_static(b"new"),expires_ms:None};
-            assert_eq!(tx.stage(16*1024*1024,&BTreeMap::from([(b"key".to_vec(),Some(entry))])).unwrap(),Stage::Applied);
+            assert_eq!(Transaction::stage(&tx,16*1024*1024,&BTreeMap::from([(b"key".to_vec(),Some(entry))])).unwrap(),Stage::Applied);
             tx.commit().unwrap();
             panic!("injected failure between commit and publication");
         }));

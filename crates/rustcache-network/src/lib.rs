@@ -42,6 +42,36 @@ impl<B:Backend> Drop for RequestLease<B> {
         drop(self.permit.take());
     }
 }
+// Field declaration order is intentional: payload before admission lease.
+// Keep the lease in the detached task's output until that output is consumed
+// or discarded, including cancellation after computation but before delivery.
+struct BlockingRequest<B:Backend>{
+    args:Vec<Bytes>,
+    lease:Option<Arc<RequestLease<B>>>,
+}
+struct LeasedReply<B:Backend>{
+    reply:Reply,
+    lease:Option<Arc<RequestLease<B>>>,
+}
+impl<B:Backend> BlockingRequest<B>{
+    fn execute(mut self,store:&Store<B>)->LeasedReply<B>{
+        let reply=rustcache_command::execute(store,&self.args);
+        drop(std::mem::take(&mut self.args));
+        LeasedReply{reply,lease:self.lease.take()}
+    }
+}
+impl<B:Backend> LeasedReply<B>{
+    // The live connection already owns the same lease until the wire reply
+    // and receive tail are dropped. No other callers may detach this reply.
+    fn into_connection_reply(self,connection_lease:&Option<Arc<RequestLease<B>>>)->Reply{
+        debug_assert!(match (&self.lease,connection_lease){
+            (Some(a),Some(b))=>Arc::ptr_eq(a,b),
+            (None,None)=>true,
+            _=>false,
+        });
+        self.reply
+    }
+}
 impl<B:Backend> RequestBudget<B> {
     pub fn new(store:Arc<Store<B>>,slots:usize)->Self {
         Self{slots:Arc::new(Semaphore::new(slots)),store}
@@ -127,7 +157,15 @@ pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Sto
             group.as_ref().expect("group enabled").submit(args).await
         } else {
             match work.clone().try_acquire_owned() {
-                Ok(permit) => { let store=store.clone(); let request_lease=lease.clone(); tokio::task::spawn_blocking(move || { let _permit=permit; let _request_lease=request_lease; let reply=rustcache_command::execute(store.as_ref(),&args); drop(args); reply }).await? }
+                Ok(permit) => {
+                    let store=store.clone();
+                    let request=BlockingRequest{args,lease:lease.clone()};
+                    let result=tokio::task::spawn_blocking(move || {
+                        let _permit=permit;
+                        request.execute(store.as_ref())
+                    }).await?;
+                    result.into_connection_reply(&lease)
+                }
                 Err(_) => Reply::Error("BUSY server overloaded".into()),
             }
         };
@@ -181,6 +219,29 @@ mod tests {
             assert!(budget.acquire().is_none());
             release_tx.send(())?;
             task.await?;
+            assert!(budget.acquire().is_some());
+            Ok(())
+        }.await;
+        let _=std::fs::remove_file(path);
+        result
+    }
+    #[tokio::test]
+    async fn completed_blocking_reply_keeps_admission_until_discarded()->Result<()>{
+        use std::time::{SystemTime,UNIX_EPOCH};
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path=std::env::temp_dir().join(format!("rustcache-reply-lease-{}-{stamp}.redb",std::process::id()));
+        let result=async{
+            let store=Arc::new(Store::open(path.to_str().ok_or_else(||anyhow::anyhow!("invalid path"))?,8*1024*1024,0,8*1024*1024,0,false)?);
+            let budget=RequestBudget::new(store.clone(),1);
+            let lease=budget.acquire().unwrap();
+            let payload=Bytes::from(vec![42;1024*1024]);
+            let request=BlockingRequest{args:vec![Bytes::from_static(b"ECHO"),payload],lease:Some(lease.clone())};
+            let task=tokio::task::spawn_blocking(move||request.execute(store.as_ref()));
+            let reply=task.await?;
+            // Simulate disconnect after execution but before delivery.
+            drop(lease);
+            assert!(budget.acquire().is_none());
+            drop(reply);
             assert!(budget.acquire().is_some());
             Ok(())
         }.await;

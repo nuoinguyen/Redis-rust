@@ -17,6 +17,17 @@ struct Request {
     enqueued:Instant,permit:OwnedSemaphorePermit
 }
 impl Request {fn size(&self)->usize{self.key.len()+self.value.len()}}
+// Drop queued write payloads before returning byte permits on success,
+// failure, cancellation or unwinding. The closure captures the whole batch.
+struct AdmittedBatch{
+    writes:Vec<(Vec<u8>,Bytes)>,
+    _permits:Vec<OwnedSemaphorePermit>,
+}
+impl AdmittedBatch{
+    fn execute<T>(self,write:impl FnOnce(&[(Vec<u8>,Bytes)])->T)->T{
+        write(&self.writes)
+    }
+}
 pub struct Group<B:Backend=Disk> {tx:mpsc::Sender<Request>,budget:Arc<Semaphore>,store:Arc<Store<B>>}
 impl<B:Backend> Clone for Group<B>{
     fn clone(&self)->Self{Self{tx:self.tx.clone(),budget:self.budget.clone(),store:self.store.clone()}}
@@ -91,12 +102,8 @@ async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Reques
         }
         store.note_group_dispatch(writes.len(),wait_ns,max_ns);
         let db=store.clone();
-        let result=tokio::task::spawn_blocking(move||{
-            // Permit ownership follows the actual blocking operation, not the
-            // async client or scheduler future. Cancellation cannot free it early.
-            let _permits=permits;
-            db.group_set(&writes)
-        }).await;
+        let batch=AdmittedBatch{writes,_permits:permits};
+        let result=tokio::task::spawn_blocking(move||batch.execute(|writes|db.group_set(writes))).await;
         match result {
             Ok(Ok(results)) if results.len()==replies.len()=>{
                 for (reply,accepted) in replies.into_iter().zip(results) {
