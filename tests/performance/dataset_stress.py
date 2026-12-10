@@ -63,10 +63,11 @@ def run(args):
         raise ValueError('invalid dataset cache budgets')
     planned=64+connections+args.page_cache_mib+args.hot_cache_mib+32*args.clients
     if planned>memory:raise ValueError(f'need at least {planned} MiB for {args.clients} active reader slots; reduce clients or increase memory')
-    cid=docker('run','-d','--memory',f'{memory}m','--memory-swap',f'{memory}m','--cpus','2',
+    fmt=args.storage_format
+    cid=docker('create','--memory',f'{memory}m','--memory-swap',f'{memory}m','--cpus','2',
         '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
         '-p','127.0.0.1::6380','-e','RUSTCACHE_PASSWORD=test-only',
-        '-e','RUSTCACHE_MODE=hybrid','-e',f'RUSTCACHE_PAGE_CACHE_MB={args.page_cache_mib}',
+        '-e',f'RUSTCACHE_STORAGE_FORMAT={fmt}','-e','RUSTCACHE_MODE=hybrid','-e',f'RUSTCACHE_PAGE_CACHE_MB={args.page_cache_mib}',
         '-e',f'RUSTCACHE_HOT_CACHE_MB={args.hot_cache_mib}',
         '-e',f'RUSTCACHE_MAX_CONNECTIONS={connections}','-e',f'RUSTCACHE_CONNECTION_BUDGET_MB={32*connections}',
         '-e',f'RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB={32*args.clients}','-e',f'RUSTCACHE_MEMORY_BUDGET_MB={memory}',
@@ -74,12 +75,13 @@ def run(args):
         '-e','RUSTCACHE_DISK_EVICTION=noeviction','-e','RUSTCACHE_GROUP_COMMIT_US=0',
         '-e','RUSTCACHE_CLEANUP_MS=60000',args.image)
     report={'scope':'dataset exceeds configured cgroup memory; not NVMe performance acceptance',
-            'sha':os.getenv('GITHUB_SHA','local'),'dataset_mib':dataset,'memory_mib':memory,
+            'sha':os.getenv('GITHUB_SHA','local'),'storage_format':fmt,'dataset_mib':dataset,'memory_mib':memory,
             'clients':args.clients,'planned_memory_mib':planned,'complete':False,'peak_overshoot_tolerance_bytes':tolerance,
             'payload_pattern':args.payload_pattern,'page_cache_mib':args.page_cache_mib,'hot_cache_mib':args.hot_cache_mib,
-            'acknowledged_records':0,'verified_records':0,'write_checkpoints':[]}
+            'acknowledged_records':0,'verified_records':0,'write_checkpoints':[],'read_checkpoints':[]}
     def save():
-        args.output.write_text(json.dumps(report,indent=2)+'\n')
+        tmp=args.output.with_name(args.output.name+'.tmp')
+        tmp.write_text(json.dumps(report,indent=2)+'\n');tmp.replace(args.output)
     def connect(port):
         c=Client(port);c.s.settimeout(30)
         if c.cmd('AUTH','test-only')!=b'OK':c.close();raise RuntimeError('authentication failed')
@@ -97,6 +99,11 @@ def run(args):
         return dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
     def verify_budget(c):
         info=read_info(c)
+        if fmt=='v2':
+            assert int(info[b'storage_format_version'])==2,info
+            assert int(info[b'storage_chunk_bytes'])==61440,info
+        else:
+            assert int(info.get(b'storage_format_version',b'1'))==1,info
         assert int(info[b'planned_memory_mb'])==planned,info
         assert int(info[b'memory_budget_mb'])==memory,info
         assert int(info[b'request_slot_limit'])==args.clients,info
@@ -111,7 +118,7 @@ def run(args):
             result=subprocess.run(['docker','run','--rm','--name',name,'--network','none',
                 '--memory',f'{memory}m','--memory-swap',f'{memory}m','--cpus','2',
                 '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
-                '--volumes-from',cid,'-e',f'RUSTCACHE_PAGE_CACHE_MB={args.page_cache_mib}',
+                '--volumes-from',cid,'-e',f'RUSTCACHE_STORAGE_FORMAT={fmt}','-e',f'RUSTCACHE_PAGE_CACHE_MB={args.page_cache_mib}',
                 args.image,'--check'],capture_output=True,text=True,timeout=600)
             report['offline_check']={'exit_code':result.returncode,'stdout':result.stdout.strip(),
                                      'stderr':result.stderr.strip()}
@@ -119,6 +126,7 @@ def run(args):
             result.check_returncode()
             fields=dict(token.split('=',1) for token in result.stdout.split() if '=' in token)
             assert fields['integrity']=='ok',fields
+            if fmt=='v2':assert fields['storage_format_version']=='2',fields
             assert int(fields['entries'])==dataset and int(fields['ttl_entries'])==0,fields
             assert int(fields['logical_bytes'])==report['logical_bytes'],fields
             assert int(fields['maintenance_page_cache_configured_bytes'])==args.page_cache_mib*MIB,fields
@@ -129,6 +137,22 @@ def run(args):
         state=inspect(cid)['State']
         assert state['ExitCode']==0 and not state['OOMKilled'],state
     try:
+        save()
+        if fmt=='v2':
+            # Initialize only the fresh anonymous volume, never an existing cache.
+            name='rustcache-init-'+uuid.uuid4().hex
+            try:
+                init=subprocess.run(['docker','run','--rm','--name',name,'--network','none',
+                    '--memory',f'{memory}m','--memory-swap',f'{memory}m','--cpus','2',
+                    '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
+                    '--volumes-from',cid,'-e','RUSTCACHE_STORAGE_FORMAT=v2',
+                    '-e',f'RUSTCACHE_PAGE_CACHE_MB={args.page_cache_mib}',args.image,'--init-v2'],
+                    capture_output=True,text=True,timeout=120)
+                report['initialization']={'exit_code':init.returncode,'stdout':init.stdout.strip(),'stderr':init.stderr.strip()};save()
+                init.check_returncode()
+            finally:
+                subprocess.run(['docker','rm','-f',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
+        docker('start',cid)
         port=wait_ready(cid)
         host=inspect(cid)['HostConfig']
         assert host['Memory']==memory*MIB and host['MemorySwap']==memory*MIB
@@ -179,6 +203,8 @@ def run(args):
         stop()
         docker('start',cid);port=wait_ready(cid)
         with connect(port) as c:verify_before=verify_budget(c)
+        report['restart_initial']=accounting(cid);save()
+        check_accounting(report['restart_initial'],memory*MIB,tolerance)
         report['io_before_verify']=io_snapshot();save()
         start=time.monotonic()
         def verify(worker):
@@ -194,7 +220,10 @@ def run(args):
         read_lat=[]
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.clients) as pool:
             for lat in pool.map(verify,range(args.clients)):
-                report['verified_records']+=len(lat);read_lat.extend(lat);save()
+                report['verified_records']+=len(lat);read_lat.extend(lat)
+                sample=accounting(cid)
+                report['read_checkpoints'].append({'records':report['verified_records'],'memory':sample})
+                save();check_accounting(sample,memory*MIB,tolerance)
         report['read_latency']=latency_summary(read_lat)
         del read_lat
         with connect(port) as c:
@@ -220,6 +249,7 @@ def run(args):
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--image',default='rustcache:ci')
+    p.add_argument('--storage-format',choices=('v1','v2'),default='v1')
     p.add_argument('--dataset-mib',type=int,default=320)
     p.add_argument('--memory-mib',type=int,default=256)
     p.add_argument('--clients',type=int,default=4)

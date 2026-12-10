@@ -14,7 +14,9 @@ PAGE=64
 HOT=128
 FLOOR=(DATASET*5+256)*MIB
 PLAN=64+8+PAGE+HOT+32*CLIENTS
-def validate_report(x,sha,tolerance):
+def validate_report(x,sha,tolerance,storage_format='v1'):
+    require(storage_format in ('v1','v2'),'invalid storage format')
+    equal(x.get('storage_format','v1'),storage_format,'storage format')
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
     require(type(tolerance) is int and 0<=tolerance<=4*MIB and tolerance%MIB==0,'invalid peak tolerance')
     for k,v in {'sha':sha,'complete':True,'dataset_mib':DATASET,'memory_mib':MEMORY,
@@ -24,6 +26,12 @@ def validate_report(x,sha,tolerance):
                 'peak_overshoot_tolerance_bytes':tolerance,'required_free_bytes':FLOOR}.items():
         equal(x[k],v,k)
     require('error' not in x,'dataset reports an error')
+    if storage_format=='v2':
+        equal(x['initialization']['exit_code'],0,'V2 initialization')
+        accounting(x['restart_initial'],MEMORY*MIB,tolerance)
+        points=x['read_checkpoints']
+        equal([p['records'] for p in points],list(range(DATASET//CLIENTS,DATASET+1,DATASET//CLIENTS)),'V2 read checkpoint coverage')
+        for point in points:accounting(point['memory'],MEMORY*MIB,tolerance)
     expected=DATASET*(MIB+8)+sum(len(f'data:{i}') for i in range(DATASET))
     equal(x['logical_bytes'],expected,'logical bytes')
     require(x['disk_initial']['filesystem_available_bytes']>=FLOOR,'insufficient initial volume space')
@@ -49,6 +57,7 @@ def validate_report(x,sha,tolerance):
     offline=x['offline_check'];equal(offline['exit_code'],0,'offline exit')
     fields=dict(t.split('=',1) for t in offline['stdout'].split() if '=' in t)
     equal(fields['integrity'],'ok','offline integrity')
+    if storage_format=='v2':equal(fields['storage_format_version'],'2','offline format')
     equal(int(fields['entries']),DATASET,'offline records')
     equal(int(fields['ttl_entries']),0,'offline TTL')
     equal(int(fields['logical_bytes']),expected,'offline logical bytes')
@@ -63,12 +72,13 @@ def optional(args):
     except (OSError,subprocess.SubprocessError):return None
 def run(args):
     sha=args.sha
+    storage_format=args.storage_format
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
     require(0<=args.peak_tolerance_mib<=4,'invalid explicit peak tolerance')
     repo=args.repo.resolve()
     output=args.output.resolve()
     output.mkdir(parents=True,exist_ok=False)
-    report={'candidate_sha':sha,'complete':False,'scope':'full-scale dataset and recovery; NVMe and manual approval separate'}
+    report={'candidate_sha':sha,'storage_format':storage_format,'complete':False,'scope':'full-scale dataset and recovery; NVMe and manual approval separate'}
     def save():
         tmp=output/'full-scale-acceptance.tmp'
         tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
@@ -97,7 +107,7 @@ def run(args):
             # Build exact checkout; unique tag prevents accidental reuse of
             # a local image with a mutable shared tag. Use ID for all test runs.
             with (output/'build.log').open('w') as log:
-                subprocess.run(['docker','build','-f','deploy/Dockerfile','--label',
+                subprocess.run(['docker','build','-f',('deploy/Dockerfile.v2' if storage_format=='v2' else 'deploy/Dockerfile'),'--label',
                     'org.opencontainers.image.revision='+sha,'-t',tag,'.'],cwd=checkout,
                     stdout=log,stderr=subprocess.STDOUT,check=True,timeout=1800)
             built=True
@@ -109,12 +119,12 @@ def run(args):
             env['GITHUB_SHA']=sha
             with (output/'dataset.log').open('w') as log:
                 subprocess.run(['python3','tests/dataset_stress.py','--image',image['Id'],
-                    '--dataset-mib',str(DATASET),'--memory-mib',str(MEMORY),'--clients',str(CLIENTS),
+                    '--storage-format',storage_format,'--dataset-mib',str(DATASET),'--memory-mib',str(MEMORY),'--clients',str(CLIENTS),
                     '--payload-pattern','shake256','--page-cache-mib',str(PAGE),'--hot-cache-mib',str(HOT),
                     '--max-peak-overshoot-mib',str(args.peak_tolerance_mib),'--output',str(raw)],
                     cwd=checkout,env=env,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=14400)
             data=raw.read_bytes()
-            report['dataset_evidence']=validate_report(json.loads(data),sha,args.peak_tolerance_mib*MIB)
+            report['dataset_evidence']=validate_report(json.loads(data),sha,args.peak_tolerance_mib*MIB,storage_format)
             report['dataset_sha256']=hashlib.sha256(data).hexdigest()
             report['complete']=True
         except Exception as exc:
@@ -135,6 +145,7 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--repo',type=pathlib.Path,default=pathlib.Path('.'))
     p.add_argument('--sha',required=True)
+    p.add_argument('--storage-format',choices=('v1','v2'),default='v1')
     p.add_argument('--output',required=True,type=pathlib.Path,help='new evidence directory, must not exist')
     p.add_argument('--peak-tolerance-mib',type=int,default=0,help='explicit 0–4 MiB transient tolerance')
     raise SystemExit(run(p.parse_args()))

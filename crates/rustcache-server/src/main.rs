@@ -43,6 +43,7 @@ async fn main() -> Result<()> {
                 [flag] if flag=="--init-v2"=>{drop(v2::ExperimentalDisk::create(db,page_bytes,60*1024)?);return Ok(());}
                 [flag] if flag=="--check"||flag=="--storage-stats"=>{
                     let s=v2::inspect_storage(db,page_bytes)?;
+                    println!("storage_format_version=2 maintenance_page_cache_configured_bytes={page_bytes}");
                     println!("integrity=ok entries={} ttl_entries={} logical_bytes={} file_bytes={} allocated_file_bytes={:?} fragmented_bytes={}",s.integrity.entries,s.integrity.ttl_entries,s.integrity.logical_bytes,s.file_bytes,s.allocated_file_bytes,s.fragmented_bytes);
                     return Ok(());
                 }
