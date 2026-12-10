@@ -89,3 +89,7 @@ Use cargo fmt --check, cargo clippy, cargo test --workspace, cargo build --relea
 ## v0.1.4 contract delta
 
 Store::inspect is a pure read under one shard, returning only live entries. GET/TYPE/TTL/PTTL no longer physically delete expired keys. Cleaner reads expiry headers directly under shard locks, removes stale index rows and commits valid expiry deletions before L1 invalidation. Offline maintenance uses redb exclusive open, two-way expiry consistency and quota verification, with optional compact; no online API.
+
+## v0.1.5 contract delta
+
+pressure.rs samples an operator-configured memory.current-like file, keeps atomic hysteresis state and exports counters through INFO/Prometheus. Store refuses storage reads/mutations after an uncertain commit error. DEL/EXISTS use disk metadata snapshot without value copies or L1 promotion. Ordered shard acquisition uses a 64-bit mask. RESP encoding computes wire size and appends into one buffer; incomplete frames have an absolute receive deadline.

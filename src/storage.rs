@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use moka::sync::Cache;
 use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
-use std::{collections::{BTreeMap, BTreeSet, hash_map::RandomState}, hash::{Hash, Hasher}, sync::{Arc, Mutex, MutexGuard, atomic::{AtomicU64, Ordering}}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{BTreeMap, hash_map::RandomState}, hash::{Hash, Hasher}, sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{SystemTime, UNIX_EPOCH}};
 
 const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_v1");
 const EXPIRY: TableDefinition<&[u8], u8> = TableDefinition::new("expiry_v1");
@@ -41,6 +41,8 @@ pub struct Store {
     physical_high_water: u64,
     eviction: bool,
     metrics: Metrics,
+    uncertain: AtomicBool,
+    pub(crate) pressure: crate::pressure::Pressure,
 }
 pub enum Change<T> { Keep(T), Put(Entry, T), Delete(T) }
 impl Store {
@@ -66,15 +68,24 @@ impl Store {
         txn.commit()?;
         let cache = (hot_cache > 0).then(|| Cache::builder().max_capacity(hot_cache)
             .weigher(|k: &Vec<u8>, v: &Arc<Entry>| (k.len().saturating_add(v.value.len()).saturating_add(128)).min(u32::MAX as usize) as u32).build());
-        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, metrics: Metrics::default() })
+        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, metrics: Metrics::default(), uncertain: AtomicBool::new(false), pressure: crate::pressure::Pressure::default() })
     }
     fn shard(&self, key: &[u8]) -> usize {
         use std::hash::BuildHasher;
         let mut h=self.hasher.build_hasher(); key.hash(&mut h); h.finish() as usize % SHARDS
     }
     fn lock_keys<'a>(&'a self, keys: impl IntoIterator<Item=&'a [u8]>) -> Result<Vec<MutexGuard<'a, ()>>> {
-        let ids:BTreeSet<_>=keys.into_iter().map(|k| self.shard(k)).collect();
-        ids.into_iter().map(|id| self.locks[id].lock().map_err(|_| anyhow!("shard lock poisoned"))).collect()
+        // 64 shards fit in one bitset: dedup and acquire in increasing order
+        // without a tree allocation per request.
+        let ids=keys.into_iter().fold(0u64,|mask,k|mask|(1u64<<self.shard(k)));
+        let mut guards=Vec::with_capacity(ids.count_ones() as usize);
+        let mut remaining=ids;
+        while remaining!=0 {
+            let id=remaining.trailing_zeros() as usize;
+            guards.push(self.locks[id].lock().map_err(|_|anyhow!("shard lock poisoned"))?);
+            remaining&=remaining-1;
+        }
+        Ok(guards)
     }
     // Optional eviction can affect unrelated keys. Use ordered global shard
     // acquisition in that mode to keep victim invalidation and publication atomic.
@@ -85,7 +96,18 @@ impl Store {
             self.lock_keys(keys)
         }
     }
+    fn ensure_healthy(&self)->Result<()> {
+        if self.uncertain.load(Ordering::Acquire) {bail!("storage commit outcome uncertain; restart and verify database");}
+        Ok(())
+    }
+    fn fail_commit(&self) {
+        // A failed commit may be ambiguous. Do not serve potentially stale L1
+        // data or accept new storage operations until an operator restarts.
+        self.uncertain.store(true,Ordering::Release);
+        if let Some(cache)=&self.cache {cache.invalidate_all();}
+    }
     fn read(&self,key:&[u8]) -> Result<Option<Arc<Entry>>> {
+        self.ensure_healthy()?;
         if let Some(e)=self.cache.as_ref().and_then(|c| c.get(key)) { self.metrics.hits.fetch_add(1,Ordering::Relaxed); return Ok(Some(e)); }
         self.metrics.misses.fetch_add(1,Ordering::Relaxed);
         let tx=self.db.begin_read()?; let t=tx.open_table(TABLE)?;
@@ -153,8 +175,10 @@ impl Store {
         Ok(victims)
     }
     fn commit_changes(&self, mut changes:BTreeMap<Vec<u8>,Option<Entry>>) -> Result<()> {
+        self.ensure_healthy()?;
         if changes.is_empty() {return Ok(());}
         let tx=self.db.begin_write()?;
+        self.ensure_healthy()?;
         // Soft pre-write file-length guard, not a filesystem-enforced quota.
         // Deletions/expiration remain available for recovery.
         if self.physical_high_water>0 && changes.values().any(Option::is_some)
@@ -163,7 +187,8 @@ impl Store {
             bail!("physical file high-water mark reached");
         }
         let victims=self.plan_evictions(&tx,&mut changes)?;
-        self.mutate(&tx,&changes)?; tx.commit()?;
+        self.mutate(&tx,&changes)?;
+        if let Err(e)=tx.commit() {self.fail_commit();return Err(e.into());}
         self.metrics.evicted.fetch_add(victims as u64,Ordering::Relaxed);
         if let Some(c)=&self.cache { for (k,v) in changes { if let Some(e)=v {c.insert(k,Arc::new(e));} else {c.invalidate(&k);} } }
         Ok(())
@@ -172,7 +197,7 @@ impl Store {
     // shards, even when the eviction policy is enabled. Expired keys are logically
     // absent; physical removal is left to the background cleaner.
     pub fn inspect<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<T>) -> Result<T> {
-        let _guard=self.lock_keys([key])?;
+        let _guard=self.locks[self.shard(key)].lock().map_err(|_|anyhow!("shard lock poisoned"))?;
         let entry=self.read(key)?;
         let now=now_ms();
         f(entry.as_deref().filter(|e|e.live(now)),now)
@@ -209,16 +234,26 @@ impl Store {
     }
     pub fn count_keys(&self, keys:&[Vec<u8>], delete:bool) -> Result<i64> {
         let _guards=self.lock_keys(keys.iter().map(Vec::as_slice))?;
+        self.ensure_healthy()?;
         let now=now_ms(); let mut count=0; let mut changes=BTreeMap::new();
-        for k in keys {
-            if delete && changes.contains_key(k) {continue;}
-            if let Some(e)=self.read(k)? { if e.live(now) {count+=1;} if delete {changes.insert(k.clone(),None);} }
+        {
+            // A single snapshot under the same ordered shard locks. Do not
+            // materialize value payloads or promote keys just to count/delete.
+            let tx=self.db.begin_read()?;let table=tx.open_table(TABLE)?;
+            for k in keys {
+                if delete && changes.contains_key(k) {continue;}
+                if let Some(raw)=table.get(k.as_slice())? {
+                    if Entry::expiry(raw.value())?.map_or(true,|ts|ts>now) {count+=1;}
+                    if delete {changes.insert(k.clone(),None);}
+                }
+            }
         }
         if delete {self.commit_changes(changes)?;} Ok(count)
     }
     // Read a bounded number of candidates from the ordered disk TTL index, then
     // recheck under key locks so concurrent SET/PERSIST cannot be deleted.
     pub fn cleanup_expired(&self, limit:usize) -> Result<usize> {
+        self.ensure_healthy()?;
         let now=now_ms();
         let keys={let tx=self.db.begin_read()?; let t=tx.open_table(EXPIRY)?; let mut keys=Vec::new();
             for row in t.iter()?.take(limit) { let (k,_)=row?; let raw=k.value(); if raw.len()<8 {bail!("invalid TTL index");}
@@ -229,6 +264,7 @@ impl Store {
         if keys.is_empty() {return Ok(0);}
         let now=now_ms(); let mut changes=BTreeMap::new();
         let tx=self.db.begin_write()?;
+        self.ensure_healthy()?;
         {
             let table=tx.open_table(TABLE)?;
             let mut index=tx.open_table(EXPIRY)?;
@@ -245,7 +281,7 @@ impl Store {
             }
         }
         self.mutate(&tx,&changes)?;
-        tx.commit()?;
+        if let Err(e)=tx.commit() {self.fail_commit();return Err(e.into());}
         if let Some(cache)=&self.cache {
             for key in changes.keys() {cache.invalidate(key);}
         }
@@ -262,6 +298,10 @@ impl Store {
             ("l1_hits","counter","_total"),("l1_misses","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
             ("evicted_keys","counter","_total"),("physical_rejections","counter","_total"),
+            ("storage_commit_uncertain","gauge",""),("memory_pressure_enabled","gauge",""),
+            ("memory_pressure_valid","gauge",""),("memory_pressure_blocked","gauge",""),
+            ("memory_sample_bytes","gauge",""),("memory_high_bytes","gauge",""),("memory_low_bytes","gauge",""),
+            ("memory_pressure_rejections","counter","_total"),("memory_sample_errors","counter","_total"),
         ] {
             let prefix=format!("{key}:");
             if let Some(value)=info.lines().find_map(|line| line.strip_prefix(&prefix)) {
@@ -276,7 +316,10 @@ impl Store {
         let used=t.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
         let physical=std::fs::metadata(&self.path)?.len();
         let (entries,weight)=self.cache.as_ref().map(|c|(c.entry_count(),c.weighted_size())).unwrap_or((0,0));
-        Ok(format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\nphysical_file_bytes:{physical}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed)).into_bytes())
+        let mut output=format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\nphysical_file_bytes:{physical}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed));
+        output.push_str(&format!("storage_commit_uncertain:{}\r\n",self.uncertain.load(Ordering::Acquire) as u8));
+        output.push_str(&self.pressure.info());
+        Ok(output.into_bytes())
     }
 }
 
@@ -356,6 +399,9 @@ mod integrity_tests {
             {let mut meta=tx.open_table(META)?;meta.insert(USED,0)?;}
             tx.commit()?;
             assert!(verify_schema(&store.db).is_err());
+            store.fail_commit();
+            assert!(store.inspect(b"key",|_,_|Ok(())).is_err());
+            assert!(store.apply(b"key",|_,_|Ok(Change::Keep(()))).is_err());
             Ok(())
         })();
         let _=std::fs::remove_file(path);

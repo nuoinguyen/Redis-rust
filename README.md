@@ -54,3 +54,9 @@ Use a dedicated branch, run GitHub Actions and review build evidence before merg
 - `python3 tests/differential.py` compares the supported RESP2 subset against a temporary local redis-server (required on PATH).
 
 Development resource-limited deployment: `compose.yaml` and [resource acceptance profile](docs/RESOURCE-LIMITS.md). CI also runs the Redis differential suite. The 2 GiB configuration is a test profile, not a verified memory/latency benchmark.
+
+## v0.1.5 runtime and storage hardening
+
+- `RUSTCACHE_FRAME_TIMEOUT_MS=30000` sets the absolute receive deadline for an incomplete RESP frame (100–120000 ms), independent of the idle timeout. Large replies encode into one pre-sized buffer instead of recursive temporary vectors.
+- Optional sampled memory-pressure admission: set `RUSTCACHE_MEMORY_SAMPLE_FILE=/sys/fs/cgroup/memory.current`, `RUSTCACHE_MEMORY_HIGH_MB=1792`, `RUSTCACHE_MEMORY_LOW_MB=1536` for a suitable cgroup v2 container. Confirm the file refers to the server's actual cgroup. Disabled by default. Rejects most data operations with BUSY above high and resumes at/below low; diagnostics and DEL remain available. Sampling failures fail closed. This includes reclaimable page cache and is not a hard cap, nor guaranteed to resume without kernel reclaim. Tune with measurements.
+- If a redb commit returns an error, the process marks storage uncertain, invalidates L1 and refuses subsequent storage operations until restart/integrity verification. Do not blindly retry an ambiguous write. This is conservative; actual disk-full fault injection still pending.

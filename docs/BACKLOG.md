@@ -46,3 +46,7 @@ A/B/C can develop independently where files/contracts do not conflict. Lead reso
 A2/A3: offline compaction and application-level schema verification implemented; backup/ENOSPC and runtime verification still required. B2: pure read path no longer acquires all shards in eviction mode; no throughput claim without benchmark. C1: differential test harness implemented, execution pending. Other gates remain open.
 
 BB05 follow-up: Docker 2 GiB cgroup test profile, differential CI integration, atomic snapshot and soft physical guard regression tests added. Hard disk quota, measured memory behavior, ENOSPC and performance acceptance still open.
+
+## v0.1.5 increment
+
+B1: optional sampled pressure admission with hysteresis, absolute frame deadline and diagnostics; real cgroup stress pending. B2: single-buffer RESP response encoder, bitset shard acquisition and metadata-only DEL/EXISTS; measured throughput pending. C2: fail-closed uncertain commit handling and regression tests; real disk-full fault injection remains pending. No new data types or cluster scope.

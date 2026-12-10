@@ -7,3 +7,7 @@ Verify docker inspect HostConfig.Memory and MemorySwap; measure cgroup memory.cu
 The named volume does NOT enforce a physical disk quota. For hard disk limits use a dedicated quota-controlled filesystem or volume, with correct ownership (UID 10001) and recovery headroom. Validate disk-full behavior using an isolated test filesystem; do not fill the host root volume. Soft high-water is separate. Run offline check after failure and verify previously acknowledged records. No hard physical limit or ENOSPC result is claimed by this profile.
 
 Docker Desktop runs Linux in a VM; host resource numbers differ. Do not publish unencrypted RESP directly to public networks.
+
+## Optional pressure admission
+
+Use RUSTCACHE_MEMORY_SAMPLE_FILE, MEMORY_HIGH_MB and MEMORY_LOW_MB (RUSTCACHE_ prefix) only with a verified cgroup memory.current source. Sample interval 250 ms; initial read failure prevents startup, subsequent failures block most requests. Hysteresis avoids repeated transitions near the high threshold. PING/INFO/DEL and connection control remain available; DEL still needs disk transaction headroom. Reclaimable page cache is included, so a sustained high reading may require operator action. The 2 GiB compose profile does not enable this guard by default. Smoke uses a synthetic sample file; real cgroup stress remains a separate gate.

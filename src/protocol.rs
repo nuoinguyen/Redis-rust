@@ -1,4 +1,5 @@
 use bytes::{Buf, BytesMut};
+use std::io::Write;
 
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_ARGS: usize = 128;
@@ -10,15 +11,32 @@ pub enum Reply {
 }
 impl Reply {
     pub fn encode(self) -> Vec<u8> {
+        let mut out=Vec::with_capacity(self.encoded_len());
+        self.append(&mut out);
+        out
+    }
+    fn digits(mut n:usize)->usize {
+        let mut count=1;while n>=10 {n/=10;count+=1;}count
+    }
+    fn encoded_len(&self)->usize {
         match self {
-            Self::Simple(s) => format!("+{s}\r\n").into_bytes(),
-            Self::Error(s) => format!("-{}\r\n", s.replace('\r', " ").replace('\n', " ")).into_bytes(),
-            Self::Integer(n) => format!(":{n}\r\n").into_bytes(),
-            Self::Array(items) => { let mut out = format!("*{}\r\n", items.len()).into_bytes(); for item in items { out.extend(item.encode()); } out }
-            Self::Bulk(None) => b"$-1\r\n".to_vec(),
-            Self::Bulk(Some(v)) => {
-                let mut out = format!("${}\r\n", v.len()).into_bytes();
-                out.extend(v); out.extend(b"\r\n"); out
+            Self::Simple(s)|Self::Error(s)=>s.len()+3,
+            Self::Integer(n)=>n.to_string().len()+3,
+            Self::Bulk(None)=>5,
+            Self::Bulk(Some(v))=>Self::digits(v.len())+v.len()+5,
+            Self::Array(items)=>Self::digits(items.len())+3+items.iter().map(Self::encoded_len).sum::<usize>(),
+        }
+    }
+    fn append(self,out:&mut Vec<u8>) {
+        match self {
+            Self::Simple(s)=>{out.push(b'+');out.extend(s.as_bytes());out.extend(b"\r\n");},
+            Self::Error(s)=>{out.push(b'-');out.extend(s.bytes().map(|b|if b==b'\r'||b==b'\n'{b' '}else{b}));out.extend(b"\r\n");},
+            Self::Integer(n)=>{write!(out,":{n}\r\n").expect("Vec write cannot fail");},
+            Self::Array(items)=>{write!(out,"*{}\r\n",items.len()).expect("Vec write cannot fail");for item in items {item.append(out);}},
+            Self::Bulk(None)=>out.extend(b"$-1\r\n"),
+            Self::Bulk(Some(v))=>{
+                write!(out,"${}\r\n",v.len()).expect("Vec write cannot fail");
+                out.extend_from_slice(&v);out.extend(b"\r\n");
             }
         }
     }
@@ -67,6 +85,12 @@ mod tests {
         assert_eq!(decode(&mut b).unwrap().unwrap(), vec![b"GET".to_vec(), b"a\0b".to_vec()]);
         assert_eq!(decode(&mut b).unwrap().unwrap(), vec![b"PING".to_vec()]);
         assert!(b.is_empty());
+    }
+    #[test] fn nested_binary_reply_encoding() {
+        let reply=Reply::Array(vec![Reply::Integer(i64::MIN),Reply::Bulk(Some(b"a\0b".to_vec())),Reply::Bulk(None),
+            Reply::Array(vec![Reply::Simple("OK".into()),Reply::Error("bad\r\nline".into())])]);
+        let expected=b"*4\r\n:-9223372036854775808\r\n$3\r\na\0b\r\n$-1\r\n*2\r\n+OK\r\n-bad  line\r\n";
+        assert_eq!(reply.encoded_len(),expected.len());assert_eq!(reply.encode(),expected);
     }
     #[test] fn malformed_and_oversize() {
         for input in [b"*1\r\n$999999999999\r\n".as_slice(), b"*1\r\n$1\r\nxZZ", b"*-1\r\n"] {

@@ -2,13 +2,14 @@ mod command;
 mod protocol;
 mod storage;
 mod metrics;
+mod pressure;
 
 use anyhow::{bail, Context, Result};
 use bytes::BytesMut;
 use protocol::{decode, Reply, MAX_FRAME};
 use std::{env, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::Semaphore, time::timeout};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::Semaphore, time::{timeout,timeout_at,Instant}};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 // Admission reservation, not an RSS guarantee: includes frame, decoded payload and reply.
@@ -29,21 +30,25 @@ async fn shutdown_signal() {
 fn setting<T: std::str::FromStr>(name: &str, fallback: &str) -> Result<T> {
     env::var(name).unwrap_or_else(|_| fallback.to_owned()).parse().map_err(|_| anyhow::anyhow!("invalid {name}"))
 }
-async fn connection(mut socket: TcpStream, store: Arc<storage::Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>) -> Result<()> {
+async fn connection(mut socket: TcpStream, store: Arc<storage::Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration) -> Result<()> {
     socket.set_nodelay(true)?;
     let mut buffer = BytesMut::with_capacity(8192);
     let mut input = [0u8; 8192];
     let mut authorized = password.is_none();
+    let mut frame_started:Option<Instant>=None;
     let mut client_name: Option<Vec<u8>> = None;
     let mut client_info: [Option<Vec<u8>>; 2] = [None,None];
     loop {
         let args = match decode(&mut buffer) {
-            Ok(Some(a)) => a,
+            Ok(Some(a)) => {frame_started=None;a},
             Ok(None) => {
                 if buffer.len() >= MAX_FRAME { bail!("frame limit exceeded"); }
                 let limit = (MAX_FRAME-buffer.len()).min(input.len());
-                let n = timeout(IO_TIMEOUT, socket.read(&mut input[..limit])).await??;
+                let idle=Instant::now()+IO_TIMEOUT;
+                let deadline=if buffer.is_empty(){idle}else{(*frame_started.get_or_insert_with(Instant::now)+frame_timeout).min(idle)};
+                let n = timeout_at(deadline, socket.read(&mut input[..limit])).await??;
                 if n == 0 { return Ok(()); }
+                if buffer.is_empty(){frame_started=Some(Instant::now());}
                 buffer.extend_from_slice(&input[..n]); continue;
             }
             Err(_) => { timeout(IO_TIMEOUT, socket.write_all(b"-ERR Protocol error\r\n")).await??; return Ok(()); }
@@ -67,6 +72,8 @@ async fn connection(mut socket: TcpStream, store: Arc<storage::Store>, work: Arc
                 [_,sub,kind,value] if sub.eq_ignore_ascii_case(b"SETINFO") && value.len()<=256 && kind.eq_ignore_ascii_case(b"LIB-VER") => {client_info[1]=Some(value.clone()); Reply::Simple("OK".into())},
                 _ => Reply::Error("ERR unsupported CLIENT subcommand or argument".into()),
             }
+        } else if store.pressure.rejects(&cmd) || (store.pressure.enabled() && cmd==b"PING" && args.len()>1 && args[1].len()>4096) {
+            Reply::Error("BUSY memory pressure; retry later".into())
         } else {
             match work.clone().try_acquire_owned() {
                 Ok(permit) => { let store=store.clone(); tokio::task::spawn_blocking(move || { let _permit=permit; command::execute(&store,&args) }).await? }
@@ -115,7 +122,28 @@ async fn main() -> Result<()> {
     let password=env::var("RUSTCACHE_PASSWORD").ok().filter(|s| !s.is_empty()).map(|s| Arc::new(s.into_bytes()));
     if password.as_ref().is_some_and(|p| p.len()>4096) {bail!("password too long");}
     if !addr.ip().is_loopback() && password.is_none() {bail!("password required for non-loopback bind");}
-    let store=Arc::new(storage::Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?);
+    let frame_ms:u64=setting("RUSTCACHE_FRAME_TIMEOUT_MS","30000")?;
+    if !(100..=120000).contains(&frame_ms) {bail!("invalid frame timeout");}
+    let frame_timeout=Duration::from_millis(frame_ms);
+    let high_mb:u64=setting("RUSTCACHE_MEMORY_HIGH_MB","0")?;
+    let low_mb:u64=setting("RUSTCACHE_MEMORY_LOW_MB","0")?;
+    let source=env::var_os("RUSTCACHE_MEMORY_SAMPLE_FILE").filter(|p|!p.is_empty()).map(std::path::PathBuf::from);
+    let high=high_mb.checked_mul(1024*1024).context("invalid memory high threshold")?;
+    let low=low_mb.checked_mul(1024*1024).context("invalid memory low threshold")?;
+    let mut storage=storage::Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?;
+    storage.pressure=pressure::Pressure::new(source,high,low)?;
+    storage.pressure.sample().context("initial memory sample")?;
+    let store=Arc::new(storage);
+    let pressure_task=if store.pressure.enabled(){
+        let store=store.clone();
+        Some(tokio::spawn(async move{
+            let mut tick=tokio::time::interval(Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {tick.tick().await;let s=store.clone();
+                if let Err(e)=tokio::task::spawn_blocking(move||s.pressure.sample()).await {eprintln!("memory sampling task failed: {e}");break;}
+            }
+        }))
+    }else{None};
     let work=Arc::new(Semaphore::new(max_work)); let slots=Arc::new(Semaphore::new(max_conn));
     let listener=TcpListener::bind(addr).await?;
     let metrics_task=if let Some(addr)=metrics_addr {
@@ -143,13 +171,14 @@ async fn main() -> Result<()> {
                 let (socket,_)=result?;
                 if let Ok(slot)=slots.clone().try_acquire_owned(){
                     let (store,work,password)=(store.clone(),work.clone(),password.clone());
-                    clients.spawn(async move {let _slot=slot; if let Err(e)=connection(socket,store,work,password).await {eprintln!("connection closed: {e}");}});
+                    clients.spawn(async move {let _slot=slot; if let Err(e)=connection(socket,store,work,password,frame_timeout).await {eprintln!("connection closed: {e}");}});
                 }
             }
             _=clients.join_next(), if !clients.is_empty()=>{},
             _=&mut shutdown=>break,
         }
     }
+    if let Some(task)=pressure_task {task.abort();let _=task.await;}
     if let Some(task)=metrics_task {task.abort(); let _=task.await;}
     cleaner.abort();
     let _ = cleaner.await;

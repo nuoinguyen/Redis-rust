@@ -1,0 +1,78 @@
+//! Optional memory admission guard. No claim of a hard process memory bound.
+use anyhow::{bail,Context,Result};
+use std::{io::Read,path::PathBuf,sync::atomic::{AtomicBool,AtomicU64,Ordering}};
+
+pub struct Pressure {
+    source: Option<PathBuf>,
+    high: u64,
+    low: u64,
+    current: AtomicU64,
+    blocked: AtomicBool,
+    valid: AtomicBool,
+    rejected: AtomicU64,
+    sample_errors: AtomicU64,
+}
+impl Default for Pressure {
+    fn default()->Self {Self::new(None,0,0).expect("disabled pressure config")}
+}
+impl Pressure {
+    pub fn new(source:Option<PathBuf>,high:u64,low:u64)->Result<Self> {
+        if source.is_some() && !(low<high && high>0) {bail!("pressure requires 0 <= low < high");}
+        if source.is_none() && (high!=0 || low!=0) {bail!("pressure thresholds require a sample source");}
+        Ok(Self{source,high,low,current:AtomicU64::new(0),blocked:AtomicBool::new(false),
+            valid:AtomicBool::new(false),rejected:AtomicU64::new(0),sample_errors:AtomicU64::new(0)})
+    }
+    pub fn enabled(&self)->bool {self.source.is_some()}
+    fn update(&self,value:u64) {
+        self.current.store(value,Ordering::Relaxed);
+        // Single sampling task owns transitions; readers only observe state.
+        let was=self.blocked.load(Ordering::Relaxed);
+        self.blocked.store(if was {value>self.low} else {value>=self.high},Ordering::Release);
+        self.valid.store(true,Ordering::Release);
+    }
+    pub fn sample(&self)->Result<()> {
+        let Some(path)=&self.source else {return Ok(());};
+        let result=(||->Result<u64>{
+            let mut raw=String::new();
+            std::fs::File::open(path)?.take(128).read_to_string(&mut raw)?;
+            Ok(raw.trim().parse::<u64>().context("invalid pressure sample")?)
+        })();
+        match result {
+            Ok(value)=>{self.update(value);Ok(())},
+            Err(e)=>{
+                self.valid.store(false,Ordering::Release);
+                self.blocked.store(true,Ordering::Release);
+                self.sample_errors.fetch_add(1,Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    }
+    pub fn rejects(&self,cmd:&[u8])->bool {
+        if !self.enabled() {return false;}
+        // Keep diagnostic and space-reclaiming commands available. DEL uses
+        // metadata-only inspection but still needs transaction headroom.
+        if matches!(cmd,b"PING"|b"INFO"|b"DEL"|b"QUIT"|b"AUTH") {return false;}
+        if !self.valid.load(Ordering::Acquire)||self.blocked.load(Ordering::Acquire) {
+            self.rejected.fetch_add(1,Ordering::Relaxed);true
+        } else {false}
+    }
+    pub fn info(&self)->String {
+        format!("memory_pressure_enabled:{}\r\nmemory_pressure_valid:{}\r\nmemory_pressure_blocked:{}\r\nmemory_sample_bytes:{}\r\nmemory_high_bytes:{}\r\nmemory_low_bytes:{}\r\nmemory_pressure_rejections:{}\r\nmemory_sample_errors:{}\r\n",
+            self.enabled() as u8,self.valid.load(Ordering::Acquire) as u8,self.blocked.load(Ordering::Acquire) as u8,
+            self.current.load(Ordering::Relaxed),self.high,self.low,self.rejected.load(Ordering::Relaxed),self.sample_errors.load(Ordering::Relaxed))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hysteresis_and_admission() -> Result<()> {
+        let g=Pressure::new(Some(PathBuf::from("unused")),100,80)?;
+        assert!(g.rejects(b"SET"));
+        g.update(99);assert!(!g.rejects(b"GET"));
+        g.update(100);assert!(g.rejects(b"GET"));assert!(!g.rejects(b"DEL"));
+        g.update(81);assert!(g.rejects(b"MSET"));
+        g.update(80);assert!(!g.rejects(b"GET"));
+        Ok(())
+    }
+}
