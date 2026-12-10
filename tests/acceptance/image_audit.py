@@ -1,0 +1,108 @@
+"""Audit the runtime OS packages of one freshly built exact-candidate image.
+No production image deployment, advisory ignores or automatic approval.
+"""
+import argparse,datetime,hashlib,json,os,pathlib,re,subprocess,tempfile,uuid
+VERSION='0.76.2'
+SEVERITIES=('UNKNOWN','LOW','MEDIUM','HIGH','CRITICAL')
+def require(ok,msg):
+    if not ok:raise ValueError(msg)
+def command(args,cwd=None,timeout=120,env=None):
+    return subprocess.run(args,cwd=cwd,check=True,capture_output=True,text=True,timeout=timeout,env=env).stdout.strip()
+def digest(path):
+    h=hashlib.sha256()
+    with path.open('rb') as src:
+        while block:=src.read(1024*1024):h.update(block)
+    return h.hexdigest()
+def validate_scan(raw,image_id):
+    require(raw['SchemaVersion']==2,'unsupported scan schema')
+    require(raw['ArtifactType']=='container_image','not container image report')
+    meta=raw['Metadata'];require(meta['ImageID']==image_id,'scanned image ID mismatch')
+    require(meta['OS']['Family']=='debian','unexpected or missing runtime OS')
+    require(meta['OS'].get('EOSL',False) is False,'end-of-support OS')
+    results=raw['Results'];require(isinstance(results,list),'invalid results')
+    os_rows=[r for r in results if r.get('Class')=='os-pkgs']
+    require(bool(os_rows),'missing OS package scan')
+    counts=dict.fromkeys(SEVERITIES,0);packages=0
+    for row in os_rows:
+        inventory=row['Packages'];require(isinstance(inventory,list) and bool(inventory),'empty OS inventory')
+        packages+=len(inventory)
+        vulns=row.get('Vulnerabilities') or []
+        require(isinstance(vulns,list),'invalid vulnerability list')
+        for v in vulns:
+            require(isinstance(v.get('VulnerabilityID'),str) and bool(v['VulnerabilityID']),'missing vulnerability identity')
+            require(isinstance(v.get('PkgName'),str) and bool(v['PkgName']),'missing vulnerable package')
+            require(v['Severity'] in counts,'unknown severity')
+            counts[v['Severity']]+=1
+    return {'status':'REVIEW_REQUIRED' if sum(counts.values()) else 'PASS',
+            'os_packages':packages,'findings_by_severity':counts,'findings':sum(counts.values())}
+def validate_db(meta,now):
+    updated=datetime.datetime.fromisoformat(meta['UpdatedAt'].replace('Z','+00:00'))
+    age=(now-updated).total_seconds()
+    require(-300<=age<=72*3600,'advisory DB stale or timestamp in future')
+    return age
+def run(candidate,sha,scanner,output):
+    candidate=candidate.resolve(strict=True);scanner=scanner.resolve(strict=True);output=output.absolute()
+    output.mkdir(mode=0o700)
+    report={'candidate_sha':sha,'complete':False,'status':'ERROR','scope':'runtime OS package vulnerability scan; RustSec separate'}
+    def save():
+        tmp=output/'summary.tmp';tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n');tmp.replace(output/'summary.json')
+    save()
+    tag='rustcache-image-audit:'+uuid.uuid4().hex
+    built=False
+    try:
+        require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
+        require(command(['git','rev-parse','HEAD'],candidate)==sha,'wrong candidate')
+        require(not command(['git','status','--porcelain','--untracked-files=all'],candidate),'dirty candidate')
+        report['dockerfile_sha256']=digest(candidate/'deploy/Dockerfile')
+        report['lock_sha256']=digest(candidate/'Cargo.lock')
+        report['scanner_sha256']=digest(scanner)
+        env={k:v for k,v in os.environ.items() if not k.startswith('TRIVY_')}
+        with tempfile.TemporaryDirectory(prefix='rc-image-audit-') as tmp:
+            root=pathlib.Path(tmp);cache=root/'cache';archive=root/'image.tar'
+            ignore=root/'empty-ignore';ignore.touch()
+            version=command([str(scanner),'--version'],root,env=env)
+            require(version.splitlines()[0]=='Version: '+VERSION,'wrong scanner version')
+            report['scanner_version']=VERSION
+            with (output/'build.log').open('wb') as log:
+                subprocess.run(['docker','build','--pull','-f','deploy/Dockerfile','--label','org.opencontainers.image.revision='+sha,
+                                '-t',tag,'.'],cwd=candidate,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=1200)
+            built=True
+            image=json.loads(command(['docker','image','inspect',tag]))[0]
+            image_id=image['Id']
+            require(re.fullmatch('sha256:[0-9a-f]{64}',image_id) is not None,'invalid image ID')
+            require(image['Config']['Labels']['org.opencontainers.image.revision']==sha,'wrong image revision')
+            require(image['Config']['User']=='10001','unexpected runtime user')
+            report.update(image_id=image_id,os=image['Os'],architecture=image['Architecture'])
+            subprocess.run(['docker','save','-o',str(archive),image_id],check=True,timeout=120)
+            report['image_archive_sha256']=digest(archive)
+            prefix=[str(scanner),'--cache-dir',str(cache),'image']
+            with (output/'scan.stderr.log').open('wb') as err:
+                subprocess.run(prefix+['--download-db-only'],cwd=root,env=env,stdout=err,stderr=subprocess.STDOUT,check=True,timeout=300)
+                metadata=cache/'db/metadata.json';db=cache/'db/trivy.db'
+                report['database']=json.loads(metadata.read_bytes())
+                report['database_age_seconds']=validate_db(report['database'],datetime.datetime.now(datetime.timezone.utc))
+                report['database_sha256']=digest(db)
+                save()
+                subprocess.run(prefix+['--skip-db-update','--skip-java-db-update','--offline-scan','--scanners','vuln',
+                    '--pkg-types','os','--list-all-pkgs','--ignorefile',str(ignore),'--format','json','--exit-code','0',
+                    '--output',str(output/'scan.json'),'--input',str(archive)],cwd=root,env=env,
+                    stdout=err,stderr=subprocess.STDOUT,check=True,timeout=600)
+            require(digest(db)==report['database_sha256'],'database changed during scan')
+            require(digest(archive)==report['image_archive_sha256'],'image archive changed')
+            require(digest(candidate/'Cargo.lock')==report['lock_sha256'],'lock changed')
+            report['scan_sha256']=digest(output/'scan.json')
+            report.update(validate_scan(json.loads((output/'scan.json').read_bytes()),image_id))
+            report['complete']=True
+    except Exception as exc:
+        report.update(status='ERROR',complete=False,error=str(exc))
+    finally:
+        if built:
+            try:command(['docker','image','rm',tag])
+            except Exception as exc:report.update(status='ERROR',complete=False,cleanup_error=str(exc))
+        save();print(json.dumps(report,indent=2))
+    return 0 if report['complete'] and report['status']=='PASS' else 1
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__)
+    for arg in ('candidate','scanner','output'):p.add_argument('--'+arg,required=True,type=pathlib.Path)
+    p.add_argument('--sha',required=True)
+    a=p.parse_args();raise SystemExit(run(a.candidate,a.sha,a.scanner,a.output))
