@@ -27,6 +27,37 @@ def backup_steps(jobs):
     for name in STEPS:
         matches=[s for s in steps if s['name']==name]
         require(len(matches)==1 and matches[0]['conclusion']=='success','missing successful step: '+name)
+def completed_job_steps(jobs,name,required_steps,conclusions=('success',)):
+    rows=[j for j in jobs if j['name']==name]
+    require(len(rows)==1,'missing or duplicate job: '+name)
+    job=rows[0]
+    equal(job['status'],'completed',name+' status')
+    require(job['conclusion'] in conclusions,'unexpected job conclusion: '+name)
+    for step in required_steps:
+        matches=[s for s in job['steps'] if s['name']==step]
+        require(len(matches)==1 and matches[0]['status']=='completed' and matches[0]['conclusion']=='success','missing successful step: '+step)
+
+def verify_runtime_inventory(image,dest,sha,jobs):
+    from runtime_experiment import generate
+    # The image job can intentionally conclude failure for REVIEW_REQUIRED.
+    # Inventory still needs a successful named step in that completed job.
+    completed_job_steps(jobs,'image',('Qualify retained archive for isolated soak',
+                        'Distroless experiment image inventory'),('success','failure'))
+    observed=json.loads((dest/'runtime-experiment.json').read_bytes())
+    actual_sbom=(dest/'runtime-sbom.cdx.json').read_bytes()
+    expected,expected_sbom=generate(image,sha)
+    equal(json.dumps(observed,sort_keys=True,allow_nan=False),
+          json.dumps(expected,sort_keys=True,allow_nan=False),'reconstructed runtime inventory')
+    equal(actual_sbom,expected_sbom,'reconstructed SBOM bytes')
+    inventory=expected['runtime_inventory']
+    require(inventory['known_shell_paths_absent'] is True,'known shell path present')
+    build=inventory['cargo_build_inventory']
+    equal(build['status'],'BUILD_OBSERVED','Cargo build observation')
+    return {'status':'PASS','sbom_sha256':hashlib.sha256(actual_sbom).hexdigest(),
+            'image_id':expected['experiment']['image_id'],
+            'observed_cargo_packages':build['unique_packages'],
+            'scope':'inventory reproducibility only; incomplete SBOM, not security approval'}
+
 def successful_job(jobs,name,required_steps):
     rows=[j for j in jobs if j['name']==name]
     require(len(rows)==1,'missing or duplicate job: '+name)
@@ -137,6 +168,14 @@ def run(repo,sha,security_run,output):
             signature={'status':'FAIL','error':str(e)}
         report['gates']['runtime_base_signature']=signature
         if signature['status']!='PASS':report['technical_content_complete']=False
+        dest=output/'runtime-inventory'
+        download(repo,security_run,'v2-runtime-experiment',dest,issues)
+        try:
+            inventory=verify_runtime_inventory(image,dest,sha,api(repo,f'runs/{security_run}/jobs?per_page=100')['jobs'])
+        except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError,StopIteration,OverflowError,subprocess.SubprocessError) as e:
+            inventory={'status':'FAIL','error':str(e)}
+        report['gates']['runtime_inventory_provenance']=inventory
+        if inventory['status']!='PASS':report['technical_content_complete']=False
     report['sources']=sources
     report['collection_errors']=issues
     report['external_gates']['ci_provenance']=provenance

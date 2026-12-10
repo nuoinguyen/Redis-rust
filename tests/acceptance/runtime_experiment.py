@@ -106,24 +106,28 @@ def comparison(summary):
             'same_database_digest':actual['database_sha256']==BASELINE['database_sha256'],
             'experiment_security_status':summary['status'],'release_authorized':False,
             'scope':'observational comparison only; scanner OS inventory may not cover BusyBox or other non-dpkg files'}
-def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--sha',required=True)
-    for k in ('audit','output'):p.add_argument('--'+k,required=True,type=pathlib.Path)
-    p.add_argument('--sbom',type=pathlib.Path,required=True)
-    a=p.parse_args()
-    summary=image_security(a.audit,a.sha)
-    archive=verify_retained_archive(a.audit,summary)
+def generate(audit,sha):
+    """Reconstruct deterministic reports from exact retained image evidence."""
+    summary=image_security(audit,sha)
+    archive=verify_retained_archive(audit,summary)
     report=comparison(summary)
     if summary['runtime_base']==SHELL_FREE:
-        inputs=pinned_nondebug_inputs((a.audit/'Dockerfile.effective').read_text())
+        inputs=pinned_nondebug_inputs((audit/'Dockerfile.effective').read_text())
         equal(summary['pinned_base_images'],inputs,'pinned build inputs')
         report['pinned_base_images']=inputs
     report['runtime_inventory']=components(archive,summary)
-    sbom=build_sbom((a.audit/'scan.json').read_bytes(),summary,report['runtime_inventory'])
+    sbom=build_sbom((audit/'scan.json').read_bytes(),summary,report['runtime_inventory'])
     sbom_bytes=(json.dumps(sbom,indent=2,allow_nan=False,sort_keys=True)+'\n').encode()
-    with a.sbom.open('xb') as out:out.write(sbom_bytes)
     report['sbom']={'sha256':hashlib.sha256(sbom_bytes).hexdigest(),'components':len(sbom['components']),
                     'format':'CycloneDX 1.6','completeness':'incomplete'}
+    return report,sbom_bytes
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--sha',required=True)
+    for k in ('audit','output','sbom'):p.add_argument('--'+k,type=pathlib.Path,required=True)
+    a=p.parse_args()
+    report,sbom_bytes=generate(a.audit,a.sha)
+    with a.sbom.open('xb') as out:out.write(sbom_bytes)
     with a.output.open('x') as out:json.dump(report,out,indent=2,allow_nan=False);out.write('\n')
 if __name__=='__main__':main()

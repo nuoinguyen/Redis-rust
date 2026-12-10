@@ -156,6 +156,35 @@ class GateTests(unittest.TestCase):
                 raw_path.write_text(json.dumps(dict(raw,operations=999)))
                 with self.assertRaises(ValueError):verify_soak_lineage(bound_path,raw_path,summary,sha,42,jobs)
                 with self.assertRaises(ValueError):bind_report(dict(raw,audit_run_id=42),summary,sha,42,'e'*64)
+    def test_collector_runtime_inventory_reconstruction(self):
+        from unittest.mock import patch
+        import json,hashlib
+        from collect_v2_evidence import verify_runtime_inventory
+        steps=[{'name':name,'status':'completed','conclusion':'success'} for name in
+               ('Qualify retained archive for isolated soak','Distroless experiment image inventory')]
+        jobs=[{'name':'image','status':'completed','conclusion':'failure','steps':steps}]
+        expected={'experiment':{'image_id':'sha256:'+'a'*64},
+                  'runtime_inventory':{'known_shell_paths_absent':True,
+                      'cargo_build_inventory':{'status':'BUILD_OBSERVED','unique_packages':7}}}
+        sbom=b'{"bomFormat":"CycloneDX"}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            report=root/'runtime-experiment.json';artifact=root/'runtime-sbom.cdx.json'
+            report.write_text(json.dumps(expected));artifact.write_bytes(sbom)
+            with patch('runtime_experiment.generate',return_value=(expected,sbom)):
+                out=verify_runtime_inventory(root,root,'b'*40,jobs)
+                self.assertEqual(out['status'],'PASS')
+                self.assertEqual(out['sbom_sha256'],hashlib.sha256(sbom).hexdigest())
+                self.assertEqual(out['observed_cargo_packages'],7)
+                artifact.write_bytes(sbom+b' ')
+                with self.assertRaises(ValueError):verify_runtime_inventory(root,root,'b'*40,jobs)
+                artifact.write_bytes(sbom)
+                altered=copy.deepcopy(expected);altered['runtime_inventory']['cargo_build_inventory']['unique_packages']=8
+                report.write_text(json.dumps(altered))
+                with self.assertRaises(ValueError):verify_runtime_inventory(root,root,'b'*40,jobs)
+                report.write_text(json.dumps(expected))
+                failed=copy.deepcopy(jobs);failed[0]['steps'][1]['conclusion']='failure'
+                with self.assertRaises(ValueError):verify_runtime_inventory(root,root,'b'*40,failed)
     def test_collector_download_isolated_until_success(self):
         from unittest.mock import patch
         import subprocess
