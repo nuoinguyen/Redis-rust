@@ -1,7 +1,8 @@
 """Collect trusted exact-SHA CI evidence without granting release authority."""
-import argparse,json,pathlib,subprocess,re
+import argparse,hashlib,json,pathlib,subprocess,re
 from v2_release_gate import consolidate,require,equal
 from image_audit import command
+from audited_soak import bind_report
 DEVELOPMENT=('v2-runtime-evidence','v2-hardened-runtime-evidence',
              'v2-dataset-stress-evidence','v2-ambiguous-ack-evidence','v2-mixed-stress-evidence')
 STEPS=('V2 offline backup and restore','V2 isolated filesystem ENOSPC recovery',
@@ -26,6 +27,24 @@ def backup_steps(jobs):
     for name in STEPS:
         matches=[s for s in steps if s['name']==name]
         require(len(matches)==1 and matches[0]['conclusion']=='success','missing successful step: '+name)
+def successful_job(jobs,name,required_steps):
+    rows=[j for j in jobs if j['name']==name]
+    require(len(rows)==1,'missing or duplicate job: '+name)
+    job=rows[0]
+    equal(job['status'],'completed',name+' status')
+    equal(job['conclusion'],'success',name+' conclusion')
+    for step in required_steps:
+        matches=[s for s in job['steps'] if s['name']==step]
+        require(len(matches)==1 and matches[0]['conclusion']=='success','missing successful step: '+step)
+def verify_soak_lineage(bound_path,raw_path,summary,sha,run,jobs):
+    successful_job(jobs,'audited-soak',('Run isolated soak on retained scanned image',))
+    raw=raw_path.read_bytes()
+    bound=json.loads(bound_path.read_bytes())
+    expected=bind_report(json.loads(raw),summary,sha,run,hashlib.sha256(raw).hexdigest())
+    # Canonical JSON comparison also distinguishes bool from int and rejects
+    # non-finite values. No bound field may silently replace a raw field.
+    equal(json.dumps(bound,sort_keys=True,allow_nan=False),
+          json.dumps(expected,sort_keys=True,allow_nan=False),'raw/bound soak evidence')
 def download(repo,run,name,destination,issues):
     destination.mkdir(parents=True,exist_ok=True)
     try:
@@ -61,12 +80,19 @@ def run(repo,sha,security_run,output):
     # Validate source run binding separately from image content.
     soak_path=soak/'v2-soak-results.json'
     report=consolidate(sha,development,soak=soak_path,dependency=dependency,image=image)
+    lineage={'status':'NOT_RUN'}
     if soak_path.is_file():
         try:
-            equal(json.loads(soak_path.read_bytes())['audit_run_id'],security_run,'soak source audit run')
-        except (OSError,ValueError,KeyError,TypeError) as e:
-            report['gates']['audited_soak_identity']={'status':'FAIL','error':str(e)}
-            report['technical_content_complete']=False
+            raw_path=soak/'v2-soak-results.raw.json'
+            summary=json.loads((image/'summary.json').read_bytes())
+            jobs=api(repo,f'runs/{security_run}/jobs?per_page=100')['jobs']
+            verify_soak_lineage(soak_path,raw_path,summary,sha,security_run,jobs)
+            lineage={'status':'PASS','raw_sha256':hashlib.sha256(raw_path.read_bytes()).hexdigest()}
+        except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError) as e:
+            lineage={'status':'FAIL','error':str(e)}
+    report['gates']['soak_raw_provenance']=lineage
+    if lineage['status']!='PASS':
+        report['technical_content_complete']=False
     report['sources']=sources
     report['collection_errors']=issues
     report['external_gates']['ci_provenance']=provenance

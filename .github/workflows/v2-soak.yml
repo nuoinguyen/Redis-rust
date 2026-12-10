@@ -53,5 +53,7 @@ jobs:
         if: always()
         with:
           name: v2-soak-evidence
-          path: v2-soak-results.json
+          path: |
+            v2-soak-results.json
+            v2-soak-results.raw.json
           if-no-files-found: error

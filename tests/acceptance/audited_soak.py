@@ -20,13 +20,14 @@ def publish(output,report):
     finally:
         tmp.unlink(missing_ok=True)
 
-def bind_report(report,summary,sha,audit_run):
+def bind_report(report,summary,sha,audit_run,raw_sha256):
     equal(report['sha'],sha,'soak SHA')
     equal(report['image_id'],summary['image_id'],'soak image ID')
     equal(report['complete'],True,'soak complete')
     require(not any(k in report for k in ('error','cleanup_error','cleanup_errors')),'runner error')
+    require(not any(k in report for k in ('audit_run_id','audited_archive_sha256','audited_scan_sha256','raw_sha256')),'raw report contains binding fields')
     bound=dict(report,audit_run_id=audit_run,audited_archive_sha256=summary['image_archive_sha256'],
-               audited_scan_sha256=summary['scan_sha256'])
+               audited_scan_sha256=summary['scan_sha256'],raw_sha256=raw_sha256)
     mixed(bound,1800)
     return bound
 
@@ -49,7 +50,9 @@ def execute(sha,audit_run,summary,archive,raw,output):
     subprocess.run(['python3',str(ROOT/'tests/mixed_stress.py'),'--image',image['Id'],
                     '--storage-format','v2','--seconds','1800','--require-image-revision','--output',str(raw)],
                    env={**os.environ,'GITHUB_SHA':sha},check=True,timeout=2400)
-    publish(output,bind_report(json.loads(raw.read_bytes()),summary,sha,audit_run))
+    raw_bytes=raw.read_bytes()
+    import hashlib
+    publish(output,bind_report(json.loads(raw_bytes),summary,sha,audit_run,hashlib.sha256(raw_bytes).hexdigest()))
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)

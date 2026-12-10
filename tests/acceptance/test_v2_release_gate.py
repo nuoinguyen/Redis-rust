@@ -129,6 +129,33 @@ class GateTests(unittest.TestCase):
             original=output.read_bytes()
             with self.assertRaises(ValueError):runner.run(sha,123,root,output)
             self.assertEqual(output.read_bytes(),original)
+    def test_soak_raw_lineage_rejects_modified_reports_and_failed_jobs(self):
+        from unittest.mock import patch
+        from collect_v2_evidence import verify_soak_lineage
+        from audited_soak import bind_report
+        import hashlib
+        sha='a'*40;image_id='sha256:'+'b'*64
+        summary={'image_id':image_id,'image_archive_sha256':'c'*64,'scan_sha256':'d'*64}
+        raw={'sha':sha,'image_id':image_id,'complete':True,'operations':123}
+        jobs=[{'name':'audited-soak','status':'completed','conclusion':'success',
+               'steps':[{'name':'Run isolated soak on retained scanned image','conclusion':'success'}]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);raw_path=root/'raw.json';bound_path=root/'bound.json'
+            raw_path.write_text(json.dumps(raw))
+            # Schema checks have independent tests; isolate the binding contract.
+            with patch('audited_soak.mixed'):
+                bound=bind_report(raw,summary,sha,42,hashlib.sha256(raw_path.read_bytes()).hexdigest())
+                bound_path.write_text(json.dumps(bound))
+                verify_soak_lineage(bound_path,raw_path,summary,sha,42,jobs)
+                for mutate in ({'operations':124},{'raw_sha256':'e'*64},{'audit_run_id':43}):
+                    bound_path.write_text(json.dumps(dict(bound,**mutate)))
+                    with self.assertRaises(ValueError):verify_soak_lineage(bound_path,raw_path,summary,sha,42,jobs)
+                bound_path.write_text(json.dumps(bound))
+                failed=[dict(jobs[0],conclusion='failure')]
+                with self.assertRaises(ValueError):verify_soak_lineage(bound_path,raw_path,summary,sha,42,failed)
+                raw_path.write_text(json.dumps(dict(raw,operations=999)))
+                with self.assertRaises(ValueError):verify_soak_lineage(bound_path,raw_path,summary,sha,42,jobs)
+                with self.assertRaises(ValueError):bind_report(dict(raw,audit_run_id=42),summary,sha,42,'e'*64)
     def test_collector_rejects_wrong_run_and_missing_backup_steps(self):
         from collect_v2_evidence import select_ci,backup_steps,STEPS
         repo='owner/repo';sha='a'*40
