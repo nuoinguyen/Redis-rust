@@ -44,6 +44,9 @@ jobs:
           redis-server --version
       - run: python3 tests/differential.py
       - run: cargo build --locked --release -p rustcache-server
+      - name: Native comparison runner scaled regression (not NVMe)
+        timeout-minutes: 5
+        run: python3 tests/acceptance/test_nvme_matrix.py
       - run: docker build -f deploy/Dockerfile -t rustcache:ci .
       - name: Docker runtime and restart acceptance
         run: python3 tests/container_runtime.py --image rustcache:ci

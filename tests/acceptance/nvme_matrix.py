@@ -1,0 +1,236 @@
+"""Isolated native-process comparison on an OS-reported direct PCIe NVMe filesystem.
+Not a proof of physical device identity, cgroup limits, or power-loss equivalence.
+No external endpoints; benchmark files only in new temporary directories.
+"""
+import argparse, concurrent.futures, contextlib, hashlib, json, math, os, pathlib, random, re, shutil, socket, subprocess, sys, tempfile, threading, time
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
+from support import Client
+from evidence import equal, require, latency, MIB
+from full_scale import command
+
+ENGINES=('redis-aof-always','rustcache-disk','rustcache-hybrid')
+PROFILES=(('hot80',.95),('uniform',.50))
+PIPELINES=(1,16)
+def storage_identity(root):
+    mount=json.loads(command(['findmnt','-J','-T',str(root),'-o','MAJ:MIN,FSTYPE,SOURCE,TARGET']))['filesystems']
+    require(len(mount)==1,'ambiguous filesystem mapping')
+    fs=mount[0]
+    require(fs['fstype'] in ('ext4','xfs'),'requires direct ext4/xfs filesystem; stacked filesystems unsupported')
+    major=fs['maj:min']
+    require(re.fullmatch(r'[0-9]+:[0-9]+',major) is not None,'invalid device mapping')
+    device=(pathlib.Path('/sys/dev/block')/major).resolve(strict=True)
+    disk=device.parent if (device/'partition').exists() else device
+    match=re.fullmatch(r'(nvme[0-9]+)n[0-9]+',disk.name)
+    require(match is not None,'filesystem is not on a direct NVMe namespace')
+    require(not any((disk/'slaves').iterdir()),'stacked block devices unsupported')
+    transport=(pathlib.Path('/sys/class/nvme')/match.group(1)/'transport').read_text().strip()
+    equal(transport,'pcie','NVMe controller transport')
+    # Cross-check kernel device number with the actual directory's st_dev.
+    equal(f'{os.major(root.stat().st_dev)}:{os.minor(root.stat().st_dev)}',major,'filesystem device')
+    return {'mount':fs,'namespace':disk.name,'sysfs':str(disk),'transport':transport,
+            'scope':'OS-reported direct PCIe NVMe; virtualized hardware is not excluded'}
+def validate_profile(clients,keys,size,ops):
+    require(1<=clients<=32 and 32*clients<=keys<=262144 and keys%clients==0,'invalid worker/key partition')
+    require(128<=size<=65536 and 1<=ops<=1000000 and ops%clients==0 and ops>=clients*16,'invalid payload/operation count')
+    require(keys*size<=5*1024*MIB,'comparison dataset cap is 5 GiB')
+def payload(worker,key,revision,size):
+    return hashlib.shake_256(f'{worker}:{key}:{revision}'.encode()).digest(size)
+def key(w,k):return f'bench:{w}:{k}'
+def summary(samples):
+    if not samples:return None
+    a=sorted(samples)
+    return {'count':len(a),**{f'p{p}_ms':a[math.ceil(len(a)*p/100)-1] for p in (50,95,99)},'max_ms':a[-1]}
+def connect(port):
+    c=Client(port);c.s.settimeout(60)
+    if c.cmd('AUTH','test-only')!=b'OK':
+        c.close();raise RuntimeError('authentication failed')
+    return c
+def info(port):
+    with connect(port) as c:return dict(line.split(':',1) for line in c.cmd('INFO').decode().splitlines() if ':' in line)
+def proc_stats(pid):
+    root=pathlib.Path('/proc')/str(pid)
+    status=dict(line.split(':',1) for line in (root/'status').read_text().splitlines() if ':' in line)
+    io={k:int(v) for k,v in (line.split(':',1) for line in (root/'io').read_text().splitlines())}
+    fields=(root/'stat').read_text().rsplit(')',1)[1].split()
+    return {'rss_bytes':int(status['VmRSS'].split()[0])*1024,'hwm_bytes':int(status['VmHWM'].split()[0])*1024,
+            'read_bytes':io['read_bytes'],'write_bytes':io['write_bytes'],'cpu_ticks':int(fields[11])+int(fields[12])}
+@contextlib.contextmanager
+def server(engine,folder,binary,redis,clients,quota,log):
+    with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+    env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
+    if engine==ENGINES[0]:
+        argv=[str(redis),'--bind','127.0.0.1','--port',str(port),'--protected-mode','yes',
+              '--save','','--appendonly','yes','--appendfsync','always','--auto-aof-rewrite-percentage','0',
+              '--maxmemory','0','--maxmemory-policy','noeviction','--dir',str(folder),'--requirepass','test-only']
+    else:
+        slots=clients+2
+        env.update(RUSTCACHE_ADDR=f'127.0.0.1:{port}',RUSTCACHE_DB=str(folder/'cache.redb'),
+            RUSTCACHE_PASSWORD='test-only',RUSTCACHE_MODE=engine.removeprefix('rustcache-'),
+            RUSTCACHE_PAGE_CACHE_MB='64',RUSTCACHE_HOT_CACHE_MB='128',
+            RUSTCACHE_MAX_CONNECTIONS=str(slots),RUSTCACHE_CONNECTION_BUDGET_MB=str(32*slots),
+            RUSTCACHE_MAX_WORK=str(slots),RUSTCACHE_LOGICAL_QUOTA_MB=str(quota),
+            RUSTCACHE_GROUP_COMMIT_US='0',RUSTCACHE_DISK_EVICTION='noeviction',
+            RUSTCACHE_CLEANUP_MS='60000')
+        argv=[str(binary)]
+    with log.open('ab') as sink:
+        p=subprocess.Popen(argv,env=env,cwd=folder,stdout=sink,stderr=subprocess.STDOUT)
+        try:
+            for _ in range(600):
+                if p.poll() is not None:raise RuntimeError(f'server exited {p.returncode}')
+                try:
+                    with connect(port) as c:
+                        if c.cmd('PING')==b'PONG':break
+                except (OSError,AssertionError,RuntimeError):pass
+                time.sleep(.1)
+            else:raise RuntimeError('server startup timeout')
+            yield p,port
+        finally:
+            if p.poll() is None:p.terminate()
+            try:p.wait(timeout=60)
+            except subprocess.TimeoutExpired:p.kill();p.wait();raise
+            require(p.returncode==0,f'server exit {p.returncode}')
+
+def run_case(folder,log,binary,redis,engine,distribution,ratio,pipeline,clients,keys,size,ops):
+    per=keys//clients;hot=max(1,per//32);quota=math.ceil(keys*(size+64)/MIB)+64
+    revisions=[[0]*per for _ in range(clients)]
+    def verify(port):
+        with connect(port) as c:
+            for w in range(clients):
+                for k,rev in enumerate(revisions[w]):
+                    require(c.cmd('GET',key(w,k))==payload(w,k,rev,size),f'wrong final value {w}:{k}')
+        return keys
+    with server(engine,folder,binary,redis,clients,quota,log) as (p,port):
+        with connect(port) as c:
+            for w in range(clients):
+                for k in range(per):
+                    equal(c.cmd('SET',key(w,k),payload(w,k,0,size)),b'OK','preload ACK')
+            # Same warmup on all engines. Hot-set membership is not a
+            # cache-hit or physical disk-I/O assertion.
+            for _ in range(2):
+                for w in range(clients):
+                    for k in range(hot):
+                        equal(c.cmd('GET',key(w,k)),payload(w,k,0,size),'warmup')
+        before=info(port);resource_before=proc_stats(p.pid)
+        barrier=threading.Barrier(clients,timeout=60)
+        def worker(w):
+            rng=random.Random(973+w)
+            samples={k:[] for k in ('read','write','hot_read','other_read')}
+            with connect(port) as c:
+                barrier.wait()
+                for off in range(0,ops//clients,pipeline):
+                    frames=[];expected=[]
+                    for _ in range(min(pipeline,ops//clients-off)):
+                        k=(rng.randrange(hot) if rng.random()<.8 else rng.randrange(hot,per)) if distribution=='hot80' else rng.randrange(per)
+                        if rng.random()<ratio:
+                            frames.append(Client.frame('GET',key(w,k)))
+                            expected.append(('read',k,payload(w,k,revisions[w][k],size)))
+                        else:
+                            revisions[w][k]+=1
+                            frames.append(Client.frame('SET',key(w,k),payload(w,k,revisions[w][k],size)))
+                            expected.append(('write',k,b'OK'))
+                    start=time.perf_counter_ns()
+                    c.s.sendall(b''.join(frames))
+                    for typ,k,want in expected:
+                        got=c.read();ms=(time.perf_counter_ns()-start)/1e6
+                        require(got==want,f'wrong {typ} reply {w}:{k}')
+                        samples[typ].append(ms)
+                        if typ=='read':samples['hot_read' if k<hot else 'other_read'].append(ms)
+            return samples
+        begin=time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
+            results=list(pool.map(worker,range(clients)))
+        elapsed=time.perf_counter()-begin
+        after=info(port);resource_after=proc_stats(p.pid)
+        classes={k:[v for r in results for v in r[k]] for k in results[0]}
+        all_samples=classes['read']+classes['write']
+        equal(len(all_samples),ops,'operations')
+        telemetry={}
+        if engine!=ENGINES[0]:
+            for k in ('l1_hits','l1_misses','commit_attempts','commit_errors','request_admission_rejections','response_timeouts'):
+                telemetry[k]=int(after[k])-int(before[k])
+            for k in ('commit_errors','request_admission_rejections','response_timeouts'):equal(telemetry[k],0,k)
+            equal(telemetry['l1_hits']+telemetry['l1_misses'],len(classes['read']),'read accounting')
+            equal(int(after['storage_commit_uncertain']),0,'storage certainty')
+        else:
+            equal(after['aof_last_write_status'],'ok','Redis AOF write status')
+        verified=verify(port)
+    # Restart the same server and verify exact durable final state.
+    with server(engine,folder,binary,redis,clients,quota,log) as (_,port):
+        recovered=verify(port)
+    allocated=sum(p.stat().st_blocks*512 for p in folder.rglob('*') if p.is_file())
+    row={'engine':engine,'distribution':distribution,'read_ratio':ratio,'pipeline':pipeline,
+        'operations':ops,'seconds':elapsed,'ops_per_sec':ops/elapsed,'latency':summary(all_samples),
+        'latency_by_type':{k:summary(v) for k,v in classes.items()},
+        'verified_records':verified,'recovered_records':recovered,'errors':0,
+        'process_before':resource_before,'process_after':resource_after,
+        'process_delta':{k:resource_after[k]-resource_before[k] for k in ('read_bytes','write_bytes','cpu_ticks')},
+        'allocated_file_bytes':allocated,'telemetry_delta':telemetry}
+    latency(row['latency'],ops)
+    return row
+
+def run(args):
+    validate_profile(args.clients,args.keys,args.value_bytes,args.operations)
+    require(re.fullmatch('[0-9a-f]{40}',args.sha) is not None,'full candidate SHA required')
+    repo=args.repo.resolve();root=args.data_root.resolve(strict=True);output=args.output.resolve()
+    require(root.is_dir(),'data root must be a directory')
+    output.mkdir(parents=True,exist_ok=False)
+    report={'candidate_sha':args.sha,'complete':False,'scope':'native-process direct-NVMe comparison; no hard memory cap or power-loss equivalence',
+            'clients':args.clients,'keys':args.keys,'value_bytes':args.value_bytes,'operations_per_case':args.operations,'cases':[],
+            'latency_semantics':'batch send to observed reply; client validation, queueing and scheduling included; hot key is not proven L1 hit'}
+    def save():
+        tmp=output/'nvme-matrix.tmp';tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n');tmp.replace(output/'nvme-matrix.json')
+    save()
+    with tempfile.TemporaryDirectory(prefix='rustcache-nvme-build-') as tmp:
+        checkout=pathlib.Path(tmp)/'source';created=False
+        try:
+            identity=storage_identity(root);report['storage']=identity
+            mem=int(next(line.split()[1] for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:')))*1024
+            cpu=len(os.sched_getaffinity(0))
+            require(cpu>=8 and mem>=30*1024*MIB,'dedicated host requires >=8 available CPUs and approximately 32 GiB RAM')
+            require(shutil.disk_usage(root).free>=5*args.keys*args.value_bytes+256*MIB,'insufficient benchmark volume space')
+            redis=pathlib.Path(shutil.which('redis-server') or '/nonexistent').resolve(strict=True)
+            report['host']={'cpus_available':cpu,'memory_bytes':mem,'kernel':os.uname().release,
+                            'redis_version':command([str(redis),'--version']),'redis_sha256':hashlib.sha256(redis.read_bytes()).hexdigest(),
+                            'rustc':command(['rustc','--version']),'clock_ticks_per_second':os.sysconf('SC_CLK_TCK')}
+            equal(command(['git','rev-parse','--verify',args.sha+'^{commit}'],cwd=repo),args.sha,'candidate SHA')
+            command(['git','worktree','add','--detach',str(checkout),args.sha],cwd=repo,timeout=120);created=True
+            equal(command(['git','rev-parse','HEAD'],cwd=checkout),args.sha,'checkout SHA')
+            require(not command(['git','status','--porcelain'],cwd=checkout),'dirty candidate checkout')
+            with (output/'build.log').open('w') as log:
+                subprocess.run(['cargo','build','--locked','--release','-p','rustcache-server','--target-dir',str(pathlib.Path(tmp)/'target')],
+                               cwd=checkout,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=1800)
+            binary=pathlib.Path(tmp)/'target/release/rustcache'
+            report['binary_sha256']=hashlib.sha256(binary.read_bytes()).hexdigest();save()
+            for engine in ENGINES:
+                for dist,ratio in PROFILES:
+                    for pipeline in PIPELINES:
+                        equal(storage_identity(root),identity,'storage identity changed')
+                        require(shutil.disk_usage(root).free>=5*args.keys*args.value_bytes+256*MIB,'insufficient remaining disk space')
+                        label=f'{engine}-{dist}-p{pipeline}'
+                        with tempfile.TemporaryDirectory(prefix=label+'-',dir=root) as folder:
+                            equal(storage_identity(pathlib.Path(folder)),identity,'case filesystem')
+                            row=run_case(pathlib.Path(folder),output/(label+'.log'),binary,redis,engine,dist,ratio,pipeline,
+                                         args.clients,args.keys,args.value_bytes,args.operations)
+                        report['cases'].append(row);save()
+            require(len(report['cases'])==12,'incomplete matrix')
+            report['complete']=True
+        except Exception as exc:
+            report['error']=str(exc);raise
+        finally:
+            if created:
+                try:command(['git','worktree','remove','--force',str(checkout)],cwd=repo,timeout=120)
+                except Exception as exc:report['cleanup_error']=str(exc);report['complete']=False
+            save()
+    return 0 if report['complete'] else 1
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--repo',type=pathlib.Path,default=pathlib.Path('.'))
+    p.add_argument('--sha',required=True)
+    p.add_argument('--data-root',type=pathlib.Path,required=True,help='dedicated direct NVMe filesystem directory')
+    p.add_argument('--output',type=pathlib.Path,required=True,help='new evidence directory')
+    p.add_argument('--clients',type=int,default=8)
+    p.add_argument('--keys',type=int,default=16384)
+    p.add_argument('--value-bytes',type=int,default=65536)
+    p.add_argument('--operations',type=int,default=32768)
+    raise SystemExit(run(p.parse_args()))
