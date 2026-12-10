@@ -2,15 +2,15 @@ use anyhow::{anyhow,bail,Result};
 use bytes::Bytes;
 use rustcache_storage::{Backend,Engine,EntryMeta,Stage,Transaction};
 pub use rustcache_storage::{Entry,Change};
-use rustcache_disk::{Disk,DiskTransaction};
+use rustcache_disk::Disk;
 use rustcache_memory::{Frequency,Pressure,HotCache};
 use rustcache_expiration::now_ms;
 use rustcache_metrics::Metrics;
 use std::{collections::{BTreeMap,BinaryHeap,hash_map::RandomState},hash::{Hash,Hasher},sync::{Arc,Mutex,MutexGuard,atomic::{AtomicBool,Ordering}},time::Instant};
 const SHARDS:usize=64;
 const MAX_RESPONSE:usize=8*1024*1024;
-pub struct Store {
-    db: Disk,
+pub struct Store<B:Backend=Disk> {
+    db: B,
     page_cache_bytes:usize,
     cache: Option<HotCache>,
     cache_capacity:u64,
@@ -30,9 +30,22 @@ pub struct Store {
     eviction_cursor: Mutex<Option<Vec<u8>>>,
     pub pressure: Pressure,
 }
-impl Store {
+impl Store<Disk> {
     pub fn open(path: &str, page_cache: usize, hot_cache: u64, quota: u64, physical_high_water: u64, eviction: bool) -> Result<Self> {
-        let db=Disk::open(path,page_cache)?;
+        Self::from_backend(Disk::open(path,page_cache)?,path,page_cache,hot_cache,quota,physical_high_water,eviction)
+    }
+}
+#[cfg(feature="experimental-v2")]
+impl Store<rustcache_disk::experimental_v2::ExperimentalDisk> {
+    /// Open an already-created V2 database; never implicitly migrate V1.
+    /// Experimental only: server startup still uses Store<Disk>.
+    pub fn open_v2(path:&str,page_cache:usize,hot_cache:u64,quota:u64,physical_high_water:u64,eviction:bool)->Result<Self>{
+        let db=rustcache_disk::experimental_v2::ExperimentalDisk::open(std::path::Path::new(path),page_cache)?;
+        Self::from_backend(db,path,page_cache,hot_cache,quota,physical_high_water,eviction)
+    }
+}
+impl<B:Backend> Store<B> {
+    fn from_backend(db:B,path:&str,page_cache:usize,hot_cache:u64,quota:u64,physical_high_water:u64,eviction:bool)->Result<Self>{
         let cache=rustcache_memory::hot_cache(hot_cache);
         Ok(Self { db, page_cache_bytes:page_cache, cache, cache_capacity:hot_cache, cache_entry_limit:hot_cache, cache_write_allocate:true, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
     }
@@ -95,7 +108,7 @@ impl Store {
         self.metrics.writer_wait_max_ns.fetch_max(ns,Ordering::Relaxed);
         Ok(guard)
     }
-    fn commit_measured(&self,tx:DiskTransaction)->Result<()> {
+    fn commit_measured(&self,tx:B::Tx)->Result<()> {
         self.metrics.commit_attempts.fetch_add(1,Ordering::Relaxed);
         let start=Instant::now();
         let result=tx.commit();
@@ -185,7 +198,7 @@ impl Store {
     }
     // All changed entries, TTL index and logical quota are committed together.
     // Callers hold the affected shard locks until cache publication completes.
-    fn mutate(&self,tx:&DiskTransaction,changes:&BTreeMap<Vec<u8>,Option<Entry>>)->Result<()> {
+    fn mutate(&self,tx:&B::Tx,changes:&BTreeMap<Vec<u8>,Option<Entry>>)->Result<()> {
         match tx.stage(self.quota,changes)? {
             Stage::Applied=>Ok(()),
             Stage::QuotaRejected=>{self.metrics.rejected.fetch_add(1,Ordering::Relaxed);bail!("logical disk quota exceeded")}
@@ -194,7 +207,7 @@ impl Store {
     // Plan a bounded allkeys eviction inside the same transaction as the
     // incoming write. Victims are chosen in storage order, not advertised as LRU.
     // Incoming keys are protected; failed admissions roll back all victims.
-    fn plan_evictions(&self, tx:&DiskTransaction, changes:&mut BTreeMap<Vec<u8>,Option<Entry>>) -> Result<usize> {
+    fn plan_evictions(&self, tx:&B::Tx, changes:&mut BTreeMap<Vec<u8>,Option<Entry>>) -> Result<usize> {
         if !self.eviction || !changes.values().any(Option::is_some) { return Ok(0); }
         let projection=tx.project(changes)?;
         let mut total=projection.after;
@@ -579,6 +592,82 @@ impl Store {
     }
 }
 
+#[cfg(all(test,feature="experimental-v2"))]
+mod v2_integration_tests{
+    use super::*;
+    use rustcache_disk::experimental_v2::ExperimentalDisk;
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    fn create(name:&str)->Result<(Temp,std::path::PathBuf)>{
+        let root=Temp(std::env::temp_dir().join(format!("rustcache-hybrid-v2-{name}-{}-{}",std::process::id(),now_ms())));
+        std::fs::create_dir(&root.0)?;
+        let path=root.0.join("data.redb");
+        drop(ExperimentalDisk::create(&path,8*1024*1024,60*1024)?);
+        Ok((root,path))
+    }
+    #[test]
+    fn v2_l1_pressure_and_response_budget()->Result<()>{
+        let(root,path)=create("budget")?;
+        let sample=root.0.join("memory.current");
+        std::fs::write(&sample,"1")?;
+        let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
+        store.configure_cache_entry_limit(1024);
+        store.configure_cache_write_allocate(false);
+        store.pressure=Pressure::new(Some(sample.clone()),100,80)?;
+        store.sample_pressure()?;
+        let big=vec![42;4*1024*1024];
+        store.mset(&[b"small".as_slice(),b"first".as_slice(),b"big".as_slice(),big.as_slice()])?;
+        let cache=store.cache.as_ref().unwrap();
+        assert!(!cache.contains_key(b"small".as_slice()));
+        assert_eq!(store.inspect(b"small",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"first");
+        assert!(cache.contains_key(b"small".as_slice()));
+        let rows=store.mget(&[b"big",b"big"])?;
+        assert_eq!(rows[0].as_ref().unwrap().as_ref(),big.as_slice());
+        assert_eq!(rows[0].as_ref().unwrap().as_ptr(),rows[1].as_ref().unwrap().as_ptr());
+        assert!(store.mget(&[b"big",b"big",b"big"]).is_err());
+        assert!(!cache.contains_key(b"big".as_slice()));
+        drop(rows);
+        std::fs::write(&sample,"101")?;store.sample_pressure()?;
+        assert!(store.pressure.under_pressure());
+        assert!(!cache.contains_key(b"small".as_slice()));
+        // Already-admitted mutations may finish; cache must not retain them.
+        store.mset(&[b"small".as_slice(),b"second".as_slice()])?;
+        assert_eq!(store.inspect(b"small",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"second");
+        assert!(!cache.contains_key(b"small".as_slice()));
+        std::fs::write(&sample,"81")?;store.sample_pressure()?;
+        assert!(store.pressure.under_pressure());
+        std::fs::write(&sample,"80")?;store.sample_pressure()?;
+        assert!(!store.pressure.under_pressure());
+        store.inspect(b"small",|_,_|Ok(()))?;
+        assert_eq!(cache.get(b"small".as_slice()).unwrap().value.as_ref(),b"second");
+        store.mset(&[b"small".as_slice(),big.as_slice()])?;
+        assert!(!cache.contains_key(b"small".as_slice()));
+        assert_eq!(store.inspect_meta(b"small",|e,_|Ok(e.unwrap().logical_bytes))?,(8+5+big.len()) as u64);
+        assert!(!cache.contains_key(b"small".as_slice()));
+        assert_eq!(store.db.verify()?.entries,2);
+        assert!(store.metrics.l1_admission_skips.load(Ordering::Relaxed)>0);
+        drop(store);
+        let reopened=Store::open_v2(path.to_str().unwrap(),8*1024*1024,0,16*1024*1024,0,false)?;
+        assert_eq!(reopened.inspect(b"small",|e,_|Ok(e.unwrap().value.len()))?,big.len());
+        Ok(())
+    }
+    #[test]
+    fn v2_group_quota_and_expiry_cleanup()->Result<()>{
+        let(_root,path)=create("group")?;
+        let store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,128,0,false)?;
+        let requests=[(b"k".to_vec(),Bytes::from_static(b"one")),(b"oversized".to_vec(),Bytes::from(vec![7;256])),(b"k".to_vec(),Bytes::from_static(b"last"))];
+        assert_eq!(store.group_set(&requests)?,vec![true,false,true]);
+        assert_eq!(store.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"last");
+        assert!(store.db.read_meta(b"oversized")?.is_none());
+        store.apply_meta(b"k",|_,_|Ok(Change::SetExpiry(Some(1),())))?;
+        assert!(store.inspect(b"k",|e,_|Ok(e.is_none()))?);
+        assert_eq!(store.cleanup_expired(16)?,1);
+        assert_eq!(store.db.verify()?.logical_bytes,0);
+        assert!(store.cache.as_ref().unwrap().get(b"k".as_slice()).is_none());
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
@@ -841,7 +930,7 @@ mod integrity_tests {
 }
 
 
-impl Engine for Store {
+impl<B:Backend> Engine for Store<B> {
  fn inspect<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<T>)->Result<T>{Store::inspect(self,key,f)}
  fn inspect_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<T>)->Result<T>{Store::inspect_meta(self,key,f)}
  fn apply<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<Change<T>>)->Result<T>{Store::apply(self,key,f)}
