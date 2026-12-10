@@ -1,0 +1,3 @@
+# BB15 — cache admission and write path
+
+L1 is expendable; disk remains authoritative. Pressure sampling (including failure) sweeps L1, suppresses promotion/publication, and skips oversized values. A skipped replacement invalidates the old value under ordered shard locks. Sweeps are best effort and not hard RSS bounds. New metrics report capacity, skips and sweeps. Unconditional SET uses atomic single-pair MSET staging without materializing old value; conditional/TTL/counter paths unchanged. Group quota uses Stage result directly. Tests cover pressure transitions, sample failure, in-flight writes, oversized replacement, TTL clearing and recovery. Actual CI required; no hardware or full-scale stress result claimed.

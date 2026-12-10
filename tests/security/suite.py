@@ -10,6 +10,9 @@ def pressure_and_frame_test(root):
         with Client(port) as c:
             assert c.cmd('AUTH','test-only')==b'OK'
             assert c.cmd('SET','victim','value')==b'OK'
+            assert c.cmd('SET','persistent','old','EX',60)==b'OK'
+            assert c.cmd('SET','persistent','new')==b'OK'
+            assert c.cmd('TTL','persistent')==-1
             def wait_state(expected):
                 for _ in range(100):
                     if b'memory_pressure_blocked:'+str(expected).encode() in c.cmd('INFO'):return
@@ -18,11 +21,17 @@ def pressure_and_frame_test(root):
             sample.write_text(str(5*1024*1024));wait_state(1)
             assert c.cmd('SET','blocked','no')[0]=='error'
             assert c.cmd('GET','victim')[0]=='error'
+            for _ in range(100):
+                info=dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
+                if int(info[b'l1_pressure_sweeps'])>0 and int(info[b'l1_entries'])==0:break
+                time.sleep(.05)
+            else:raise AssertionError('L1 did not drain under pressure')
             assert c.cmd('PING')==b'PONG'
             assert c.cmd('DEL','victim')==1
             sample.write_text(str(3*1024*1024));time.sleep(.5);wait_state(1)
             sample.write_text(str(2*1024*1024));wait_state(0)
             assert c.cmd('GET','blocked') is None
+            assert c.cmd('GET','persistent')==b'new'
             assert c.cmd('SET','ok','yes')==b'OK'
         with Client(port) as c:
             assert c.cmd('AUTH','test-only')==b'OK'

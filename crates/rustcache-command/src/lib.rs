@@ -70,6 +70,12 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
             return if cmd==b"MGET" { Ok(Reply::Array(store.mget(keys)?.into_iter().map(Reply::shared_bulk).collect())) }
             else { Ok(Reply::Integer(store.count_keys(keys,cmd==b"DEL")?)) };
         }
+        // Unconditional SET never needs the old payload. The transaction
+        // handles quota and expiry replacement atomically via the MSET path.
+        b"SET" if argc==3 => {
+            if args[1].len()>MAX_KEY || args[2].len()>MAX_VALUE {bail!("key or value too large");}
+            store.mset(&args[1..])?;return Ok(ok());
+        }
         b"MSET" => {
             if argc<3 || argc%2==0 { bail!("wrong number of arguments"); }
             for pair in args[1..].chunks_exact(2) {

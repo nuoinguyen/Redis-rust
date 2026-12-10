@@ -125,3 +125,7 @@ Core Group supports Fixed(window) or Adaptive (drain currently queued requests w
 ## BB14 ownership contract
 
 Decoder::decode_shared splits and freezes the completed frame, then yields transient immutable Bytes slices. Network uses this path; legacy decode still returns independent Vecs. Command executes on &[Bytes], Engine and Backend multi-key methods accept AsRef<[u8]> slices. Do not retain input frame slices in Moka, session state or group queue; copy at retention boundaries. ECHO/PING can share transient input until write completion. Existing group byte permits charge compact retained buffers, not receive allocations. Atomic locks and disk schema unchanged.
+
+## BB15 cache admission and write path
+
+Hybrid checks pressure and configured weighted capacity before L1 promotion and post-commit publication. A non-admitted replacement invalidates its old cached entry under shard lock. The background pressure sampler invalidates L1 and runs cache maintenance while blocked, including sample errors; sweeps may race inserts but cannot publish stale data and repeat while blocked. Existing disk data is never removed by L1 pressure sweeps. Ordinary unconditional SET uses the atomic multi-key staging path for one pair, avoiding old payload decode. Group stage returns typed quota rejection without a duplicate projection. Disk format and durability unchanged.

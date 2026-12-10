@@ -98,3 +98,7 @@ Storage contracts now separate transaction projection, quota staging, metadata s
 ## BB14 request ownership
 
 The network path decodes transient `Bytes` slices of a completed RESP frame, avoiding per-argument payload copies. Command and storage APIs accept borrowed byte buffers; large ECHO/PING replies may retain shared slices only until the response finishes. Persistent values, session metadata and group queue payloads deliberately copy into independent compact allocations to avoid pinning a large receive buffer and invalidating cache/queue byte accounting. Disk encoding/decoding and kernel I/O still copy; this is not end-to-end zero-copy. No disk format or dependency changes.
+
+## BB15 pressure-aware L1 and write path
+
+Optional sampled pressure now suppresses L1 promotion/publication and sweeps expendable cache state; entries too large for configured L1 bypass it. A skipped replacement invalidates old L1 data after disk commit. Unconditional SET avoids loading the previous value and grouped writes avoid duplicate quota projection. No durability or data format change. See docs/BIG-BATCH-15.md.

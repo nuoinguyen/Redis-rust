@@ -35,3 +35,7 @@ CI builds the locked Docker image and runs tests/container_runtime.py with 256 M
 ## BB14 dataset larger than RAM
 
 CI runs a disposable container with 256 MiB cgroup v2 memory, zero additional swap, and 320 MiB of deterministic 1 MiB values. Requires memory.max/peak/events, checks zero OOM/kill, verifies logical bytes and every acknowledged value after restart using 4 readers, and uploads JSON evidence. This uses kernel reclaim, not the optional sampled memory-pressure guard. Test checks disk headroom before writing and removes the volume. For the separate full-scale gate on a suitable isolated Linux host with >61 GiB free volume space: `python3 tests/dataset_stress.py --image rustcache:ci --dataset-mib 20480 --memory-mib 2048 --clients 4`. The 20 GiB run must be recorded separately, is not automatic, and is not a latency SLA or NVMe benchmark. Do not run on a shared production volume.
+
+## BB15 L1 pressure admission
+
+With the optional sampled pressure guard enabled, blocked or invalid samples trigger repeated L1 invalidation and cache maintenance. Promotions and committed writes skip L1 while blocked; skipped replacements invalidate previous cache entries. Oversized entries bypass L1 even when pressure is disabled. `l1_capacity_bytes`, `l1_pressure_sweeps`, `l1_admission_skips` expose configured weighted capacity and events. Cache invalidation is not an immediate RSS reclamation guarantee; in-flight references, allocator and OS page cache may remain. The guard still rejects most commands under pressure and does not replace cgroups.

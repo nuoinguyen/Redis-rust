@@ -12,6 +12,7 @@ const MAX_RESPONSE:usize=8*1024*1024;
 pub struct Store {
     db: Disk,
     cache: Option<HotCache>,
+    cache_capacity:u64,
     locks: Vec<Mutex<()>>,
     hasher: RandomState,
     quota: u64,
@@ -29,7 +30,7 @@ impl Store {
     pub fn open(path: &str, page_cache: usize, hot_cache: u64, quota: u64, physical_high_water: u64, eviction: bool) -> Result<Self> {
         let db=Disk::open(path,page_cache)?;
         let cache=rustcache_memory::hot_cache(hot_cache);
-        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
+        Ok(Self { db, cache, cache_capacity:hot_cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
     }
     fn key_hash(&self,key:&[u8])->u64 {
         use std::hash::BuildHasher;
@@ -94,6 +95,40 @@ impl Store {
         self.uncertain.store(true,Ordering::Release);
         if let Some(cache)=&self.cache {cache.invalidate_all();}
     }
+    /// Sample pressure and discard expendable L1 state. Disk remains authoritative.
+    /// Repeated sweeps while blocked also catch inserts racing a sample.
+    pub fn sample_pressure(&self)->Result<()> {
+        let result=self.pressure.sample();
+        if self.pressure.under_pressure() {
+            if let Some(cache)=&self.cache {
+                cache.invalidate_all();
+                cache.run_pending_tasks();
+                self.metrics.l1_pressure_sweeps.fetch_add(1,Ordering::Relaxed);
+            }
+        }
+        result
+    }
+    fn admit_cache(&self,key:&[u8],entry:&Entry)->bool {
+        !self.pressure.under_pressure() && entry.live(now_ms()) &&
+            (key.len().saturating_add(entry.value.len()).saturating_add(128) as u64)<=self.cache_capacity
+    }
+    fn promote(&self,key:&[u8],entry:&Arc<Entry>) {
+        if let Some(cache)=&self.cache {
+            if self.admit_cache(key,entry) {cache.insert(key.to_vec(),entry.clone());}
+            else {self.metrics.l1_admission_skips.fetch_add(1,Ordering::Relaxed);}
+        }
+    }
+    // Must be called under the affected shard locks, after durable commit.
+    // A skipped replacement must invalidate the previous cached value.
+    fn publish(&self,key:Vec<u8>,entry:Option<Entry>) {
+        if let Some(cache)=&self.cache {
+            match entry {
+                Some(e) if self.admit_cache(&key,&e)=>cache.insert(key,Arc::new(e)),
+                Some(_)=>{cache.invalidate(&key);self.metrics.l1_admission_skips.fetch_add(1,Ordering::Relaxed);}
+                None=>cache.invalidate(&key)
+            }
+        }
+    }
     fn read(&self,key:&[u8]) -> Result<Option<Arc<Entry>>> {
         self.ensure_healthy()?;
         if let Some(e)=self.cache.as_ref().and_then(|c| c.get(key)) {
@@ -105,7 +140,7 @@ impl Store {
         let entry=self.db.read(key)?.map(Arc::new);
         if let Some(e)=entry.as_ref().filter(|e|e.live(now_ms())) {
             self.record_access(key);
-            if let Some(c)=&self.cache {c.insert(key.to_vec(),e.clone());}
+            self.promote(key,e);
         }
         Ok(entry)
     }
@@ -201,7 +236,7 @@ impl Store {
         self.mutate(&tx,&changes)?;
         self.commit_measured(tx)?;
         self.metrics.evicted.fetch_add(victims as u64,Ordering::Relaxed);
-        if let Some(c)=&self.cache { for (k,v) in changes { if let Some(e)=v {c.insert(k,Arc::new(e));} else {c.invalidate(&k);} } }
+        for (key,entry) in changes {self.publish(key,entry);}
         Ok(())
     }
     // Read-only operations cannot introduce eviction victims. Do not acquire all
@@ -254,17 +289,18 @@ impl Store {
         let mut accepted=0u64;
         for (key,value) in requests {
             let entry=Entry{value:value.clone(),expires_ms:None};
-            let fits=tx.project_entry(key,&entry)?.fits(self.quota);
-            if !fits {
-                self.metrics.rejected.fetch_add(1,Ordering::Relaxed);
-                self.metrics.group_rejections.fetch_add(1,Ordering::Relaxed);
-                results.push(false);
-                continue;
-            }
-            // mutate updates entries, expiry and quota together; a later request
-            // reads those uncommitted changes from this same transaction.
+            // Stage already projects quota before mutation. Avoid a second
+            // read of entry metadata and quota for each request in the group.
             let change=BTreeMap::from([(key.clone(),Some(entry.clone()))]);
-            self.mutate(&tx,&change)?;
+            match tx.stage(self.quota,&change)? {
+                Stage::Applied=>{},
+                Stage::QuotaRejected=>{
+                    self.metrics.rejected.fetch_add(1,Ordering::Relaxed);
+                    self.metrics.group_rejections.fetch_add(1,Ordering::Relaxed);
+                    results.push(false);
+                    continue;
+                }
+            }
             publish.insert(key.clone(),entry);
             accepted+=1;
             results.push(true);
@@ -272,9 +308,7 @@ impl Store {
         if accepted>0 {
             self.commit_measured(tx)?;
             // Hold every affected shard until the final value is published.
-            if let Some(cache)=&self.cache {
-                for (key,entry) in publish {cache.insert(key,Arc::new(entry));}
-            }
+            for (key,entry) in publish {self.publish(key,Some(entry));}
             self.metrics.group_commits.fetch_add(1,Ordering::Relaxed);
             self.metrics.group_writes.fetch_add(accepted,Ordering::Relaxed);
         }
@@ -335,7 +369,7 @@ impl Store {
         for (key,kind,suffix) in [
             ("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),
             ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),
-            ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),
+            ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
             ("l1_hits","counter","_total"),("l1_misses","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
             ("evicted_keys","counter","_total"),("physical_rejections","counter","_total"),
@@ -364,8 +398,10 @@ impl Store {
         let mut output=format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\nphysical_file_bytes:{physical}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed));
         output.push_str(&format!("storage_commit_uncertain:{}\r\n",self.uncertain.load(Ordering::Acquire) as u8));
         output.push_str(&self.pressure.info());
+        output.push_str(&format!("l1_capacity_bytes:{}\r\n",self.cache_capacity));
         output.push_str(&format!("lfu_tracking_bytes:{}\r\n",self.frequency.as_ref().map_or(0,Frequency::tracking_bytes)));
         for (name,counter) in [
+            ("l1_pressure_sweeps",&self.metrics.l1_pressure_sweeps),("l1_admission_skips",&self.metrics.l1_admission_skips),
             ("writer_acquires",&self.metrics.writer_acquires),("writer_wait_ns",&self.metrics.writer_wait_ns),
             ("writer_wait_max_ns",&self.metrics.writer_wait_max_ns),("commit_attempts",&self.metrics.commit_attempts),
             ("commit_errors",&self.metrics.commit_errors),("commit_ns",&self.metrics.commit_ns),("commit_max_ns",&self.metrics.commit_max_ns),
@@ -380,6 +416,41 @@ impl Store {
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+    #[test]
+    fn pressure_sweep_and_skipped_publication_preserve_coherence()->Result<()> {
+        let root=std::env::temp_dir().join(format!("rustcache-pressure-{}-{}",std::process::id(),now_ms()));
+        std::fs::create_dir(&root)?;
+        let result=(||->Result<()>{
+            let sample=root.join("memory.current");
+            std::fs::write(&sample,"1")?;
+            let path=root.join("data.redb");
+            let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024,1024*1024,0,false)?;
+            store.pressure=Pressure::new(Some(sample.clone()),100,80)?;
+            store.sample_pressure()?;
+            store.mset(&[b"key".as_slice(),b"old".as_slice()])?;
+            let cache=store.cache.as_ref().unwrap();
+            assert!(cache.get(b"key".as_slice()).is_some());
+            std::fs::write(&sample,"101")?;store.sample_pressure()?;
+            assert!(cache.get(b"key".as_slice()).is_none());
+            // A previously admitted write can finish during pressure.
+            store.mset(&[b"key".as_slice(),b"new".as_slice()])?;
+            assert!(cache.get(b"key".as_slice()).is_none());
+            assert_eq!(store.inspect(b"key",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"new");
+            assert!(cache.get(b"key".as_slice()).is_none());
+            std::fs::write(&sample,"80")?;store.sample_pressure()?;
+            store.inspect(b"key",|_,_|Ok(()))?;
+            assert_eq!(cache.get(b"key".as_slice()).unwrap().value.as_ref(),b"new");
+            let large=vec![b'x';2048];store.mset(&[b"key".as_slice(),large.as_slice()])?;
+            assert!(cache.get(b"key".as_slice()).is_none());
+            assert_eq!(store.inspect(b"key",|e,_|Ok(e.unwrap().value.len()))?,2048);
+            assert!(cache.get(b"key".as_slice()).is_none());
+            assert!(store.metrics.l1_admission_skips.load(Ordering::Relaxed)>=3);
+            std::fs::remove_file(&sample)?;
+            assert!(store.sample_pressure().is_err());assert!(store.pressure.under_pressure());
+            Ok(())
+        })();
+        let _=std::fs::remove_dir_all(root);result
+    }
     #[test]
     fn shared_request_mset_detaches_retained_payload()->Result<()> {
         let path=std::env::temp_dir().join(format!("rustcache-owned-{}-{}.redb",std::process::id(),now_ms()));

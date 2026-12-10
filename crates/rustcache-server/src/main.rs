@@ -31,7 +31,7 @@ async fn main() -> Result<()> {
     let mut storage=Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?;
     if lfu {storage.frequency=Some(Frequency::new());}
     storage.pressure=Pressure::new(source,high,low)?;
-    storage.pressure.sample().context("initial memory sample")?;
+    storage.sample_pressure().context("initial memory sample")?;
     let store=Arc::new(storage);
     let (group,group_task)=if group_us>0 {let (g,t)=Group::start(store.clone(),if group_adaptive{Collection::Adaptive}else{Collection::Fixed(Duration::from_micros(group_us))});(Some(g),Some(t))}else{(None,None)};
     let pressure_task=if store.pressure.enabled(){
@@ -40,7 +40,9 @@ async fn main() -> Result<()> {
             let mut tick=tokio::time::interval(Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {tick.tick().await;let s=store.clone();
-                if let Err(e)=tokio::task::spawn_blocking(move||s.pressure.sample()).await {eprintln!("memory sampling task failed: {e}");break;}
+                match tokio::task::spawn_blocking(move||s.sample_pressure()).await {
+                    Ok(Ok(()))=>{},Ok(Err(e))=>eprintln!("memory sample failed: {e}"),Err(e)=>{eprintln!("memory sampling task failed: {e}");break;}
+                }
             }
         }))
     }else{None};

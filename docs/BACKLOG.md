@@ -90,3 +90,7 @@ Optional backlog-driven group collection, enqueue-relative fixed deadline, admit
 Transient zero-copy RESP argument slicing, generic borrowed multi-key contracts, compact copies at persistent/session/group ownership boundaries, ownership regression tests. BB13 CI 48502050770 completed success; adaptive group benchmark improved on the small CI workload. Large dataset stress, global memory accounting and NVMe acceptance remain open.
 
 BB14 follow-up: dataset > RAM CI gate and full-scale opt-in runner implemented. Scaled CI evidence pending; 20 GiB/2 GiB and NVMe latency acceptance remain separate open gates.
+
+## BB15 increment
+
+Pressure-aware L1 promotion/publication, repeated disposable-cache sweeps on pressure or sample failure, oversized entry bypass and stale-cache invalidation. Unconditional SET uses atomic blind mutation path; grouped staging removes redundant quota projection. Added unit and smoke regressions. Sampled pressure is not a hard memory limit; 20 GiB/NVMe gates remain open.

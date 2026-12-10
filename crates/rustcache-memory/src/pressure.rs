@@ -47,12 +47,17 @@ impl Pressure {
             }
         }
     }
+    /// Includes invalid samples (fail closed). Unlike rejects(), this
+    /// observation does not count a client rejection.
+    pub fn under_pressure(&self)->bool {
+        self.enabled() && (!self.valid.load(Ordering::Acquire)||self.blocked.load(Ordering::Acquire))
+    }
     pub fn rejects(&self,cmd:&[u8])->bool {
         if !self.enabled() {return false;}
         // Keep diagnostic and space-reclaiming commands available. DEL uses
         // metadata-only inspection but still needs transaction headroom.
         if matches!(cmd,b"PING"|b"INFO"|b"DEL"|b"QUIT"|b"AUTH") {return false;}
-        if !self.valid.load(Ordering::Acquire)||self.blocked.load(Ordering::Acquire) {
+        if self.under_pressure() {
             self.rejected.fetch_add(1,Ordering::Relaxed);true
         } else {false}
     }
@@ -70,9 +75,9 @@ mod tests {
         let g=Pressure::new(Some(PathBuf::from("unused")),100,80)?;
         assert!(g.rejects(b"SET"));
         g.update(99);assert!(!g.rejects(b"GET"));
-        g.update(100);assert!(g.rejects(b"GET"));assert!(!g.rejects(b"DEL"));
+        g.update(100);assert!(g.under_pressure());assert!(g.rejects(b"GET"));assert!(!g.rejects(b"DEL"));
         g.update(81);assert!(g.rejects(b"MSET"));
-        g.update(80);assert!(!g.rejects(b"GET"));
+        g.update(80);assert!(!g.under_pressure());assert!(!g.rejects(b"GET"));
         Ok(())
     }
 }
