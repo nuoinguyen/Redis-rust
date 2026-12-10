@@ -322,6 +322,7 @@ fn migrate_v1_inner(source:&Path,destination:&Path,page_cache:usize,chunk:usize,
     }
     ensure!(fs::symlink_metadata(source)?.file_type().is_file(),"source must be a regular file");
     let source=Database::builder().set_cache_size(page_cache).open(source)?;
+    crate::reject_v2(&source)?;
     let expected=crate::verify_schema(&source)?;
     ensure!(expected.logical_bytes<=quota,"migration exceeds logical quota");
     let dir=parent.join(format!(".rustcache-migrate-{}-{}-{}",std::process::id(),rustcache_expiration::now_ms(),NEXT.fetch_add(1,Ordering::Relaxed)));
@@ -460,6 +461,7 @@ impl ExperimentalDisk{
     }
     pub fn open(path:&Path,page_cache:usize)->Result<Self>{
         let db=Database::builder().set_cache_size(page_cache).open(path)?;
+        crate::reject_v1(&db)?;
         let chunk={
             let tx=db.begin_read()?;
             let m=tx.open_table(META)?;

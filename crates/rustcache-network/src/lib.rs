@@ -2,7 +2,7 @@ use anyhow::{bail,Result};
 use bytes::{Bytes,BytesMut};
 use std::io::{self,IoSlice};
 use rustcache_protocol::{Decoder,Reply,MAX_FRAME};
-use rustcache_hybrid::Store;
+use rustcache_hybrid::{Backend,Disk,Store};
 use rustcache_core::Group;
 use std::{sync::Arc,time::Duration};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt,AsyncWrite},net::TcpStream,sync::{Semaphore,OwnedSemaphorePermit},time::{timeout,timeout_at,Instant}};
@@ -33,20 +33,20 @@ async fn write_segments<W:AsyncWrite+Unpin>(writer:&mut W,segments:&[Bytes])->io
 /// One lease covers an active receive allocation and response, including
 /// detached blocking work. Arc ownership prevents premature release if the
 /// connection future is cancelled. Idle connections hold no lease.
-pub struct RequestBudget {slots:Arc<Semaphore>,store:Arc<Store>}
-struct RequestLease {permit:Option<OwnedSemaphorePermit>,store:Arc<Store>}
-impl Drop for RequestLease {
+pub struct RequestBudget<B:Backend=Disk> {slots:Arc<Semaphore>,store:Arc<Store<B>>}
+struct RequestLease<B:Backend> {permit:Option<OwnedSemaphorePermit>,store:Arc<Store<B>>}
+impl<B:Backend> Drop for RequestLease<B> {
     fn drop(&mut self){
         self.store.note_request_release();
         // Update the gauge before returning the permit to another request.
         drop(self.permit.take());
     }
 }
-impl RequestBudget {
-    pub fn new(store:Arc<Store>,slots:usize)->Self {
+impl<B:Backend> RequestBudget<B> {
+    pub fn new(store:Arc<Store<B>>,slots:usize)->Self {
         Self{slots:Arc::new(Semaphore::new(slots)),store}
     }
-    fn acquire(&self)->Option<Arc<RequestLease>> {
+    fn acquire(&self)->Option<Arc<RequestLease<B>>> {
         match self.slots.clone().try_acquire_owned(){
             Ok(permit)=>{
                 self.store.note_request_acquire();
@@ -56,10 +56,10 @@ impl RequestBudget {
         }
     }
 }
-pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group>, budget:Arc<RequestBudget>,auth_max_failures:u32) -> Result<()> {
+pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Store<B>>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group<B>>, budget:Arc<RequestBudget<B>>,auth_max_failures:u32) -> Result<()> {
     socket.set_nodelay(true)?;
     // On cancellation, drop receive allocation before the connection lease.
-    let mut lease:Option<Arc<RequestLease>>=None;
+    let mut lease:Option<Arc<RequestLease<B>>>=None;
     let mut buffer = BytesMut::new();
     let mut decoder=Decoder::default();
     let mut input = [0u8; 8192];
@@ -123,7 +123,7 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
             }
         } else if store.pressure.rejects(if cmd==b"PING" && args.len()>1 && args[1].len()>4096 {b"ECHO"} else {cmd.as_slice()}) {
             Reply::Error("BUSY memory pressure; retry later".into())
-        } else if group.as_ref().is_some_and(|_|Group::eligible(&args)) {
+        } else if group.as_ref().is_some_and(|_|Group::<B>::eligible(&args)) {
             group.as_ref().expect("group enabled").submit(args).await
         } else {
             match work.clone().try_acquire_owned() {

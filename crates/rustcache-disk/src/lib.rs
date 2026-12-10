@@ -12,8 +12,24 @@ const EXPIRY: TableDefinition<&[u8], u8> = TableDefinition::new("expiry_v1");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta_v1");
 const USED: &str = "logical_bytes";
 
+// Never initialize V1 tables in an existing V2 (including partial V2) file.
+fn reject_v2(db:&Database)->Result<()>{
+    let tx=db.begin_read()?;
+    for name in ["experimental_head","experimental_data","experimental_ttl","experimental_meta"]{
+        use redb::TableHandle;
+        if tx.list_tables()?.any(|table|table.name()==name){bail!("V2 database cannot be opened as V1");}
+    }
+    Ok(())
+}
+fn reject_v1(db:&Database)->Result<()>{
+    use redb::TableHandle;
+    let tx=db.begin_read()?;
+    if tx.list_tables()?.any(|t|matches!(t.name(),"entries_v1"|"expiry_v1"|"meta_v1")){bail!("V1 database cannot be opened as V2");}
+    Ok(())
+}
 fn open(path:&str,page_cache:usize)->Result<Database>{
         let db = Database::builder().set_cache_size(page_cache).create(path)?;
+        reject_v2(&db)?;
         // Upgrade an old v1 database once, without loading the dataset into RAM.
         let txn = db.begin_write()?;
         {
@@ -187,6 +203,7 @@ fn report_storage(db:&Database,path:&str,phase:&str)->Result<()> {
 }
 pub fn storage_stats(path:&str,page_cache:usize)->Result<()> {
     let db=Database::builder().set_cache_size(page_cache).open(path)?;
+    reject_v2(&db)?;
     println!("maintenance_page_cache_configured_bytes={page_cache}");
     report_storage(&db,path,"inspect")
 }
@@ -196,6 +213,7 @@ pub fn storage_stats(path:&str,page_cache:usize)->Result<()> {
 pub fn maintenance(path:&str,compact:bool,page_cache:usize)->Result<()> {
     let before=std::fs::metadata(path)?.len();
     let mut db=Database::builder().set_cache_size(page_cache).open(path)?;
+    reject_v2(&db)?;
     println!("maintenance_page_cache_configured_bytes={page_cache}");
     let expected=verify_schema(&db)?;
     if compact {

@@ -1,7 +1,7 @@
 use anyhow::{bail,Context,Result};
 use std::{env,sync::Arc,time::Duration};
 use tokio::{net::TcpListener,sync::Semaphore,time::timeout};
-use rustcache_hybrid::Store;
+use rustcache_hybrid::{Backend,Store};
 use rustcache_memory::{Frequency,Pressure};
 use rustcache_core::{Group,Collection};
 async fn shutdown_signal() {
@@ -20,16 +20,64 @@ async fn shutdown_signal() {
 async fn main() -> Result<()> {
     let loader=rustcache_config::Loader::load()?;
     let path=loader.path()?;
+    let format=loader.storage_format()?;
+    let page_bytes=loader.page_cache_mb()?*1024*1024;
     let args:Vec<_>=env::args().skip(1).collect();
-    match args.as_slice() {
-        []=>{},
-        [flag] if flag=="--check"=>return rustcache_disk::maintenance(&path,false,loader.page_cache_mb()?*1024*1024),
-        [flag] if flag=="--compact"=>return rustcache_disk::maintenance(&path,true,loader.page_cache_mb()?*1024*1024),
-        [flag] if flag=="--storage-stats"=>return rustcache_disk::storage_stats(&path,loader.page_cache_mb()?*1024*1024),
-        _=>bail!("usage: rustcache [--check | --compact | --storage-stats]"),
+    #[cfg(not(feature="experimental-v2"))]
+    if format=="v2"{bail!("V2 requires an experimental-v2 build");}
+    if !args.is_empty(){
+        if format=="v1"{
+            match args.as_slice(){
+                [flag] if flag=="--check"=>return rustcache_disk::maintenance(&path,false,page_bytes),
+                [flag] if flag=="--compact"=>return rustcache_disk::maintenance(&path,true,page_bytes),
+                [flag] if flag=="--storage-stats"=>return rustcache_disk::storage_stats(&path,page_bytes),
+                _=>bail!("V1 usage: rustcache [--check | --compact | --storage-stats]"),
+            }
+        }
+        #[cfg(feature="experimental-v2")]
+        {
+            use rustcache_disk::experimental_v2 as v2;
+            use std::path::Path;
+            let db=Path::new(&path);
+            match args.as_slice(){
+                [flag] if flag=="--init-v2"=>{drop(v2::ExperimentalDisk::create(db,page_bytes,60*1024)?);return Ok(());}
+                [flag] if flag=="--check"||flag=="--storage-stats"=>{
+                    let s=v2::inspect_storage(db,page_bytes)?;
+                    println!("integrity=ok entries={} ttl_entries={} logical_bytes={} file_bytes={} allocated_file_bytes={:?} fragmented_bytes={}",s.integrity.entries,s.integrity.ttl_entries,s.integrity.logical_bytes,s.file_bytes,s.allocated_file_bytes,s.fragmented_bytes);
+                    return Ok(());
+                }
+                [flag] if flag=="--compact"=>{
+                    let r=v2::compact_offline(db,page_bytes)?;
+                    println!("integrity=ok compacted={} file_before_bytes={} file_after_bytes={} allocated_before={:?} allocated_after={:?}",r.compacted,r.before.file_bytes,r.after.file_bytes,r.before.allocated_file_bytes,r.after.allocated_file_bytes);
+                    return Ok(());
+                }
+                #[cfg(unix)]
+                [flag,destination] if flag=="--migrate-v2"=>{
+                    let r=v2::migrate_v1(db,Path::new(destination),page_bytes,60*1024,loader.logical_quota_bytes()?)?;
+                    println!("migration=ok entries={} ttl_entries={} logical_bytes={}",r.entries,r.ttl_entries,r.logical_bytes);
+                    return Ok(());
+                }
+                _=>bail!("V2 usage: rustcache [--init-v2 | --migrate-v2 DEST | --check | --compact | --storage-stats]"),
+            }
+        }
     }
-    let rustcache_config::Settings{addr,path,page,hot,cache_entry_limit,cache_write_allocate,mode,quota_mb,physical_mb,disk_reserve_bytes,eviction,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures}=loader.settings()?;
-    let mut storage=Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?;
+    let settings=loader.settings()?;
+    let args=(&settings.path,settings.page*1024*1024,settings.hot*1024*1024,settings.quota_mb*1024*1024,settings.physical_mb*1024*1024,settings.eviction);
+    if format=="v1"{
+        let storage=Store::open(args.0,args.1,args.2,args.3,args.4,args.5).context("open V1 storage")?;
+        return serve(settings,storage,"v1").await;
+    }
+    #[cfg(feature="experimental-v2")]
+    {
+        let storage=Store::open_v2(args.0,args.1,args.2,args.3,args.4,args.5).context("open V2 storage")?;
+        return serve(settings,storage,"v2").await;
+    }
+    #[cfg(not(feature="experimental-v2"))]
+    bail!("V2 requires an experimental-v2 build")
+}
+
+async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storage:Store<B>,format:&str)->Result<()>{
+    let rustcache_config::Settings{addr,cache_entry_limit,cache_write_allocate,mode,disk_reserve_bytes,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures,..}=settings;
     storage.configure_disk_reserve(disk_reserve_bytes)?;
     storage.configure_cache_entry_limit(cache_entry_limit);
     storage.configure_cache_write_allocate(cache_write_allocate);
@@ -60,7 +108,7 @@ async fn main() -> Result<()> {
     } else {None};
     let cleaner=rustcache_expiration::start_cleaner({let store=store.clone();move |limit|store.cleanup_expired(limit)},work.clone(),Duration::from_millis(cleanup_ms),cleanup_batch);
     let mut clients=tokio::task::JoinSet::new();
-    eprintln!("rustcache listening on {addr} ({mode})");
+    eprintln!("rustcache listening on {addr} ({mode}, storage={format})");
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     loop {

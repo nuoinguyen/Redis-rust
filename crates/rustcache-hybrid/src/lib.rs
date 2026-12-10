@@ -1,8 +1,9 @@
 use anyhow::{anyhow,bail,Result};
 use bytes::Bytes;
-use rustcache_storage::{Backend,Engine,EntryMeta,Stage,Transaction};
+pub use rustcache_storage::Backend;
+use rustcache_storage::{Engine,EntryMeta,Stage,Transaction};
 pub use rustcache_storage::{Entry,Change};
-use rustcache_disk::Disk;
+pub use rustcache_disk::Disk;
 use rustcache_memory::{Frequency,Pressure,HotCache};
 use rustcache_expiration::now_ms;
 use rustcache_metrics::Metrics;

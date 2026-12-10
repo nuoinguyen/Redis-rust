@@ -1,6 +1,6 @@
 //! Bounded optional group commit for unconditional SET. No success before commit.
 use rustcache_protocol::Reply;
-use rustcache_hybrid::Store;
+use rustcache_hybrid::{Backend,Disk,Store};
 use bytes::Bytes;
 use std::{sync::Arc,time::Duration};
 use tokio::{sync::{mpsc,oneshot,Semaphore,OwnedSemaphorePermit},time::{timeout_at,Instant}};
@@ -17,10 +17,12 @@ struct Request {
     enqueued:Instant,permit:OwnedSemaphorePermit
 }
 impl Request {fn size(&self)->usize{self.key.len()+self.value.len()}}
-#[derive(Clone)]
-pub struct Group {tx:mpsc::Sender<Request>,budget:Arc<Semaphore>,store:Arc<Store>}
-impl Group {
-    pub fn start(store:Arc<Store>,collection:Collection)->(Self,tokio::task::JoinHandle<()>) {
+pub struct Group<B:Backend=Disk> {tx:mpsc::Sender<Request>,budget:Arc<Semaphore>,store:Arc<Store<B>>}
+impl<B:Backend> Clone for Group<B>{
+    fn clone(&self)->Self{Self{tx:self.tx.clone(),budget:self.budget.clone(),store:self.store.clone()}}
+}
+impl<B:Backend+'static> Group<B> {
+    pub fn start(store:Arc<Store<B>>,collection:Collection)->(Self,tokio::task::JoinHandle<()>) {
         let (tx,rx)=mpsc::channel(QUEUE);
         let task=tokio::spawn(run(store.clone(),rx,collection));
         (Self{tx,budget:Arc::new(Semaphore::new(ADMITTED_BYTES)),store},task)
@@ -72,7 +74,7 @@ async fn collect(first:Request,rx:&mut mpsc::Receiver<Request>,pending:&mut Opti
     }
     group
 }
-async fn run(store:Arc<Store>,mut rx:mpsc::Receiver<Request>,collection:Collection) {
+async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Request>,collection:Collection) {
     let mut pending:Option<Request>=None;
     loop {
         let first=match pending.take(){Some(r)=>r,None=>match rx.recv().await{Some(r)=>r,None=>break}};
