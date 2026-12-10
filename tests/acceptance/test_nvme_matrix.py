@@ -1,6 +1,6 @@
 """Small real-process runner regression. Never hardware acceptance."""
 import pathlib,shutil,tempfile,unittest
-from nvme_matrix import ENGINES,run_case,validate_profile,summary,storage_identity,tuning_cases,executable_digest,running_executable
+from nvme_matrix import ENGINES,run_case,validate_profile,summary,storage_identity,tuning_cases,executable_digest,running_executable,owns_loopback_listener
 class MatrixTests(unittest.TestCase):
     def test_profile_and_quantiles(self):
         validate_profile(2,64,128,64)
@@ -16,6 +16,20 @@ class MatrixTests(unittest.TestCase):
         expected=executable_digest(pathlib.Path('/proc/self/exe'))
         self.assertEqual(running_executable(os.getpid(),expected),expected)
         with self.assertRaises(ValueError):running_executable(os.getpid(),'0'*64)
+    def test_loopback_listener_ownership(self):
+        import os,socket,subprocess,sys
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1',0))
+            port=listener.getsockname()[1]
+            self.assertFalse(owns_loopback_listener(os.getpid(),port))
+            listener.listen(1)
+            self.assertTrue(owns_loopback_listener(os.getpid(),port))
+            # A live unrelated process shares the network namespace but
+            # must not be mistaken for the actual listener owner.
+            with subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']) as other:
+                try:self.assertFalse(owns_loopback_listener(other.pid,port))
+                finally:other.terminate();other.wait(timeout=5)
+        self.assertFalse(owns_loopback_listener(os.getpid(),port))
     def test_real_small_processes(self):
         binary=pathlib.Path('target/release/rustcache').resolve(strict=True)
         redis=pathlib.Path(shutil.which('redis-server')).absolute()

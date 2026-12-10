@@ -70,6 +70,30 @@ def proc_stats(pid):
     fields=(root/'stat').read_text().rsplit(')',1)[1].split()
     return {'rss_bytes':int(status['VmRSS'].split()[0])*1024,'hwm_bytes':int(status['VmHWM'].split()[0])*1024,
             'read_bytes':io['read_bytes'],'write_bytes':io['write_bytes'],'cpu_ticks':int(fields[11])+int(fields[12])}
+def owns_loopback_listener(pid,port):
+    """Check Linux TCP LISTEN inode against the launched process's FDs.
+
+    A free-port probe is not a reservation. Never use PING/AUTH to probe
+    an unrelated listener that wins the bind race.
+    """
+    root=pathlib.Path('/proc')/str(pid)
+    address=f'0100007F:{port:04X}'
+    listeners=set()
+    try:
+        for line in (root/'net/tcp').read_text().splitlines()[1:]:
+            fields=line.split()
+            if fields[1].upper()==address and fields[3]=='0A':
+                listeners.add('socket:['+fields[9]+']')
+        if not listeners:return False
+        owned=set()
+        for fd in (root/'fd').iterdir():
+            try:owned.add(os.readlink(fd))
+            except FileNotFoundError:continue # FD closed concurrently.
+        # Fail closed on ambiguous ownership, including SO_REUSEPORT.
+        return len(listeners)==1 and listeners.issubset(owned)
+    except (FileNotFoundError,ProcessLookupError):
+        return False
+
 @contextlib.contextmanager
 def server(engine,folder,binary,redis,clients,quota,log,extra=None):
     folder=folder.resolve(strict=True)
@@ -101,17 +125,22 @@ def server(engine,folder,binary,redis,clients,quota,log,extra=None):
         try:
             for _ in range(600):
                 if p.poll() is not None:raise RuntimeError(f'server exited {p.returncode}')
-                try:
-                    with connect(port) as c:
-                        if c.cmd('PING')==b'PONG':break
-                except (OSError,AssertionError,RuntimeError):pass
+                if owns_loopback_listener(p.pid,port):
+                    try:
+                        with connect(port) as c:
+                            if c.cmd('PING')==b'PONG':
+                                require(p.poll() is None and owns_loopback_listener(p.pid,port),'server listener identity changed')
+                                break
+                    except (OSError,AssertionError,RuntimeError):pass
                 time.sleep(.1)
-            else:raise RuntimeError('server startup timeout')
+            else:raise RuntimeError('server startup timeout or listener not owned by launched process')
             if engine==ENGINES[0]:
                 with connect(port) as c:
                     for k,v in [('appendonly',b'yes'),('appendfsync',b'always'),('auto-aof-rewrite-percentage',b'0'),('maxmemory',b'0'),('maxmemory-policy',b'noeviction')]:
                         equal(c.cmd('CONFIG','GET',k),[k.encode(),v],f'Redis {k}')
+            require(p.poll() is None and owns_loopback_listener(p.pid,port),'listener identity before workload')
             yield p,port
+            require(p.poll() is None and owns_loopback_listener(p.pid,port),'listener identity after workload')
         except BaseException:
             # Preserve the originating exception and a bounded log tail.
             sink.flush()
