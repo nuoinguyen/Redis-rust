@@ -1,3 +1,5 @@
+#[cfg(feature="experimental-v2")]
+pub mod experimental_v2;
 use anyhow::{anyhow,bail,Result};
 use std::{cell::Cell,collections::BTreeMap};
 use redb::{Database,ReadableTable,TableDefinition,WriteTransaction};
