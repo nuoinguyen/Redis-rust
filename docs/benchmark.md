@@ -1,3 +1,7 @@
 # Benchmark
 
 See [ACCEPTANCE.md](ACCEPTANCE.md) for matrix and evidence. Use benches/redis_comparison/run.py and benches/storage_bench/run.py on isolated servers with comparable durability. No NVMe results yet.
+
+## BB11 CI comparative baseline
+
+`RUSTCACHE_BIN=target/release/rustcache python3 tests/compare_ci.py` runs Redis AOF appendfsync always, RustCache disk/hybrid and optional group commit (1000 us) sequentially with 8 clients, 256 keys, 1 KiB payload, 4000 ops and 95/5 or 50/50 read/write. Same temporary filesystem and client workload; persistence algorithms/failure models differ. Captures throughput, latency, errors, misses and RustCache writer/commit telemetry deltas (including preload/cleanup, not only timed ops). JSON includes host and SHA. CI uploads the artifact; no fixed performance threshold on shared runners. This is not an NVMe or large-data result.
