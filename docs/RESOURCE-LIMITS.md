@@ -27,3 +27,7 @@ rmdir "$mount_dir"
 ```
 
 This exercises real filesystem capacity when run, not SSD hardware fault or power loss. A failure blocks the gate. Script authoring is not acceptance evidence.
+
+## BB10 automated resource gates
+
+CI builds the locked Docker image and runs tests/container_runtime.py with 256 MiB configured memory, no additional swap, 2 CPUs, 8 connections and isolated anonymous volume. Tests authentication, fragmented 1 MiB requests, segmented pipelined replies, 17+ MiB of persistent data, SIGTERM and restart. Captures cgroup v2 memory.peak if available; absence is not measurement. This is a small runtime regression, not the 20 GiB/2 GiB stress target. CI then runs tests/recovery/run_enospc.sh on a disposable 64 MiB tmpfs and verifies acknowledged writes after exhaustion/restart. Hardware faults, sustained cgroup pressure and NVMe latency remain separate gates.

@@ -24,6 +24,10 @@ jobs:
       - run: python3 tests/differential.py
       - run: cargo build --locked --release -p rustcache-server
       - run: docker build -f deploy/Dockerfile -t rustcache:ci .
+      - name: Docker runtime and restart acceptance
+        run: python3 tests/container_runtime.py --image rustcache:ci
+      - name: Isolated filesystem ENOSPC recovery
+        run: bash tests/recovery/run_enospc.sh
       - uses: actions/upload-artifact@v4
         with:
           name: rustcache-linux

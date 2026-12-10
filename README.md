@@ -80,3 +80,5 @@ The 13-crate workspace uses `cargo build --workspace`, `cargo run -p rustcache-s
 ## BB10 network and reproducible build
 
 Incremental RESP decoder retains completed argument offsets and pending bulk boundaries between TCP reads. Large replies use segmented immutable buffers and bounded vectored writes; request payloads still copy into Vec for current command contracts. Small replies use contiguous encoding. Cargo.lock is committed from actual CI-generated output; use cargo build --locked --workspace. No measured throughput claim.
+
+CI now also executes an isolated Docker runtime/restart regression (256 MiB container cap) and a dedicated tmpfs ENOSPC recovery test. These are development-scale gates, not evidence of full production capacity or NVMe benchmark performance.
