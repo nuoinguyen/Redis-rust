@@ -57,6 +57,19 @@ jobs:
           redis-server --version
       - run: python3 tests/differential.py
       - run: cargo build --locked --release -p rustcache-server
+      - name: Build separate opt-in V2 server
+        run: cargo build --locked --release -p rustcache-server --features experimental-v2 --target-dir target/v2
+      - name: V2 server protocol, migration and scaled comparison
+        timeout-minutes: 10
+        run: python3 tests/acceptance/v2_runtime.py --binary target/v2/release/rustcache --default-binary target/release/rustcache --output v2-runtime-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-runtime-evidence
+          path: |
+            v2-runtime-results.json
+            v2-runtime-logs/
+          if-no-files-found: ignore
       - name: Native comparison runner scaled regression (not NVMe)
         timeout-minutes: 5
         run: python3 tests/acceptance/test_nvme_matrix.py

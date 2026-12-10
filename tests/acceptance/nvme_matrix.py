@@ -56,6 +56,7 @@ def proc_stats(pid):
             'read_bytes':io['read_bytes'],'write_bytes':io['write_bytes'],'cpu_ticks':int(fields[11])+int(fields[12])}
 @contextlib.contextmanager
 def server(engine,folder,binary,redis,clients,quota,log):
+    folder=folder.resolve(strict=True)
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
     if engine==ENGINES[0]:
@@ -64,15 +65,18 @@ def server(engine,folder,binary,redis,clients,quota,log):
               '--dir',str(folder),'--requirepass','test-only']
     else:
         slots=clients+2
-        env.update(RUSTCACHE_ADDR=f'127.0.0.1:{port}',RUSTCACHE_DB=str(folder/'cache.redb'),
-            RUSTCACHE_PASSWORD='test-only',RUSTCACHE_MODE=engine.removeprefix('rustcache-'),
+        v2=engine.startswith('rustcache-v2-')
+        env.update(RUSTCACHE_STORAGE_FORMAT='v2' if v2 else 'v1',RUSTCACHE_ADDR=f'127.0.0.1:{port}',RUSTCACHE_DB=str(folder/'cache.redb'),
+            RUSTCACHE_PASSWORD='test-only',RUSTCACHE_MODE=engine.removeprefix('rustcache-v2-' if v2 else 'rustcache-'),
             RUSTCACHE_PAGE_CACHE_MB='64',RUSTCACHE_HOT_CACHE_MB='128',
             RUSTCACHE_MAX_CONNECTIONS=str(slots),RUSTCACHE_CONNECTION_BUDGET_MB=str(32*slots),
             RUSTCACHE_MAX_WORK=str(slots),RUSTCACHE_LOGICAL_QUOTA_MB=str(quota),
             RUSTCACHE_GROUP_COMMIT_US='0',RUSTCACHE_DISK_EVICTION='noeviction',
             RUSTCACHE_CLEANUP_MS='60000')
         argv=[str(binary)]
-    folder=folder.resolve(strict=True)
+        if v2 and not (folder/'cache.redb').exists():
+            with log.open('ab') as sink:
+                subprocess.run(argv+['--init-v2'],env=env,cwd=folder,stdout=sink,stderr=subprocess.STDOUT,check=True,timeout=60)
     with log.open('ab') as sink:
         p=subprocess.Popen(argv,env=env,cwd=folder,stdout=sink,stderr=subprocess.STDOUT)
         try:
