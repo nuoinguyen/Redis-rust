@@ -57,6 +57,9 @@ impl Loader {
     let file=env::var_os("RUSTCACHE_PASSWORD_FILE");
     if direct.is_some()&&file.is_some(){bail!("configure only one of RUSTCACHE_PASSWORD or RUSTCACHE_PASSWORD_FILE");}
     let secret=if let Some(path)=file{
+        // Reject special files before open (a FIFO may block at open).
+        // Configuration paths must remain trusted and not be swapped concurrently.
+        if !std::fs::metadata(&path).map_err(|_|anyhow::anyhow!("cannot open password file"))?.is_file(){bail!("password file must be regular");}
         let file=std::fs::File::open(path).map_err(|_|anyhow::anyhow!("cannot open password file"))?;
         if !file.metadata().map_err(|_|anyhow::anyhow!("cannot inspect password file"))?.is_file(){bail!("password file must be regular");}
         let mut raw=Vec::new();

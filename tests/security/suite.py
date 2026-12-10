@@ -117,7 +117,13 @@ def authentication_config_test(root):
            ({'RUSTCACHE_AUTH_MAX_FAILURES':'101'},b'invalid authentication failure limit'),
            ({'RUSTCACHE_MEMORY_HIGH_MB':'1'},b'pressure thresholds require'),
            ({'RUSTCACHE_ADDR':'0.0.0.0:6380'},b'password required')]
+    empty=root/'empty-secret';empty.write_bytes(b'\n')
+    oversized=root/'oversized-secret';oversized.write_bytes(b'x'*4097)
+    cases.extend([({'RUSTCACHE_PASSWORD_FILE':str(empty)},b'invalid password file length'),
+                  ({'RUSTCACHE_PASSWORD_FILE':str(oversized)},b'invalid password file length')])
     if os.name=='posix':
+        fifo=root/'fifo-secret';os.mkfifo(fifo)
+        cases.append(({'RUSTCACHE_PASSWORD_FILE':str(fifo)},b'password file must be regular'))
         cases.extend([({'RUSTCACHE_MODE':os.fsdecode(b'\xff')},b'invalid UTF-8 in RUSTCACHE_MODE'),
                       ({'RUSTCACHE_PASSWORD':os.fsdecode(b'\xff')},b'invalid UTF-8 in RUSTCACHE_PASSWORD')])
     for i,(settings,error) in enumerate(cases):

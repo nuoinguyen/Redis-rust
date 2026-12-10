@@ -58,3 +58,7 @@ Proposed target, not result: 20 GiB dataset / 2 GiB total cgroup memory (includi
 ## BB20 crash evidence scope
 
 Controlled disk-adapter subprocess tests kill a live staged transaction before commit and a committed transaction before hypothetical acknowledgement. The separate real TCP test kills after sending MSET but before observing the reply; either whole old pair or whole new pair is valid. Acknowledged anchor must survive; TTL and quota/index integrity must match recovered state. Neither proves interruption inside redb commit or hardware power-loss durability. Do not retry an uncertain write without reconciliation. All mandatory CI steps must pass on the final SHA; 30-minute soak, 20 GiB/2 GiB and hardware comparison still separate gates.
+
+## BB21 soak and security evidence
+
+Manual `.github/workflows/soak.yml` runs the existing mixed workload for 1800 seconds with periodic cgroup accounting and final drained SIGKILL verification. Equivalent local command: `python3 tests/mixed_stress.py --image rustcache:ci --seconds 1800`. It is a scaled 256 MiB/4-worker soak, not a 20 GiB/NVMe test. Require complete=true and no OOM, timeout, admission or commit errors. Do not mark PASS until the actual run completes. Secret files and malformed settings must fail closed; authentication failure cap is per connection, not a network-wide throttle.

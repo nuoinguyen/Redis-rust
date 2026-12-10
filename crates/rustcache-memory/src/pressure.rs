@@ -34,7 +34,11 @@ impl Pressure {
         let Some(path)=&self.source else {return Ok(());};
         let result=(||->Result<u64>{
             let mut raw=String::new();
-            std::fs::File::open(path)?.take(128).read_to_string(&mut raw)?;
+            if !std::fs::metadata(path)?.is_file(){bail!("pressure sample must be a regular file");}
+            let file=std::fs::File::open(path)?;
+            if !file.metadata()?.is_file(){bail!("pressure sample must be a regular file");}
+            file.take(129).read_to_string(&mut raw)?;
+            if raw.len()>128{bail!("pressure sample exceeds 128 bytes");}
             Ok(raw.trim().parse::<u64>().context("invalid pressure sample")?)
         })();
         match result {
@@ -70,6 +74,22 @@ impl Pressure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_sample_fails_closed_instead_of_accepting_prefix()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-sample-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        let result=(||->Result<()>{
+            std::fs::write(&path,"1\n")?;
+            let p=Pressure::new(Some(path.clone()),100,80)?;
+            p.sample()?;assert!(!p.under_pressure());
+            // The first 128 bytes look valid after trimming, but the full
+            // sample is malformed. Never accept a truncated numeric prefix.
+            std::fs::write(&path,format!("1{}x"," ".repeat(127)))?;
+            assert!(p.sample().is_err());assert!(p.under_pressure());
+            std::fs::write(&path,"80\n")?;p.sample()?;
+            assert!(!p.under_pressure());Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
     #[test]
     fn hysteresis_and_admission() -> Result<()> {
         let g=Pressure::new(Some(PathBuf::from("unused")),100,80)?;

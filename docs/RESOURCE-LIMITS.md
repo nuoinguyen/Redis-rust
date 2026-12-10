@@ -65,3 +65,7 @@ Active slots reserve 32 MiB each (planning assumption, not exact allocation). Op
 ## BB19 mixed workload gate
 
 Four active 32 MiB slots, eight allowed connections, 256 MiB application planning envelope and cgroup cap, zero additional swap. Four workers use 64 large persistent 1 MiB records total plus grouped 64 KiB writes, atomic pair updates, TTL and shared counter. CI runs at least 15 seconds (and 8 rounds per worker), verifies no new request/group admission rejects, response timeouts or commit errors, and no OOM; explicit 4 MiB transient peak tolerance. After acknowledged workload drains, SIGKILL and restart validate 77 final records and expiration. No in-flight transaction crash or long-running production stability claim.
+
+## BB21 long soak
+
+The manual soak workflow runs 30 minutes with 256 MiB cgroup limit, four active slots and the mixed workload. Samples cgroup memory every 30 seconds; report retained on observed failure, with stop signal to remaining workers. Full recovery check unchanged. This is not hardware NVMe or full dataset acceptance. Secret and pressure sample paths are trusted operator configuration; reject non-regular files, but do not claim race-proof file access. Pressure sample >128 bytes is invalid, not truncated.

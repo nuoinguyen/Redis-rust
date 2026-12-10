@@ -21,7 +21,7 @@ def info(port):
     with connect(port) as c:
         return {k.decode():int(v) for k,v in (line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line) if v.isdigit()}
 def run(args):
-    if not 5<=args.seconds<=600:raise ValueError('duration must be 5–600 seconds')
+    if not 5<=args.seconds<=1800:raise ValueError('duration must be 5–1800 seconds')
     cid=docker('run','-d','--memory','256m','--memory-swap','256m','--cpus','2',
         '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
         '-p','127.0.0.1::6380','-e','RUSTCACHE_PASSWORD=test-only',
@@ -49,6 +49,7 @@ def run(args):
         before=info(port)
         barrier=threading.Barrier(WORKERS,timeout=30)
         deadline=[0.0]
+        stop_event=threading.Event()
         def worker(w):
             revisions=[0]*KEYS
             rounds=0;operations=0;max_ms=0.0;total_ms=0.0
@@ -62,7 +63,7 @@ def run(args):
                     operations+=1;max_ms=max(max_ms,elapsed);total_ms+=elapsed
                     if isinstance(r,tuple) and r[0]=='error':raise RuntimeError(f'{parts[0]} rejected: {r}')
                     return r
-                while rounds<8 or time.monotonic()<deadline[0]:
+                while not stop_event.is_set() and (rounds<8 or time.monotonic()<deadline[0]):
                     rounds+=1;k=(rounds-1)%KEYS
                     key=f'large:{w}:{k}'
                     assert cmd('GET',key)==value(w,k,revisions[k])
@@ -78,8 +79,21 @@ def run(args):
                 return {'worker':w,'rounds':rounds,'operations':operations,'max_ms':max_ms,
                     'total_ms':total_ms,'revisions':revisions}
         begin=time.monotonic()
+        report['periodic_memory']=[]
         with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            report['workers_result']=list(pool.map(worker,range(WORKERS)))
+            futures=[pool.submit(worker,w) for w in range(WORKERS)]
+            pending=set(futures)
+            try:
+                while pending:
+                    done,pending=concurrent.futures.wait(pending,timeout=30,return_when=concurrent.futures.FIRST_EXCEPTION)
+                    for future in done:future.result()
+                    if pending:
+                        sample=accounting(cid)
+                        report['periodic_memory'].append({'elapsed_seconds':time.monotonic()-begin,**sample})
+                        save();check_accounting(sample,256*MIB,4*MIB)
+                report['workers_result']=[future.result() for future in futures]
+            finally:
+                stop_event.set()
         report['elapsed_seconds']=time.monotonic()-begin
         report['operations']=sum(w['operations'] for w in report['workers_result'])
         expected_count=sum(w['rounds'] for w in report['workers_result'])

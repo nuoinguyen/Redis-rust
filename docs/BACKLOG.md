@@ -128,3 +128,5 @@ BB20 follow-up: real server ambiguous acknowledgement test across three sizes an
 ## BB21 increment
 
 Fail-closed invalid UTF-8 config, early pressure validation, mutually exclusive direct/file password sources, bounded regular-file secret reads, per-connection AUTH failure disconnect and telemetry. No TLS or distributed rate limiting; use trusted network. BB20 full CI passed including three TCP crash trials. Full-scale dataset, NVMe and long soak remain separate gates.
+
+BB21 follow-up: secret special-file/length regression and fail-closed oversized pressure sample; 30-minute mixed soak workflow with periodic memory samples, manual trigger. Soak not yet executed. No 20 GiB/NVMe evidence.
