@@ -64,3 +64,7 @@ Controlled disk-adapter subprocess tests kill a live staged transaction before c
 Manual `.github/workflows/soak.yml` runs the existing mixed workload for 1800 seconds with periodic cgroup accounting and final drained SIGKILL verification. Equivalent local command: `python3 tests/mixed_stress.py --image rustcache:ci --seconds 1800`. It is a scaled 256 MiB/4-worker soak, not a 20 GiB/NVMe test. Require complete=true and no OOM, timeout, admission or commit errors. Do not mark PASS until the actual run completes. Secret files and malformed settings must fail closed; authentication failure cap is per connection, not a network-wide throttle.
 
 Soak trigger: on develop only, modifying `.github/workflows/soak.yml` starts the standalone soak workflow. Manual dispatch may require the workflow on the default branch; do not merge master merely to trigger this gate. A push-triggered result applies only to its exact SHA.
+
+## BB22 full dataset evidence
+
+`python3 tests/dataset_stress.py --image rustcache:ci --dataset-mib 20480 --memory-mib 2048 --clients 4` now checks actual application memory reservation config as well as cgroup cap. Strict default peak tolerance remains 0; explicit up to 4 MiB option is a separately recorded policy. Capture acknowledged and verified counts, periodic memory samples, file allocation and optional cgroup I/O counters. No PASS until complete=true, all 20480 records verified, and exact SHA recorded. Dedicated volume preflight requires 100 GiB+256 MiB free. NVMe latency acceptance remains separate.

@@ -21,3 +21,5 @@ Run `python3 tests/storage_churn.py` after locked debug build. Two separate 16-r
 BB17 actual CI results: see acceptance-report.md. Identical overwrites kept allocated blocks unchanged in both fixtures; 1 MiB payload fixture allocated roughly twice as much as 1000 KiB fixture initially. Compaction did not reduce allocated blocks in these fixtures. Treat as evidence for further allocator investigation, not a universal threshold or guaranteed compaction benefit.
 
 BB19 `python3 tests/mixed_stress.py --image rustcache:ci --seconds 15` records operation count, duration, per-worker latency sum/max, memory/disk and telemetry before/after. Optional up to 600 seconds on isolated Docker host. No fixed latency threshold or NVMe/soak claim. SIGKILL after drained workload checks acknowledged recovery only.
+
+BB22 dataset experiment includes optional cgroup io.stat snapshots per write/read phase; compare only within same container lifetime and device, never across reset without accounting. These are block-layer counters, not physical flash writes. Actual reduction from direct encoding requires measured allocation/RSS/latency evidence; no reduction claimed from code alone.

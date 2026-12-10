@@ -46,23 +46,46 @@ def run(args):
     if not 1<=args.clients<=8:raise ValueError('clients must be 1–8')
     if not 0<=args.max_peak_overshoot_mib<=4:raise ValueError('peak tolerance must be 0–4 MiB')
     tolerance=args.max_peak_overshoot_mib*MIB
+    # Match the real application planning formula (BB18), not just cgroup cap.
+    connections=max(8,args.clients+2)
+    planned=64+connections+8+16+32*args.clients
+    if planned>memory:raise ValueError(f'need at least {planned} MiB for {args.clients} active reader slots; reduce clients or increase memory')
     cid=docker('run','-d','--memory',f'{memory}m','--memory-swap',f'{memory}m','--cpus','2',
         '--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges',
         '-p','127.0.0.1::6380','-e','RUSTCACHE_PASSWORD=test-only',
         '-e','RUSTCACHE_PAGE_CACHE_MB=8','-e','RUSTCACHE_HOT_CACHE_MB=16',
-        '-e','RUSTCACHE_MAX_CONNECTIONS=16','-e','RUSTCACHE_CONNECTION_BUDGET_MB=512',
-        '-e','RUSTCACHE_MAX_WORK=16','-e',f'RUSTCACHE_LOGICAL_QUOTA_MB={dataset+64}',
+        '-e',f'RUSTCACHE_MAX_CONNECTIONS={connections}','-e',f'RUSTCACHE_CONNECTION_BUDGET_MB={32*connections}',
+        '-e',f'RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB={32*args.clients}','-e',f'RUSTCACHE_MEMORY_BUDGET_MB={memory}',
+        '-e',f'RUSTCACHE_MAX_WORK={connections}','-e',f'RUSTCACHE_LOGICAL_QUOTA_MB={dataset+64}',
         '-e','RUSTCACHE_DISK_EVICTION=noeviction','-e','RUSTCACHE_GROUP_COMMIT_US=0',
         '-e','RUSTCACHE_CLEANUP_MS=60000',args.image)
     report={'scope':'dataset exceeds configured cgroup memory; not NVMe performance acceptance',
             'sha':os.getenv('GITHUB_SHA','local'),'dataset_mib':dataset,'memory_mib':memory,
-            'clients':args.clients,'complete':False,'peak_overshoot_tolerance_bytes':tolerance}
+            'clients':args.clients,'planned_memory_mib':planned,'complete':False,'peak_overshoot_tolerance_bytes':tolerance,
+            'acknowledged_records':0,'verified_records':0,'write_checkpoints':[]}
     def save():
         args.output.write_text(json.dumps(report,indent=2)+'\n')
     def connect(port):
         c=Client(port);c.s.settimeout(30)
         if c.cmd('AUTH','test-only')!=b'OK':c.close();raise RuntimeError('authentication failed')
         return c
+    def io_snapshot():
+        # Optional accounting; devices may represent virtual/layered storage.
+        # Never interpret these counters as NAND write amplification.
+        try:
+            raw=docker('exec',cid,'cat','/sys/fs/cgroup/io.stat')
+            return {parts[0]:{k:int(v) for k,v in (field.split('=',1) for field in parts[1:])}
+                    for parts in (line.split() for line in raw.splitlines()) if parts}
+        except (subprocess.CalledProcessError,ValueError,OSError):
+            return None
+    def read_info(c):
+        return dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
+    def verify_budget(c):
+        info=read_info(c)
+        assert int(info[b'planned_memory_mb'])==planned,info
+        assert int(info[b'memory_budget_mb'])==memory,info
+        assert int(info[b'request_slot_limit'])==args.clients,info
+        return info
     def stop():
         docker('stop','--time','30',cid)
         state=inspect(cid)['State']
@@ -81,16 +104,27 @@ def run(args):
             raise RuntimeError('insufficient isolated volume free space for database and recovery')
         report['initial']=accounting(cid);save()
         check_accounting(report['initial'],memory*MIB,tolerance)
+        report['io_before_write']=io_snapshot();save()
         start=time.monotonic()
         with connect(port) as c:
+            before=verify_budget(c)
             for i in range(dataset):
                 reply=c.cmd('SET',f'data:{i}',payload(i))
                 assert reply==b'OK',(i,reply)
-            info=dict(line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line)
+                report['acknowledged_records']=i+1
+                if (i+1)%256==0:
+                    sample=accounting(cid)
+                    report['write_checkpoints'].append({'records':i+1,'elapsed_seconds':time.monotonic()-start,'memory':sample})
+                    save();check_accounting(sample,memory*MIB,tolerance)
+            info=verify_budget(c)
+            for metric in (b'commit_errors',b'request_admission_rejections',b'response_timeouts'):
+                assert info[metric]==before[metric],(metric,before[metric],info[metric])
+            assert int(info[b'active_request_peak'])<=args.clients
             assert int(info[b'logical_bytes'])>dataset*MIB
             report['logical_bytes']=int(info[b'logical_bytes'])
             report['physical_file_bytes']=int(info[b'physical_file_bytes'])
         report['write_seconds']=time.monotonic()-start
+        report['io_after_write']=io_snapshot()
         report['disk_after_write']=disk_accounting(cid)
         report['disk_after_write']['file_length_to_logical_ratio']=report['disk_after_write']['file_length_bytes']/report['logical_bytes']
         report['disk_after_write']['allocated_to_logical_ratio']=report['disk_after_write']['allocated_file_bytes']/report['logical_bytes']
@@ -99,6 +133,8 @@ def run(args):
         check_accounting(report['before_restart'],memory*MIB,tolerance)
         stop()
         docker('start',cid);port=wait_ready(cid)
+        with connect(port) as c:verify_budget(c)
+        report['io_before_verify']=io_snapshot();save()
         start=time.monotonic()
         def verify(worker):
             checked=0
@@ -108,9 +144,11 @@ def run(args):
                     checked+=1
             return checked
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.clients) as pool:
-            report['verified_records']=sum(pool.map(verify,range(args.clients)))
+            for checked in pool.map(verify,range(args.clients)):
+                report['verified_records']+=checked;save()
         assert report['verified_records']==dataset
         report['verify_seconds']=time.monotonic()-start
+        report['io_after_verify']=io_snapshot()
         report['disk_after_restart']=disk_accounting(cid)
         report['after_restart']=accounting(cid);save()
         check_accounting(report['after_restart'],memory*MIB,tolerance)

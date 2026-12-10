@@ -73,3 +73,7 @@ The manual soak workflow runs 30 minutes with 256 MiB cgroup limit, four active 
 ## BB22 per-entry L1 limit
 
 RUSTCACHE_L1_MAX_ENTRY_KB (default 0) sets max weighted entry size, clamped to total L1 capacity. Weight is key + value + 128 estimated overhead. Zero retains prior policy. Example 256 limits entry weight to 256 KiB, not just payload. Oversized entries stay disk-backed and are not promoted on reads; replacing a cached key invalidates previous L1 value after commit. Not a hard RSS bound or dynamic resize. Direct redb reserved insertion avoids an intermediate full encoded buffer, but does not establish reduced disk allocation or flash writes.
+
+## BB22 dataset resource evidence
+
+Dataset stress configures max_connections=max(8,clients+2), page cache 8 MiB, L1 16 MiB, group disabled, active slots=clients and total planned reservation 64+max_connections+8+16+32*clients MiB. Rejects insufficient envelope before starting Docker; use fewer clients for small memory caps. CI 320/256 with four clients plans 224 MiB. Validates effective INFO budget, no increase in write errors/rejections/timeouts, records every 256 acknowledgements and optional cgroup io.stat before/after each phase. Block-device counters may be unavailable or virtualized; no flash amplification claim. 20 GiB/2 GiB still requires an isolated host with at least 100 GiB+256 MiB free volume space.
