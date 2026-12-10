@@ -9,3 +9,5 @@ See [ACCEPTANCE.md](ACCEPTANCE.md) for matrix and evidence. Use benches/redis_co
 BB11 actual baseline: see acceptance-report.md and CI 48499860835 artifact. Group 1 ms was slower than ungrouped disk/hybrid on this workload; retain opt-in. Investigate batch size and scheduler overhead using repeated trials before tuning defaults.
 
 BB13 compares an additional backlog-driven adaptive group configuration with fixed 1 ms collection. Telemetry deltas include preload and cleanup as before. Measure singleton fraction and average dispatch wait using counters; do not choose a production default from one shared-runner trial.
+
+BB14 dataset stress is a resource correctness gate, not a Redis comparison: 320 MiB payload/256 MiB cgroup, all records read after restart, JSON memory/events and timings. Optional 20 GiB/2 GiB run requires dedicated host and sufficient free storage.

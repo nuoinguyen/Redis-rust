@@ -88,3 +88,5 @@ Optional backlog-driven group collection, enqueue-relative fixed deadline, admit
 ## BB14 increment
 
 Transient zero-copy RESP argument slicing, generic borrowed multi-key contracts, compact copies at persistent/session/group ownership boundaries, ownership regression tests. BB13 CI 48502050770 completed success; adaptive group benchmark improved on the small CI workload. Large dataset stress, global memory accounting and NVMe acceptance remain open.
+
+BB14 follow-up: dataset > RAM CI gate and full-scale opt-in runner implemented. Scaled CI evidence pending; 20 GiB/2 GiB and NVMe latency acceptance remain separate open gates.
