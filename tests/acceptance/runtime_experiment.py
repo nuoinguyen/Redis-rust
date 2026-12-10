@@ -6,6 +6,7 @@ import argparse,hashlib,json,pathlib,posixpath,re,tarfile
 from v2_release_gate import image_security,require,equal
 from image_audit import verify_retained_archive,pinned_nondebug_inputs
 from runtime_sbom import build_sbom
+from cargo_build_inventory import FILES as BUILD_FILES,build_inventory
 BASELINE={'candidate_sha':'89752f59c3bf602fb11e54d528321cd54b531c2e',
           'image_id':'sha256:dfe052dfd00373bf196825932f3c6cbf02431d68bd82bcda3a340083366cbd80',
           'scan_sha256':'ae4b4d1e4f57e4899c31cfe539cb0d35e234b1091e6dc243799962844e539d08',
@@ -15,7 +16,7 @@ EXECUTABLE='usr/local/bin/rustcache'
 DEBUG_TARGETS=('busybox/busybox','busybox/cat','busybox/stat','busybox/df')
 SHELL_TARGETS=tuple(f'{directory}/{name}' for directory in ('bin','usr/bin','sbin','usr/sbin','busybox')
                     for name in ('sh','bash','dash','ash','ksh','zsh','busybox'))
-TARGETS=tuple(sorted(set((EXECUTABLE,)+DEBUG_TARGETS+SHELL_TARGETS)))
+TARGETS=tuple(sorted(set((EXECUTABLE,)+DEBUG_TARGETS+SHELL_TARGETS+BUILD_FILES)))
 SHELL_FREE='distroless-cc-debian13-nonroot'
 DEBUG='distroless-cc-debian13-debug-nonroot'
 def layer_inventory(layer,previous):
@@ -31,7 +32,11 @@ def layer_inventory(layer,previous):
             removed.update(t for t in TARGETS if t==target or t.startswith(target+'/'))
         elif name in TARGETS:
             require(name not in added,'duplicate target in layer')
-            if name in ('busybox/busybox','usr/local/bin/rustcache'):
+            if name in BUILD_FILES:
+                require(entry.isfile() and 0<entry.size<=16*1024*1024,'invalid Cargo evidence file')
+                with layer.extractfile(entry) as src:blob=src.read()
+                added[name]={'raw':blob}
+            elif name in ('busybox/busybox','usr/local/bin/rustcache'):
                 require(entry.isfile() and 0<entry.size<=64*1024*1024,'invalid runtime binary')
                 with layer.extractfile(entry) as src:blob=src.read()
                 require(blob.startswith(b'\x7fELF'),'runtime binary is not ELF')
@@ -48,7 +53,7 @@ def layer_inventory(layer,previous):
                 # Presence, including a symlink or hardlink, is sufficient
                 # to reject a known shell path in the non-debug variant.
                 added[name]={'present':True}
-        elif any(t.startswith(name+'/') for t in (EXECUTABLE,)+DEBUG_TARGETS):
+        elif any(t.startswith(name+'/') for t in (EXECUTABLE,)+DEBUG_TARGETS+BUILD_FILES):
             require(entry.isdir(),'unsupported runtime ancestor replacement')
     for name in removed:previous.pop(name,None)
     previous.update(added)
@@ -73,7 +78,12 @@ def components(archive,summary):
                 layer_inventory(layer,rows)
     shell_free=summary['runtime_base']==SHELL_FREE
     validate_components(rows,shell_free)
+    build=None
+    evidence={name:rows.pop(name)['raw'] for name in BUILD_FILES if name in rows}
+    if shell_free:
+        build=build_inventory(evidence,summary,rows[EXECUTABLE])
     return {'layer_digests_verified':len(layers),'components':rows,
+            'cargo_build_inventory':build,
             'known_shell_paths_absent':not any(k in rows for k in DEBUG_TARGETS+SHELL_TARGETS),
             'non_dpkg_component_review':'PENDING','scope':'static known-path inventory, not exhaustive executable inventory or vulnerability scan'}
 

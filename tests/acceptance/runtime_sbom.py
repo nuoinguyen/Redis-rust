@@ -66,6 +66,13 @@ def build_sbom(raw_bytes,summary,inventory):
            property_('scan-sha256',summary['scan_sha256']),property_('archive-sha256',sha256(summary['image_archive_sha256'])),
            property_('coverage','scanner OS packages and selected archive binaries only'),
            property_('compiled-rust-dependencies','NOT_VERIFIED'),property_('upstream-signature','PENDING')]
+    if inventory.get('cargo_build_inventory') is not None:
+        build=inventory['cargo_build_inventory']
+        require(build['binary_sha256']==inventory['components']['usr/local/bin/rustcache']['sha256'],'Cargo executable binding')
+        require(build['lock_sha256']==summary['lock_sha256'],'Cargo lock binding')
+        props.extend([property_('cargo-build-observation','BUILD_OBSERVED'),
+                      property_('cargo-build-package-count',build['unique_packages']),
+                      property_('cargo-build-evidence-sha256',hashlib.sha256(json.dumps(build,sort_keys=True,allow_nan=False).encode()).hexdigest())])
     for key,value in sorted(summary.get('pinned_base_images',{}).items()):
         props.append(property_('base-'+key,value))
     return {'bomFormat':'CycloneDX','specVersion':'1.6','version':1,

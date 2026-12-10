@@ -60,6 +60,27 @@ class ImageAuditTests(unittest.TestCase):
         for name in DEBUG_TARGETS+SHELL_TARGETS:
             with self.assertRaises(ValueError):validate_components(dict(clean,**{name:{'present':True}}),True)
         with self.assertRaises(ValueError):validate_components(clean,False)
+    def test_cargo_build_inventory_binding(self):
+        from cargo_build_inventory import PREFIX,build_inventory
+        server={'id':'path+file:///src/crates/rustcache-server#0.1.8','name':'rustcache-server','version':'0.1.8','source':None}
+        dep={'id':'registry+https://example.invalid#dep@1.0.0','name':'dep','version':'1.0.0','source':'registry+https://example.invalid'}
+        def artifact(pkg,name,kind,features,exe=None):
+            return {'reason':'compiler-artifact','package_id':pkg['id'],'target':{'name':name,'kind':kind},
+                    'features':features,'executable':exe}
+        messages=[artifact(dep,'dep',['lib'],[]),artifact(server,'rustcache',['bin'],['experimental-v2'],'/src/target/release/rustcache'),
+                  {'reason':'build-finished','success':True}]
+        lock='a'*64;binary='b'*64
+        raw={PREFIX+'cargo-build.jsonl':b'\n'.join(json.dumps(m).encode() for m in messages),
+             PREFIX+'cargo-metadata.json':json.dumps({'version':1,'packages':[server,dep]}).encode(),
+             PREFIX+'sha256sums':f'{lock}  Cargo.lock\n{binary}  target/release/rustcache\n'.encode(),
+             PREFIX+'rustc.txt':b'rustc 1.85.0\nhost: x86_64-unknown-linux-gnu\n'}
+        summary={'lock_sha256':lock};exe={'sha256':binary}
+        result=build_inventory(raw,summary,exe)
+        self.assertEqual(result['unique_packages'],2)
+        self.assertEqual(result['post_link_dependency_census'],'NOT_VERIFIED')
+        with self.assertRaises(ValueError):build_inventory(raw,summary,{'sha256':'c'*64})
+        with self.assertRaises(ValueError):build_inventory(dict(raw,**{PREFIX+'cargo-build.jsonl':raw[PREFIX+'cargo-build.jsonl'].splitlines()[0]}),summary,exe)
+        with self.assertRaises(ValueError):build_inventory(dict(raw,**{PREFIX+'cargo-build.jsonl':raw[PREFIX+'cargo-build.jsonl']+b'\n'+json.dumps(messages[0]).encode()}),summary,exe)
     def test_scoped_runtime_sbom(self):
         from runtime_sbom import build_sbom,package_components
         pkg={'ID':'libfoo@1:2.0-1','Name':'libfoo','Arch':'amd64',
