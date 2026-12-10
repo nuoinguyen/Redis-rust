@@ -1,7 +1,9 @@
 use anyhow::{anyhow, bail, Result};
 use moka::sync::Cache;
+use bytes::Bytes;
+use crate::frequency::Frequency;
 use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
-use std::{collections::{BTreeMap, hash_map::RandomState}, hash::{Hash, Hasher}, sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{BTreeMap, BinaryHeap, hash_map::RandomState}, hash::{Hash, Hasher}, sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{SystemTime, UNIX_EPOCH}};
 
 const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_v1");
 const EXPIRY: TableDefinition<&[u8], u8> = TableDefinition::new("expiry_v1");
@@ -10,14 +12,15 @@ const SHARDS: usize = 64;
 const USED: &str = "logical_bytes";
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 #[derive(Clone, Debug)]
-pub struct Entry { pub value: Vec<u8>, pub expires_ms: Option<u64> }
+pub struct Entry { pub value: Bytes, pub expires_ms: Option<u64> }
 impl Entry {
     fn encode(&self) -> Vec<u8> {
-        let mut out = self.expires_ms.unwrap_or(0).to_be_bytes().to_vec();
+        let mut out=Vec::with_capacity(8+self.value.len());
+        out.extend_from_slice(&self.expires_ms.unwrap_or(0).to_be_bytes());
         out.extend_from_slice(&self.value); out
     }
     fn decode(bytes: &[u8]) -> Result<Self> {
-        Ok(Self { expires_ms: Self::expiry(bytes)?, value: bytes[8..].to_vec() })
+        Ok(Self { expires_ms: Self::expiry(bytes)?, value: Bytes::copy_from_slice(&bytes[8..]) })
     }
     fn expiry(bytes: &[u8]) -> Result<Option<u64>> {
         if bytes.len() < 8 { bail!("invalid stored entry"); }
@@ -40,6 +43,7 @@ pub struct Store {
     path: std::path::PathBuf,
     physical_high_water: u64,
     eviction: bool,
+    pub(crate) frequency: Option<Frequency>,
     metrics: Metrics,
     uncertain: AtomicBool,
     writer_gate: Mutex<()>,
@@ -69,11 +73,15 @@ impl Store {
         txn.commit()?;
         let cache = (hot_cache > 0).then(|| Cache::builder().max_capacity(hot_cache)
             .weigher(|k: &Vec<u8>, v: &Arc<Entry>| (k.len().saturating_add(v.value.len()).saturating_add(128)).min(u32::MAX as usize) as u32).build());
-        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), pressure: crate::pressure::Pressure::default() })
+        Ok(Self { db, cache, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), physical_high_water, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), pressure: crate::pressure::Pressure::default() })
     }
-    fn shard(&self, key: &[u8]) -> usize {
+    fn key_hash(&self,key:&[u8])->u64 {
         use std::hash::BuildHasher;
-        let mut h=self.hasher.build_hasher(); key.hash(&mut h); h.finish() as usize % SHARDS
+        let mut h=self.hasher.build_hasher(); key.hash(&mut h); h.finish()
+    }
+    fn shard(&self,key:&[u8])->usize {self.key_hash(key) as usize % SHARDS}
+    fn record_access(&self,key:&[u8]) {
+        if let Some(f)=&self.frequency {f.record(self.key_hash(key));}
     }
     fn lock_keys<'a>(&'a self, keys: impl IntoIterator<Item=&'a [u8]>) -> Result<Vec<MutexGuard<'a, ()>>> {
         // 64 shards fit in one bitset: dedup and acquire in increasing order
@@ -109,6 +117,7 @@ impl Store {
     }
     fn read(&self,key:&[u8]) -> Result<Option<Arc<Entry>>> {
         self.ensure_healthy()?;
+        self.record_access(key);
         if let Some(e)=self.cache.as_ref().and_then(|c| c.get(key)) { self.metrics.hits.fetch_add(1,Ordering::Relaxed); return Ok(Some(e)); }
         self.metrics.misses.fetch_add(1,Ordering::Relaxed);
         let tx=self.db.begin_read()?; let t=tx.open_table(TABLE)?;
@@ -161,13 +170,38 @@ impl Store {
         }
         if total<=self.quota || total<=before { return Ok(0); }
         let mut victims=0usize;
-        for row in table.iter()?.take(4096) {
-            let (key,value)=row?;
-            if changes.contains_key(key.value()) { continue; }
-            total=total.checked_sub((key.value().len()+value.value().len()) as u64).ok_or_else(||anyhow!("quota underflow"))?;
-            changes.insert(key.value().to_vec(),None);
-            victims+=1;
-            if total<=self.quota || victims>=256 { break; }
+        if let Some(frequency)=&self.frequency {
+            // Keep the best 256 eviction candidates in a bounded max heap.
+            // Scan at most 4096 storage-order rows; this is approximate LFU,
+            // not a uniform sample or an exact global ranking.
+            let now=now_ms();
+            let mut heap:BinaryHeap<(u16,Vec<u8>,u64)>=BinaryHeap::new();
+            for row in table.iter()?.take(4096) {
+                let (key,value)=row?;
+                if changes.contains_key(key.value()) {continue;}
+                let expiry=Entry::expiry(value.value())?;
+                let score=if expiry.is_some_and(|ts|ts<=now) {0} else {1+u16::from(frequency.estimate(self.key_hash(key.value())))};
+                let size=(key.value().len()+value.value().len()) as u64;
+                if heap.len()<256 {
+                    heap.push((score,key.value().to_vec(),size));
+                } else if heap.peek().is_some_and(|worst| score<worst.0 || (score==worst.0 && key.value()<worst.1.as_slice())) {
+                    heap.pop();heap.push((score,key.value().to_vec(),size));
+                }
+            }
+            for (_,key,size) in heap.into_sorted_vec() {
+                total=total.checked_sub(size).ok_or_else(||anyhow!("quota underflow"))?;
+                changes.insert(key,None);victims+=1;
+                if total<=self.quota {break;}
+            }
+        } else {
+            for row in table.iter()?.take(4096) {
+                let (key,value)=row?;
+                if changes.contains_key(key.value()) { continue; }
+                total=total.checked_sub((key.value().len()+value.value().len()) as u64).ok_or_else(||anyhow!("quota underflow"))?;
+                changes.insert(key.value().to_vec(),None);
+                victims+=1;
+                if total<=self.quota || victims>=256 { break; }
+            }
         }
         if total>self.quota {
             self.metrics.rejected.fetch_add(1,Ordering::Relaxed);
@@ -221,7 +255,7 @@ impl Store {
             Change::Put(entry,result) => { self.commit_changes(BTreeMap::from([(key.to_vec(),Some(entry))]))?; Ok(result) }
         }
     }
-    pub fn mget(&self, keys:&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+    pub fn mget(&self, keys:&[Vec<u8>]) -> Result<Vec<Option<Bytes>>> {
         let _guards=self.lock_keys(keys.iter().map(Vec::as_slice))?;
         let now=now_ms(); let mut result=Vec::with_capacity(keys.len()); let mut size=0usize;
         for k in keys {
@@ -231,9 +265,12 @@ impl Store {
         }
         Ok(result)
     }
-    pub fn mset(&self, pairs:&[(Vec<u8>,Vec<u8>)]) -> Result<()> {
-        let _guards=self.lock_for_mutation(pairs.iter().map(|(k,_)|k.as_slice()))?;
-        let changes=pairs.iter().map(|(k,v)|(k.clone(),Some(Entry{value:v.clone(),expires_ms:None}))).collect();
+    pub fn mset(&self, pairs:&[Vec<u8>]) -> Result<()> {
+        if pairs.is_empty() || pairs.len()%2!=0 {bail!("invalid key/value pairs");}
+        let _guards=self.lock_for_mutation(pairs.chunks_exact(2).map(|p|p[0].as_slice()))?;
+        // Borrow parsed arguments until building the one transaction-owned map.
+        // Duplicate keys retain the last value.
+        let changes=pairs.chunks_exact(2).map(|p|(p[0].clone(),Some(Entry{value:Bytes::copy_from_slice(&p[1]),expires_ms:None}))).collect();
         self.commit_changes(changes)
     }
     pub fn count_keys(&self, keys:&[Vec<u8>], delete:bool) -> Result<i64> {
@@ -258,6 +295,7 @@ impl Store {
     // recheck under key locks so concurrent SET/PERSIST cannot be deleted.
     pub fn cleanup_expired(&self, limit:usize) -> Result<usize> {
         self.ensure_healthy()?;
+        if let Some(f)=&self.frequency {f.age_if_due();}
         let now=now_ms();
         let keys={let tx=self.db.begin_read()?; let t=tx.open_table(EXPIRY)?; let mut keys=Vec::new();
             for row in t.iter()?.take(limit) { let (k,_)=row?; let raw=k.value(); if raw.len()<8 {bail!("invalid TTL index");}
@@ -309,6 +347,7 @@ impl Store {
             ("memory_pressure_valid","gauge",""),("memory_pressure_blocked","gauge",""),
             ("memory_sample_bytes","gauge",""),("memory_high_bytes","gauge",""),("memory_low_bytes","gauge",""),
             ("memory_pressure_rejections","counter","_total"),("memory_sample_errors","counter","_total"),
+            ("lfu_tracking_bytes","gauge",""),
         ] {
             let prefix=format!("{key}:");
             if let Some(value)=info.lines().find_map(|line| line.strip_prefix(&prefix)) {
@@ -326,6 +365,7 @@ impl Store {
         let mut output=format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\nphysical_file_bytes:{physical}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed));
         output.push_str(&format!("storage_commit_uncertain:{}\r\n",self.uncertain.load(Ordering::Acquire) as u8));
         output.push_str(&self.pressure.info());
+        output.push_str(&format!("lfu_tracking_bytes:{}\r\n",self.frequency.as_ref().map_or(0,Frequency::tracking_bytes)));
         Ok(output.into_bytes())
     }
 }
@@ -393,14 +433,14 @@ mod integrity_tests {
         let name=path.to_str().ok_or_else(||anyhow!("invalid temporary path"))?;
         let result=(||->Result<()> {
             let store=Store::open(name,8*1024*1024,0,1024*1024,0,false)?;
-            store.apply(b"key",|_,_|Ok(Change::Put(Entry{value:b"value".to_vec(),expires_ms:None},())))?;
+            store.apply(b"key",|_,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"value"),expires_ms:None},())))?;
             assert_eq!(verify_schema(&store.db)?.logical_bytes,16);
             let tx=store.db.begin_write()?;
             {let mut index=tx.open_table(EXPIRY)?; let key=expiry_key(1,b"key"); index.insert(key.as_slice(),0u8)?;}
             tx.commit()?;
             assert!(verify_schema(&store.db).is_err());
             assert_eq!(store.cleanup_expired(8)?,0);
-            assert_eq!(store.inspect(b"key",|e,_|Ok(e.map(|x|x.value.clone())))?,Some(b"value".to_vec()));
+            assert_eq!(store.inspect(b"key",|e,_|Ok(e.map(|x|x.value.clone())))?,Some(Bytes::from_static(b"value")));
             assert_eq!(verify_schema(&store.db)?.ttl_entries,0);
             let tx=store.db.begin_write()?;
             {let mut meta=tx.open_table(META)?;meta.insert(USED,0)?;}

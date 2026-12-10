@@ -93,3 +93,7 @@ Store::inspect is a pure read under one shard, returning only live entries. GET/
 ## v0.1.5 contract delta
 
 pressure.rs samples an operator-configured memory.current-like file, keeps atomic hysteresis state and exports counters through INFO/Prometheus. Store refuses storage reads/mutations after an uncertain commit error. DEL/EXISTS use disk metadata snapshot without value copies or L1 promotion. Ordered shard acquisition uses a 64-bit mask. RESP encoding computes wire size and appends into one buffer; incomplete frames have an absolute receive deadline.
+
+## v0.1.6 contract delta
+
+Entry.value is immutable Bytes (on-disk format unchanged). SharedBulk owns a reference-counted payload so GET/MGET release shard locks without a per-reply payload clone; final wire encode copies bytes. MSET takes alternating parsed key/value buffers by reference. frequency.rs implements fixed-size approximate LFU with periodic aging; optional eviction preserves transaction and lock invariants. Candidate scan remains bounded and storage-order biased.

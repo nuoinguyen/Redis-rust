@@ -3,6 +3,7 @@ mod protocol;
 mod storage;
 mod metrics;
 mod pressure;
+mod frequency;
 
 use anyhow::{bail, Context, Result};
 use bytes::BytesMut;
@@ -102,8 +103,9 @@ async fn main() -> Result<()> {
     let quota_mb:u64=setting("RUSTCACHE_LOGICAL_QUOTA_MB","102400")?;
     let physical_mb:u64=setting("RUSTCACHE_PHYSICAL_HIGH_WATER_MB","0")?;
     if physical_mb>u64::MAX/(1024*1024) {bail!("invalid physical high-water mark");}
-    let eviction=match env::var("RUSTCACHE_DISK_EVICTION").unwrap_or_else(|_| "noeviction".into()).as_str() {
-        "noeviction"=>false, "allkeys-storage-order"=>true, _=>bail!("invalid disk eviction policy")
+    let (eviction,lfu)=match env::var("RUSTCACHE_DISK_EVICTION").unwrap_or_else(|_| "noeviction".into()).as_str() {
+        "noeviction"=>(false,false), "allkeys-storage-order"=>(true,false),
+        "allkeys-lfu-approx"=>(true,true), _=>bail!("invalid disk eviction policy")
     };
     let metrics_addr=env::var("RUSTCACHE_METRICS_ADDR").ok().filter(|s|!s.is_empty())
         .map(|s| s.parse::<std::net::SocketAddr>()).transpose()?;
@@ -131,6 +133,7 @@ async fn main() -> Result<()> {
     let high=high_mb.checked_mul(1024*1024).context("invalid memory high threshold")?;
     let low=low_mb.checked_mul(1024*1024).context("invalid memory low threshold")?;
     let mut storage=storage::Store::open(&path,page*1024*1024,hot*1024*1024,quota_mb*1024*1024,physical_mb*1024*1024,eviction).context("open storage")?;
+    if lfu {storage.frequency=Some(frequency::Frequency::new());}
     storage.pressure=pressure::Pressure::new(source,high,low)?;
     storage.pressure.sample().context("initial memory sample")?;
     let store=Arc::new(storage);

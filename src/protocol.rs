@@ -1,4 +1,4 @@
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use std::io::Write;
 
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -7,9 +7,10 @@ const MAX_LINE: usize = 32;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
-    Simple(String), Error(String), Integer(i64), Bulk(Option<Vec<u8>>), Array(Vec<Reply>),
+    Simple(String), Error(String), Integer(i64), Bulk(Option<Vec<u8>>), SharedBulk(Bytes), Array(Vec<Reply>),
 }
 impl Reply {
+    pub fn shared_bulk(value:Option<Bytes>)->Self {match value {Some(v)=>Self::SharedBulk(v),None=>Self::Bulk(None)}}
     pub fn encode(self) -> Vec<u8> {
         let mut out=Vec::with_capacity(self.encoded_len());
         self.append(&mut out);
@@ -24,6 +25,7 @@ impl Reply {
             Self::Integer(n)=>n.to_string().len()+3,
             Self::Bulk(None)=>5,
             Self::Bulk(Some(v))=>Self::digits(v.len())+v.len()+5,
+            Self::SharedBulk(v)=>Self::digits(v.len())+v.len()+5,
             Self::Array(items)=>Self::digits(items.len())+3+items.iter().map(Self::encoded_len).sum::<usize>(),
         }
     }
@@ -34,6 +36,10 @@ impl Reply {
             Self::Integer(n)=>{write!(out,":{n}\r\n").expect("Vec write cannot fail");},
             Self::Array(items)=>{write!(out,"*{}\r\n",items.len()).expect("Vec write cannot fail");for item in items {item.append(out);}},
             Self::Bulk(None)=>out.extend(b"$-1\r\n"),
+            Self::SharedBulk(v)=>{
+                write!(out,"${}\r\n",v.len()).expect("Vec write cannot fail");
+                out.extend_from_slice(&v);out.extend(b"\r\n");
+            }
             Self::Bulk(Some(v))=>{
                 write!(out,"${}\r\n",v.len()).expect("Vec write cannot fail");
                 out.extend_from_slice(&v);out.extend(b"\r\n");
@@ -59,18 +65,18 @@ fn number(buf: &[u8], at: usize, prefix: u8) -> Result<Option<(usize, usize)>, &
 pub fn decode(buf: &mut BytesMut) -> Result<Option<Vec<Vec<u8>>>, &'static str> {
     let Some((count, mut at)) = number(buf, 0, b'*')? else { return Ok(None); };
     if count == 0 || count > MAX_ARGS { return Err("invalid argument count"); }
-    let mut ranges = Vec::with_capacity(count);
-    for _ in 0..count {
+    let mut ranges=[(0usize,0usize);MAX_ARGS];
+    for range in ranges.iter_mut().take(count) {
         let Some((len, start)) = number(buf, at, b'$')? else { return Ok(None); };
         let end = start.checked_add(len).ok_or("length overflow")?;
         at = end.checked_add(2).ok_or("length overflow")?;
         if at > MAX_FRAME { return Err("request too large"); }
         if at > buf.len() { return Ok(None); }
         if &buf[end..at] != b"\r\n" { return Err("invalid bulk terminator"); }
-        ranges.push(start..end);
+        *range=(start,end);
     }
-    if ranges[0].len() > 64 { return Err("command name too long"); }
-    let args = ranges.into_iter().map(|r| buf[r].to_vec()).collect();
+    if ranges[0].1-ranges[0].0 > 64 { return Err("command name too long"); }
+    let args = ranges[..count].iter().map(|&(start,end)| buf[start..end].to_vec()).collect();
     buf.advance(at);
     Ok(Some(args))
 }
@@ -91,6 +97,11 @@ mod tests {
             Reply::Array(vec![Reply::Simple("OK".into()),Reply::Error("bad\r\nline".into())])]);
         let expected=b"*4\r\n:-9223372036854775808\r\n$3\r\na\0b\r\n$-1\r\n*2\r\n+OK\r\n-bad  line\r\n";
         assert_eq!(reply.encoded_len(),expected.len());assert_eq!(reply.encode(),expected);
+    }
+    #[test] fn shared_bulk_preserves_wire_format() {
+        let bytes=Bytes::from_static(b"a\0b");
+        assert_eq!(Reply::shared_bulk(Some(bytes)).encode(),b"$3\r\na\0b\r\n");
+        assert_eq!(Reply::shared_bulk(None).encode(),b"$-1\r\n");
     }
     #[test] fn malformed_and_oversize() {
         for input in [b"*1\r\n$999999999999\r\n".as_slice(), b"*1\r\n$1\r\nxZZ", b"*-1\r\n"] {

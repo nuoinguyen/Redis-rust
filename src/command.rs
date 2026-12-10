@@ -1,5 +1,6 @@
 use crate::{protocol::Reply, storage::{Change, Entry, Store}};
 use anyhow::{anyhow, bail, Result};
+use bytes::Bytes;
 const MAX_KEY: usize = 4096;
 const MAX_VALUE: usize = 4 * 1024 * 1024;
 fn err(s: &str) -> Reply { Reply::Error(format!("ERR {s}")) }
@@ -65,17 +66,15 @@ fn execute_inner(store: &Store, args: &[Vec<u8>]) -> Result<Reply> {
             if argc < 2 { bail!("wrong number of arguments"); }
             let keys=&args[1..];
             if keys.iter().any(|k|k.len()>MAX_KEY) { bail!("key too large"); }
-            return if cmd==b"MGET" { Ok(Reply::Array(store.mget(keys)?.into_iter().map(Reply::Bulk).collect())) }
+            return if cmd==b"MGET" { Ok(Reply::Array(store.mget(keys)?.into_iter().map(Reply::shared_bulk).collect())) }
             else { Ok(Reply::Integer(store.count_keys(keys,cmd==b"DEL")?)) };
         }
         b"MSET" => {
             if argc<3 || argc%2==0 { bail!("wrong number of arguments"); }
-            let mut pairs=Vec::new();
             for pair in args[1..].chunks_exact(2) {
                 if pair[0].len()>MAX_KEY || pair[1].len()>MAX_VALUE {bail!("key or value too large");}
-                pairs.push((pair[0].clone(),pair[1].clone()));
             }
-            store.mset(&pairs)?; return Ok(ok());
+            store.mset(&args[1..])?; return Ok(ok());
         }
         b"GET" | b"SET" | b"SETNX" | b"SETEX" | b"PSETEX" | b"TYPE" | b"TTL" | b"PTTL" | b"PERSIST" | b"EXPIRE" | b"PEXPIRE" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {},
         _ => return Ok(err("unsupported command")),
@@ -88,7 +87,7 @@ fn execute_inner(store: &Store, args: &[Vec<u8>]) -> Result<Reply> {
         arity(2)?;
         return store.inspect(key, |old,now| {
             Ok(match cmd.as_slice() {
-                b"GET" => Reply::Bulk(old.map(|e|e.value.clone())),
+                b"GET" => Reply::shared_bulk(old.map(|e|e.value.clone())),
                 b"TYPE" => Reply::Simple(if old.is_some() {"string"} else {"none"}.into()),
                 _ => {
                     let n=match old {
@@ -114,7 +113,7 @@ fn execute_inner(store: &Store, args: &[Vec<u8>]) -> Result<Reply> {
                 let delta = if cmd==b"INCR" || cmd==b"DECR" { arity(2)?; 1 } else { arity(3)?; integer(&args[2])? };
                 let current = old.map(|e| integer(&e.value)).transpose()?.unwrap_or(0);
                 let n = if cmd==b"DECR" || cmd==b"DECRBY" { current.checked_sub(delta) } else { current.checked_add(delta) }.ok_or_else(|| anyhow!("increment or decrement would overflow"))?;
-                Ok(Change::Put(Entry{value:n.to_string().into_bytes(),expires_ms:old.and_then(|e|e.expires_ms)},int(n)))
+                Ok(Change::Put(Entry{value:Bytes::from(n.to_string()),expires_ms:old.and_then(|e|e.expires_ms)},int(n)))
             }
             b"SET" | b"SETNX" | b"SETEX" | b"PSETEX" => {
                 let (value, mut nx, mut xx, mut expiration, mut keepttl) = match cmd.as_slice() {
@@ -138,7 +137,7 @@ fn execute_inner(store: &Store, args: &[Vec<u8>]) -> Result<Reply> {
                 }
                 if (nx && old.is_some()) || (xx && old.is_none()) {return keep(if cmd==b"SETNX" {int(0)} else {Reply::Bulk(None)});}
                 if keepttl { expiration=old.and_then(|e|e.expires_ms); }
-                Ok(Change::Put(Entry{value:value.clone(),expires_ms:expiration},if cmd==b"SETNX" {int(1)} else {ok()}))
+                Ok(Change::Put(Entry{value:Bytes::copy_from_slice(value),expires_ms:expiration},if cmd==b"SETNX" {int(1)} else {ok()}))
             }
             _ => unreachable!(),
         }

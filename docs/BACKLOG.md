@@ -50,3 +50,7 @@ BB05 follow-up: Docker 2 GiB cgroup test profile, differential CI integration, a
 ## v0.1.5 increment
 
 B1: optional sampled pressure admission with hysteresis, absolute frame deadline and diagnostics; real cgroup stress pending. B2: single-buffer RESP response encoder, bitset shard acquisition and metadata-only DEL/EXISTS; measured throughput pending. C2: fail-closed uncertain commit handling and regression tests; real disk-full fault injection remains pending. No new data types or cluster scope.
+
+## v0.1.6 increment
+
+B2/B3: shared immutable payloads, stack parser ranges, borrowed MSET, optional fixed-memory approximate LFU policy and rollback regression. Remaining: measured single-writer contention and eviction quality, real ENOSPC/cgroup test, fair NVMe benchmark, unified acceptance. No storage sharding without cross-key atomicity design and evidence.

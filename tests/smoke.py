@@ -252,11 +252,29 @@ def pressure_and_frame_test(root):
     finally:p.kill();p.wait()
     print('memory pressure and frame deadline: PASS')
 
+def lfu_test(path):
+    p,port=start(path,'hybrid',1,{'RUSTCACHE_DISK_EVICTION':'allkeys-lfu-approx'})
+    try:
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            # The hot key sorts first, so storage-order eviction would remove it.
+            assert c.cmd('MSET','a-hot',b'h'*350000,'z-cold',b'c'*350000)==b'OK'
+            for _ in range(40):assert c.cmd('GET','a-hot')==b'h'*350000
+            assert c.cmd('SET','new',b'n'*500000)==b'OK'
+            assert c.cmd('MGET','a-hot','z-cold')==[b'h'*350000,None]
+            assert c.cmd('GET','new')==b'n'*500000
+            assert b'lfu_tracking_bytes:16384' in c.cmd('INFO')
+            assert c.cmd('SET','too-big',b'x'*1200000)[0]=='error'
+            assert c.cmd('MGET','a-hot','new')==[b'h'*350000,b'n'*500000]
+    finally:p.kill();p.wait()
+    print('bounded approximate LFU: PASS')
+
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as temp:
         for mode in ('disk','hybrid'):run(pathlib.Path(temp)/f'{mode}.redb',mode)
         quota_test(pathlib.Path(temp)/'quota.redb')
         eviction_test(pathlib.Path(temp)/'eviction.redb')
+        lfu_test(pathlib.Path(temp)/'lfu.redb')
         metrics_test(pathlib.Path(temp)/'metrics.redb')
         maintenance_test(pathlib.Path(temp)/'maintenance.redb')
         concurrent_snapshot_test(pathlib.Path(temp)/'snapshot.redb')
