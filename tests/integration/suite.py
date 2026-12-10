@@ -203,6 +203,8 @@ def metadata_and_batch_read_test(path):
             assert c.cmd('MGET','a','a','b')[0]=='error'
             assert c.cmd('PING')==b'PONG'
             assert c.cmd('GET','b')==b'y'*65536
+            assert c.cmd('GET','expired') is None
+            assert c.cmd('MGET','expired','missing','expired','missing')==[None]*4
             assert c.cmd('MSET','b','new','empty','replaced')==b'OK'
             assert c.cmd('MGET','b','empty','missing','b')==[b'new',b'replaced',None,b'new']
     finally:p.kill();p.wait()

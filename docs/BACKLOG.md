@@ -150,3 +150,5 @@ BB23 follow-up: allocation boundary probes added to existing storage churn CI, e
 Metadata-only TYPE/TTL/PTTL (no cold payload allocation or promotion), bounded MGET using one disk read snapshot for misses and pre-copy response budget. Separate metadata and batch counters. BB23 read-fill matrix passed on 69588f3; default remains write-allocate. Latest boundary probes and soak require verified evidence. Full-scale and hardware gates remain open.
 
 BB24 follow-up: backend boundary unit test added for exact expiry, metadata, zero-length values and duplicate response budget. BB23 final CI 48511971764 passed; allocation discontinuity confirmed near 1 MiB and varies with key length. Keep format unchanged. Full-scale soak/NVMe gates still require actual evidence.
+
+BB24 final read-path increment: deduplicate cold MGET payload allocations within one snapshot, charge every wire occurrence, and filter expired cold GET before decoding. Existing mutation cleanup semantics retained. Baseline 8afdd19 CI passed; BB21 soak passed 1,592,730 operations and 77/77 recovered records. Latest commit still requires CI and final-SHA soak; full-scale/NVMe remain open.

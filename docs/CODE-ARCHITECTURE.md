@@ -165,3 +165,5 @@ RUSTCACHE_L1_WRITE_POLICY defaults to write-allocate. read-fill suppresses alloc
 ## BB24 read path
 
 Engine::inspect_meta and Backend::read_meta expose metadata without copying cold payload. TYPE/TTL/PTTL use the key shard and a single timestamp; metadata access uses separate counters and records live LFU access, not cold L1 promotion. MGET locks all affected shards, resolves L1 entries, and fetches misses in one redb read snapshot. A cumulative 8 MiB payload budget is charged per wire occurrence before decoding disk values; duplicate keys retain order and count toward budget. No response semantics or schema change. Read snapshot releases before publishing L1; no borrowed redb memory escapes.
+
+BB24 final: Disk::read_live filters expiry before decoding cold GET; Store::apply still reads physical expired rows to maintain cleanup. Disk::read_live_many memoizes borrowed key indices within the read snapshot and shares immutable Bytes for duplicate cold keys, including memoized absence; every response occurrence still consumes budget. No persistent format change or cross-request cache added.

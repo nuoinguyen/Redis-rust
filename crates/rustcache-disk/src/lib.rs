@@ -254,6 +254,14 @@ impl Backend for Disk {
     type Tx=DiskTransaction;
     fn begin(&self)->Result<Self::Tx>{Ok(DiskTransaction{tx:self.db.begin_write()?,failed:Cell::new(false)})}
     fn read(&self,key:&[u8])->Result<Option<Entry>>{read_entry(&self.db,key)}
+    fn read_live(&self,key:&[u8],now:u64)->Result<Option<Entry>>{
+        let tx=self.db.begin_read()?;
+        let table=tx.open_table(TABLE)?;
+        let Some(raw)=table.get(key)? else{return Ok(None);};
+        let bytes=raw.value();
+        if !metadata(key,bytes)?.live(now){return Ok(None);}
+        Ok(Some(Entry::decode(bytes)?))
+    }
     fn read_meta(&self,key:&[u8])->Result<Option<EntryMeta>>{
         let tx=self.db.begin_read()?;
         let table=tx.open_table(TABLE)?;
@@ -264,8 +272,19 @@ impl Backend for Disk {
         let tx=self.db.begin_read()?;
         let table=tx.open_table(TABLE)?;
         let mut remaining=max_bytes;
-        let mut entries=Vec::with_capacity(keys.len());
+        let mut entries:Vec<Option<Entry>>=Vec::with_capacity(keys.len());
+        // Keep only borrowed keys and result indices. Repeated cold keys
+        // share decoded Bytes, including cached absence within this snapshot.
+        let mut seen:BTreeMap<&[u8],usize>=BTreeMap::new();
         for &key in keys{
+            if let Some(&i)=seen.get(key){
+                let entry=entries[i].clone();
+                if let Some(e)=&entry{
+                    remaining=remaining.checked_sub(e.value.len()).ok_or_else(||anyhow!("response too large"))?;
+                }
+                entries.push(entry);
+                continue;
+            }
             let entry=if let Some(raw)=table.get(key)?{
                 let bytes=raw.value();
                 if metadata(key,bytes)?.live(now){
@@ -273,6 +292,7 @@ impl Backend for Disk {
                     Some(Entry::decode(bytes)?)
                 }else{None}
             }else{None};
+            seen.insert(key,entries.len());
             entries.push(entry);
         }
         Ok(entries)
@@ -362,6 +382,11 @@ mod tests {
             assert_eq!(tx.stage(4*1024*1024,&changes)?,Stage::Applied);tx.commit()?;
             assert_eq!(db.read_meta(b"live")?,Some(EntryMeta{expires_ms:Some(200),logical_bytes:1024*1024+12}));
             assert_eq!(db.read_meta(b"missing")?,None);
+            assert!(db.read_live(b"expired",100)?.is_none());
+            assert!(db.read_live(b"missing",100)?.is_none());
+            assert!(db.read_live(b"empty",100)?.unwrap().value.is_empty());
+            assert_eq!(db.read_live(b"live",100)?.unwrap().value.as_ref(),large.as_slice());
+            assert!(db.read_live(b"live",200)?.is_none());
             // Exact expiry boundary and empty values cost no response bytes.
             let keys:[&[u8];3]=[b"expired",b"missing",b"empty"];
             let entries=db.read_live_many(&keys,100,0)?;
@@ -373,6 +398,9 @@ mod tests {
             assert_eq!(entries[0].as_ref().unwrap().value.as_ref(),large.as_slice());
             assert!(entries[1].as_ref().unwrap().value.is_empty());
             assert_eq!(entries[2].as_ref().unwrap().value.as_ref(),large.as_slice());
+            assert_eq!(entries[0].as_ref().unwrap().value.as_ptr(),entries[2].as_ref().unwrap().value.as_ptr());
+            let missing:[&[u8];4]=[b"expired",b"missing",b"expired",b"missing"];
+            assert!(db.read_live_many(&missing,100,0)?.iter().all(Option::is_none));
             assert!(db.read_live_many(&[b"live"],200,0)?[0].is_none());
             // Reads never mutate the persistent expiry index or quota.
             assert_eq!(db.verify()?,Integrity{entries:3,ttl_entries:2,logical_bytes:2*1024*1024+40});

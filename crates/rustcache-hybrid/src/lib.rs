@@ -162,7 +162,7 @@ impl Store {
             }
         }
     }
-    fn read(&self,key:&[u8]) -> Result<Option<Arc<Entry>>> {
+    fn read(&self,key:&[u8],live_at:Option<u64>) -> Result<Option<Arc<Entry>>> {
         self.ensure_healthy()?;
         if let Some(e)=self.cache.as_ref().and_then(|c| c.get(key)) {
             self.metrics.hits.fetch_add(1,Ordering::Relaxed);
@@ -170,7 +170,12 @@ impl Store {
             return Ok(Some(e));
         }
         self.metrics.misses.fetch_add(1,Ordering::Relaxed);
-        let entry=self.db.read(key)?.map(Arc::new);
+        // Pure reads do not need to materialize an already-expired payload.
+        // Mutations still need to distinguish absent from expired storage rows.
+        let entry=match live_at {
+            Some(now)=>self.db.read_live(key,now)?,
+            None=>self.db.read(key)?,
+        }.map(Arc::new);
         if let Some(e)=entry.as_ref().filter(|e|e.live(now_ms())) {
             self.record_access(key);
             self.promote(key,e);
@@ -281,7 +286,7 @@ impl Store {
     // absent; physical removal is left to the background cleaner.
     pub fn inspect<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<T>) -> Result<T> {
         let _guard=self.locks[self.shard(key)].lock().map_err(|_|anyhow!("shard lock poisoned"))?;
-        let entry=self.read(key)?;
+        let entry=self.read(key,Some(now_ms()))?;
         let now=now_ms();
         f(entry.as_deref().filter(|e|e.live(now)),now)
     }
@@ -303,7 +308,7 @@ impl Store {
     }
     pub fn apply<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<Change<T>>) -> Result<T> {
         let _guard=self.lock_for_mutation([key])?;
-        let old=self.read(key)?; let now=now_ms();
+        let old=self.read(key,None)?; let now=now_ms();
         let expired=old.as_ref().is_some_and(|e|!e.live(now));
         let change=f(old.as_deref().filter(|e|e.live(now)),now)?;
         match change {
@@ -541,6 +546,33 @@ mod integrity_tests {
             assert_eq!(store.db.verify()?.logical_bytes,0);
             store.configure_disk_reserve(0)?;
             store.mset(&[b"key".as_slice(),b"new".as_slice()])?;
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn duplicate_cold_reads_share_payload_and_keep_wire_budget()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-shared-mget-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,0,16*1024*1024,0,false)?;
+            let big=vec![42;4*1024*1024];
+            store.mset(&[b"big".as_slice(),big.as_slice()])?;
+            let replies=store.mget(&[b"big".as_slice(),b"missing".as_slice(),b"big".as_slice()])?;
+            assert!(replies[1].is_none());
+            assert_eq!(replies[0].as_ref().unwrap().as_ref(),big.as_slice());
+            assert_eq!(replies[0].as_ref().unwrap().as_ptr(),replies[2].as_ref().unwrap().as_ptr());
+            assert!(store.mget(&[b"big",b"big",b"big"]).is_err());
+            let tx=store.db.begin()?;
+            let expired=Entry{value:Bytes::from(big),expires_ms:Some(1)};
+            assert_eq!(tx.stage(16*1024*1024,&BTreeMap::from([(b"expired".to_vec(),Some(expired))]))?,Stage::Applied);
+            tx.commit()?;
+            assert!(store.inspect(b"expired",|e,_|Ok(e.is_none()))?);
+            // Pure read does not delete an expired on-disk row; mutation
+            // path still sees it and retains its existing cleanup behavior.
+            assert!(store.db.read_meta(b"expired")?.is_some());
+            store.apply(b"expired",|e,_|{assert!(e.is_none());Ok(Change::Keep(()))})?;
+            assert!(store.db.read_meta(b"expired")?.is_none());
+            assert_eq!(store.db.verify()?.entries,1);
             Ok(())
         })();
         let _=std::fs::remove_file(path);result
