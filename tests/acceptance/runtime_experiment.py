@@ -5,6 +5,7 @@ Never changes release_authorized or security gate status.
 import argparse,hashlib,json,pathlib,posixpath,re,tarfile
 from v2_release_gate import image_security,require,equal
 from image_audit import verify_retained_archive,pinned_nondebug_inputs
+from runtime_sbom import build_sbom
 BASELINE={'candidate_sha':'89752f59c3bf602fb11e54d528321cd54b531c2e',
           'image_id':'sha256:dfe052dfd00373bf196825932f3c6cbf02431d68bd82bcda3a340083366cbd80',
           'scan_sha256':'ae4b4d1e4f57e4899c31cfe539cb0d35e234b1091e6dc243799962844e539d08',
@@ -99,6 +100,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--sha',required=True)
     for k in ('audit','output'):p.add_argument('--'+k,required=True,type=pathlib.Path)
+    p.add_argument('--sbom',type=pathlib.Path,required=True)
     a=p.parse_args()
     summary=image_security(a.audit,a.sha)
     archive=verify_retained_archive(a.audit,summary)
@@ -108,5 +110,10 @@ def main():
         equal(summary['pinned_base_images'],inputs,'pinned build inputs')
         report['pinned_base_images']=inputs
     report['runtime_inventory']=components(archive,summary)
+    sbom=build_sbom((a.audit/'scan.json').read_bytes(),summary,report['runtime_inventory'])
+    sbom_bytes=(json.dumps(sbom,indent=2,allow_nan=False,sort_keys=True)+'\n').encode()
+    with a.sbom.open('xb') as out:out.write(sbom_bytes)
+    report['sbom']={'sha256':hashlib.sha256(sbom_bytes).hexdigest(),'components':len(sbom['components']),
+                    'format':'CycloneDX 1.6','completeness':'incomplete'}
     with a.output.open('x') as out:json.dump(report,out,indent=2,allow_nan=False);out.write('\n')
 if __name__=='__main__':main()

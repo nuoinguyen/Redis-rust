@@ -60,6 +60,28 @@ class ImageAuditTests(unittest.TestCase):
         for name in DEBUG_TARGETS+SHELL_TARGETS:
             with self.assertRaises(ValueError):validate_components(dict(clean,**{name:{'present':True}}),True)
         with self.assertRaises(ValueError):validate_components(clean,False)
+    def test_scoped_runtime_sbom(self):
+        from runtime_sbom import build_sbom,package_components
+        pkg={'ID':'libfoo@1:2.0-1','Name':'libfoo','Arch':'amd64',
+             'Identifier':{'PURL':'pkg:deb/debian/libfoo@2.0-1?arch=amd64&epoch=1'}}
+        image='sha256:'+'a'*64;layers=['sha256:'+'b'*64]
+        raw={'Metadata':{'ImageID':image,'DiffIDs':layers},'Results':[{'Class':'os-pkgs','Packages':[pkg]}]}
+        data=json.dumps(raw).encode()
+        summary={'scan_sha256':hashlib.sha256(data).hexdigest(),'image_id':image,'candidate_sha':'c'*40,
+                 'image_archive_sha256':'d'*64,'archive_identity':{'diff_ids':layers},'os_packages':1}
+        inventory={'layer_digests_verified':1,'components':{'usr/local/bin/rustcache':{'sha256':'e'*64,'bytes':123}}}
+        result=build_sbom(data,summary,inventory)
+        self.assertEqual(result['specVersion'],'1.6')
+        self.assertEqual(result['components'][0]['version'],'1:2.0-1')
+        self.assertEqual(len(result['components']),2)
+        self.assertEqual(result['compositions'][0]['aggregate'],'incomplete')
+        with self.assertRaises(ValueError):build_sbom(data+b' ',summary,inventory)
+        with self.assertRaises(ValueError):build_sbom(data,dict(summary,os_packages=2),inventory)
+        with self.assertRaises(ValueError):build_sbom(data,dict(summary,image_id='sha256:'+'f'*64),inventory)
+        bad=copy.deepcopy(raw);bad['Results'][0]['Packages'].append(pkg)
+        with self.assertRaises(ValueError):package_components(bad,2)
+        bad=copy.deepcopy(raw);bad['Results'][0]['Packages'][0]['ID']='libfoo@2.0-1'
+        with self.assertRaises(ValueError):package_components(bad,1)
     def test_pinned_nondebug_inputs(self):
         from image_audit import pinned_nondebug_inputs
         builder='rust:1-bookworm@sha256:'+'a'*64

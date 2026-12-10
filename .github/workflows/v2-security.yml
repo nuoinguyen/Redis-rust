@@ -70,12 +70,14 @@ jobs:
       - name: Distroless experiment image inventory
         if: ${{ always() && !cancelled() && steps.eligibility.outcome == 'success' && github.ref == 'refs/heads/experiment/v2-minimal-runtime' }}
         run: |
-          python3 -B tests/acceptance/runtime_experiment.py --audit "$RUNNER_TEMP/v2-image-audit" --sha "$GITHUB_SHA" --output "$RUNNER_TEMP/runtime-experiment.json"
+          python3 -B tests/acceptance/runtime_experiment.py --audit "$RUNNER_TEMP/v2-image-audit" --sha "$GITHUB_SHA" --output "$RUNNER_TEMP/runtime-experiment.json" --sbom "$RUNNER_TEMP/runtime-sbom.cdx.json"
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !cancelled() && github.ref == 'refs/heads/experiment/v2-minimal-runtime' }}
         with:
           name: v2-runtime-experiment
-          path: ${{ runner.temp }}/runtime-experiment.json
+          path: |
+            ${{ runner.temp }}/runtime-experiment.json
+            ${{ runner.temp }}/runtime-sbom.cdx.json
           if-no-files-found: error
   audited-soak:
     needs: image
