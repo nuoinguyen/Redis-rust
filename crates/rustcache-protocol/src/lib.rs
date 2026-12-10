@@ -1,4 +1,4 @@
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use std::io::Write;
 
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -98,7 +98,10 @@ impl Default for Decoder {
     fn default()->Self {Self{count:None,at:0,completed:0,ranges:[(0,0);MAX_ARGS],pending:None}}
 }
 impl Decoder {
-    pub fn decode(&mut self,buf:&mut BytesMut)->Result<Option<Vec<Vec<u8>>>, &'static str>{
+    /// Parse immutable slices of exactly one completed frame. These slices are
+    /// transient: consumers must compact any payload retained beyond the
+    /// request, because a slice can pin the entire receive allocation.
+    pub fn decode_shared(&mut self,buf:&mut BytesMut)->Result<Option<Vec<Bytes>>, &'static str>{
         if self.count.is_none() {
             let Some((count,at))=number(buf,0,b'*')? else{return Ok(None)};
             if count==0 || count>MAX_ARGS {return Err("invalid argument count");}
@@ -122,10 +125,14 @@ impl Decoder {
             self.ranges[self.completed]=(start,end);
             self.completed+=1;self.at=next;self.pending=None;
         }
-        let args=self.ranges[..count].iter().map(|&(s,e)|buf[s..e].to_vec()).collect();
-        buf.advance(self.at);
+        let frame=buf.split_to(self.at).freeze();
+        let args=self.ranges[..count].iter().map(|&(s,e)|frame.slice(s..e)).collect();
         self.count=None;self.at=0;self.completed=0;self.pending=None;
         Ok(Some(args))
+    }
+    /// Compatibility helper for callers that require independent owned vectors.
+    pub fn decode(&mut self,buf:&mut BytesMut)->Result<Option<Vec<Vec<u8>>>, &'static str>{
+        Ok(self.decode_shared(buf)?.map(|args|args.into_iter().map(|a|a.to_vec()).collect()))
     }
 }
 /// Stateless compatibility helper for callers that do not retain decoder state.
@@ -176,6 +183,19 @@ mod tests {
         assert!(segments.iter().any(|s|s.as_ptr()==ptr));
         let actual:Vec<u8>=segments.iter().flat_map(|s|s.iter().copied()).collect();
         assert_eq!(actual,Reply::Array(vec![Reply::SharedBulk(payload),Reply::Bulk(None),Reply::Integer(-7)]).encode());
+    }
+    #[test] fn shared_request_slices_preserve_pipeline_and_binary_data(){
+        let mut buffer=BytesMut::from(&b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4\r\na\0bc\r\n*1\r\n$4\r\nPING\r\n"[..]);
+        let original=buffer.as_ptr();
+        let mut decoder=Decoder::default();
+        let args=decoder.decode_shared(&mut buffer).unwrap().unwrap();
+        assert_eq!(args[0].as_ref(),b"SET");
+        assert_eq!(args[2].as_ref(),b"a\0bc");
+        assert_eq!(args[0].as_ptr(),original.wrapping_add(8));
+        let next=decoder.decode_shared(&mut buffer).unwrap().unwrap();
+        assert_eq!(next[0].as_ref(),b"PING");
+        buffer.extend_from_slice(b"new bytes");
+        assert_eq!(args[2].as_ref(),b"a\0bc");
     }
     #[test] fn malformed_and_oversize() {
         for input in [b"*1\r\n$999999999999\r\n".as_slice(), b"*1\r\n$1\r\nxZZ", b"*-1\r\n"] {

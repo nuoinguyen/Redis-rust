@@ -11,3 +11,7 @@ Commit 503e3d762d16bd2641073e0a025cf70c6234245c, CI [48498938089](https://github
 ## BB11 verified baseline
 
 Commit fb41b8596dc660e63afcc99d7b2c1276fb4d97c2, CI [48499860835](https://github.com/nuoinguyen/Redis-rust/actions/runs/48499860835): all workflow steps success, including comparative baseline. Container memory peak 77,877,248 bytes, ENOSPC 27 acknowledged keys verified. Benchmark 8 clients, 256 keys, 1 KiB, 4000 ops per case: Redis AOF always 9944/6903 ops/s; disk 43247/10112; hybrid 42280/7639; group 36216/5623 for 95/5 and 50/50 respectively. P99 ms: Redis 13.760938/15.630822; disk 0.67258/2.451319; hybrid 0.603777/24.062603; group 1.759386/3.060074. Single shared-runner baseline, not production/NVMe or comparable failure-model proof. New BB12 requires its own CI evidence.
+
+## BB13 verified baseline
+
+Commit ded13945085069f86c18ca63153e3d4636000d7b, [CI 48502050770](https://github.com/nuoinguyen/Redis-rust/actions/runs/48502050770), success. Small CI comparison (95/5 and 50/50 ops/s): Redis AOF always 29231/16069, disk 37988/10131, hybrid 38402/7964, fixed group 33685/5260, adaptive group 40153/26253. Adaptive P99 0.578773/0.58758 ms vs fixed 1.945072/7.292895 ms. Single shared-runner workload; not NVMe or production capacity. Default grouping remains disabled.

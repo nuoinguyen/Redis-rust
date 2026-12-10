@@ -25,10 +25,10 @@ impl Group {
         let task=tokio::spawn(run(store.clone(),rx,collection));
         (Self{tx,budget:Arc::new(Semaphore::new(ADMITTED_BYTES)),store},task)
     }
-    pub fn eligible(args:&[Vec<u8>])->bool {
+    pub fn eligible(args:&[Bytes])->bool {
         args.len()==3 && args[0].eq_ignore_ascii_case(b"SET") && args[1].len()<=4096 && args[2].len()<=MAX_VALUE
     }
-    pub async fn submit(&self,mut args:Vec<Vec<u8>>)->Reply {
+    pub async fn submit(&self,args:Vec<Bytes>)->Reply {
         if !Self::eligible(&args){return Reply::Error("ERR invalid grouped SET".into());}
         // Reserve before enqueue and retain through commit, even if a client
         // cancels its response future. Charge one byte for empty key/value.
@@ -37,8 +37,11 @@ impl Group {
             Ok(p)=>p,Err(_)=>{self.store.note_group_admission_rejection();return Reply::Error("BUSY group commit byte budget exhausted".into());}
         };
         let (tx,rx)=oneshot::channel();
-        let value=Bytes::from(args.pop().expect("validated SET value"));
-        let key=args.pop().expect("validated SET key");
+        // Queue owns compact allocations, never a slice into the receive
+        // buffer: the byte semaphore must account for retained payloads.
+        let value=Bytes::copy_from_slice(&args[2]);
+        let key=args[1].to_vec();
+        drop(args);
         if self.tx.try_send(Request{key,value,reply:tx,enqueued:Instant::now(),permit}).is_err() {
             self.store.note_group_admission_rejection();
             return Reply::Error("BUSY group commit queue full or closed".into());

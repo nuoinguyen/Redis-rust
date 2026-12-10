@@ -94,3 +94,7 @@ Storage contracts now separate transaction projection, quota staging, metadata s
 ## BB13 — adaptive group scheduling
 
 `RUSTCACHE_GROUP_COMMIT_MODE=adaptive` with nonzero `RUSTCACHE_GROUP_COMMIT_US` enables immediate backlog-driven collection, without a timer wait. Default `fixed` retains the configured collection window, measured from enqueue rather than dequeue. `GROUP_COMMIT_US=0` still disables grouping. An 8 MiB admitted key/value budget spans queued, pending and executing writes; queue 32 and batch 16/2 MiB remain. It is a payload admission limit, not an RSS cap. New counters expose queue rejection, dispatch count, singleton count and cumulative/max pre-dispatch wait. All successes still follow durable commit. Compare fixed and adaptive in CI; no performance guarantee.
+
+## BB14 request ownership
+
+The network path decodes transient `Bytes` slices of a completed RESP frame, avoiding per-argument payload copies. Command and storage APIs accept borrowed byte buffers; large ECHO/PING replies may retain shared slices only until the response finishes. Persistent values, session metadata and group queue payloads deliberately copy into independent compact allocations to avoid pinning a large receive buffer and invalidating cache/queue byte accounting. Disk encoding/decoding and kernel I/O still copy; this is not end-to-end zero-copy. No disk format or dependency changes.

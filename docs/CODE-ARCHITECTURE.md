@@ -121,3 +121,7 @@ Storage defines Backend, Transaction, EntryMeta, Projection, Stage and Integrity
 ## BB13 scheduler contract
 
 Core Group supports Fixed(window) or Adaptive (drain currently queued requests without waiting). A request owns a byte semaphore permit from admission through blocking commit. FIFO and pending-overflow order preserved; fixed deadline begins at admission, not dequeue. Batch and queue bounds unchanged; queue/commit errors are distinct. Dispatch timing excludes storage execution, not an end-to-end latency metric. No dependency or disk schema change.
+
+## BB14 ownership contract
+
+Decoder::decode_shared splits and freezes the completed frame, then yields transient immutable Bytes slices. Network uses this path; legacy decode still returns independent Vecs. Command executes on &[Bytes], Engine and Backend multi-key methods accept AsRef<[u8]> slices. Do not retain input frame slices in Moka, session state or group queue; copy at retention boundaries. ECHO/PING can share transient input until write completion. Existing group byte permits charge compact retained buffers, not receive allocations. Atomic locks and disk schema unchanged.

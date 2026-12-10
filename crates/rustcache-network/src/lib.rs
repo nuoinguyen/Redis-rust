@@ -40,7 +40,7 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
     let mut client_name: Option<Vec<u8>> = None;
     let mut client_info: [Option<Vec<u8>>; 2] = [None,None];
     loop {
-        let args = match decoder.decode(&mut buffer) {
+        let args = match decoder.decode_shared(&mut buffer) {
             Ok(Some(a)) => {frame_started=None;a},
             Ok(None) => {
                 if buffer.len() >= MAX_FRAME { bail!("frame limit exceeded"); }
@@ -62,10 +62,10 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
         } else if !authorized { Reply::Error("NOAUTH Authentication required".into()) }
         else if cmd == b"CLIENT" {
             match args.as_slice() {
-                [_,sub,name] if sub.eq_ignore_ascii_case(b"SETNAME") && name.len()<=256 && name.iter().all(|b| (33..=126).contains(b)) => { client_name=(!name.is_empty()).then(|| name.clone()); Reply::Simple("OK".into()) }
+                [_,sub,name] if sub.eq_ignore_ascii_case(b"SETNAME") && name.len()<=256 && name.iter().all(|b| (33..=126).contains(b)) => { client_name=(!name.is_empty()).then(|| name.to_vec()); Reply::Simple("OK".into()) }
                 [_,sub] if sub.eq_ignore_ascii_case(b"GETNAME") => Reply::Bulk(client_name.clone()),
-                [_,sub,kind,value] if sub.eq_ignore_ascii_case(b"SETINFO") && value.len()<=256 && kind.eq_ignore_ascii_case(b"LIB-NAME") => {client_info[0]=Some(value.clone()); Reply::Simple("OK".into())},
-                [_,sub,kind,value] if sub.eq_ignore_ascii_case(b"SETINFO") && value.len()<=256 && kind.eq_ignore_ascii_case(b"LIB-VER") => {client_info[1]=Some(value.clone()); Reply::Simple("OK".into())},
+                [_,sub,kind,value] if sub.eq_ignore_ascii_case(b"SETINFO") && value.len()<=256 && kind.eq_ignore_ascii_case(b"LIB-NAME") => {client_info[0]=Some(value.to_vec()); Reply::Simple("OK".into())},
+                [_,sub,kind,value] if sub.eq_ignore_ascii_case(b"SETINFO") && value.len()<=256 && kind.eq_ignore_ascii_case(b"LIB-VER") => {client_info[1]=Some(value.to_vec()); Reply::Simple("OK".into())},
                 _ => Reply::Error("ERR unsupported CLIENT subcommand or argument".into()),
             }
         } else if store.pressure.rejects(if cmd==b"PING" && args.len()>1 && args[1].len()>4096 {b"ECHO"} else {cmd.as_slice()}) {

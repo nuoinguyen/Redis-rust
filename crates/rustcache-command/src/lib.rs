@@ -40,7 +40,7 @@ fn command_row(c: &(&str,i64,bool,i64,i64,i64)) -> Reply {
     Reply::Array(vec![Reply::Bulk(Some(name.as_bytes().to_vec())),Reply::Integer(arity),
         Reply::Array(flags),Reply::Integer(first),Reply::Integer(last),Reply::Integer(step)])
 }
-fn command_info(args: &[Vec<u8>]) -> Result<Reply> {
+fn command_info(args: &[Bytes]) -> Result<Reply> {
     if args.len() == 1 { return Ok(Reply::Array(COMMANDS.iter().map(command_row).collect())); }
     match args[1].to_ascii_uppercase().as_slice() {
         b"COUNT" if args.len()==2 => Ok(Reply::Integer(COMMANDS.len() as i64)),
@@ -52,15 +52,15 @@ fn command_info(args: &[Vec<u8>]) -> Result<Reply> {
         _ => Ok(err("unsupported COMMAND subcommand")),
     }
 }
-fn execute_inner(store: &impl Engine, args: &[Vec<u8>]) -> Result<Reply> {
+fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
     if args.is_empty() { bail!("empty command"); }
     let cmd = args[0].to_ascii_uppercase();
     let argc = args.len();
     let arity = |n| if argc == n { Ok(()) } else { Err(anyhow!("wrong number of arguments")) };
     match cmd.as_slice() {
         b"PING" if argc == 1 => return Ok(Reply::Simple("PONG".into())),
-        b"PING" | b"ECHO" => { arity(2)?; return Ok(Reply::Bulk(Some(args[1].clone()))); }
-        b"SELECT" => { arity(2)?; return Ok(if args[1] == b"0" { ok() } else { err("only database 0 is supported") }); }
+        b"PING" | b"ECHO" => { arity(2)?; return Ok(Reply::SharedBulk(args[1].clone())); }
+        b"SELECT" => { arity(2)?; return Ok(if args[1].as_ref() == b"0" { ok() } else { err("only database 0 is supported") }); }
         b"COMMAND" => return command_info(args),
         b"INFO" if argc == 1 || argc == 2 => return Ok(Reply::Bulk(Some(store.info()?))),
         b"MGET" | b"DEL" | b"EXISTS" => {
@@ -144,6 +144,6 @@ fn execute_inner(store: &impl Engine, args: &[Vec<u8>]) -> Result<Reply> {
         }
     })
 }
-pub fn execute(store: &impl Engine, args: &[Vec<u8>]) -> Reply {
+pub fn execute(store: &impl Engine, args: &[Bytes]) -> Reply {
     match execute_inner(store,args) { Ok(r)=>r, Err(e)=>err(&e.to_string()) }
 }

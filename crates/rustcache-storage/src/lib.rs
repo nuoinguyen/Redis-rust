@@ -24,9 +24,9 @@ pub enum Change<T> { Keep(T), Put(Entry, T), Delete(T) }
 pub trait Engine: Send + Sync {
  fn inspect<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<T>)->Result<T>;
  fn apply<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<Change<T>>)->Result<T>;
- fn mget(&self,keys:&[Vec<u8>])->Result<Vec<Option<Bytes>>>;
- fn mset(&self,pairs:&[Vec<u8>])->Result<()>;
- fn count_keys(&self,keys:&[Vec<u8>],delete:bool)->Result<i64>;
+ fn mget(&self,keys:&[impl AsRef<[u8]>])->Result<Vec<Option<Bytes>>>;
+ fn mset(&self,pairs:&[impl AsRef<[u8]>])->Result<()>;
+ fn count_keys(&self,keys:&[impl AsRef<[u8]>],delete:bool)->Result<i64>;
  fn info(&self)->Result<Vec<u8>>;
 }
 
@@ -66,7 +66,7 @@ pub trait Backend:Send+Sync {
     fn begin(&self)->Result<Self::Tx>;
     fn read(&self,key:&[u8])->Result<Option<Entry>>;
     fn logical_bytes(&self)->Result<u64>;
-    fn count_keys(&self,keys:&[Vec<u8>],delete:bool,now:u64)->Result<(i64,Mutations)>;
+    fn count_keys(&self,keys:&[impl AsRef<[u8]>],delete:bool,now:u64)->Result<(i64,Mutations)>;
     fn expiry_candidates(&self,now:u64,limit:usize)->Result<Vec<ExpiryCandidate>>;
     fn verify(&self)->Result<Integrity>;
 }

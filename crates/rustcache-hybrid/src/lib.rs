@@ -228,11 +228,11 @@ impl Store {
             Change::Put(entry,result) => { self.commit_changes(BTreeMap::from([(key.to_vec(),Some(entry))]))?; Ok(result) }
         }
     }
-    pub fn mget(&self, keys:&[Vec<u8>]) -> Result<Vec<Option<Bytes>>> {
-        let _guards=self.lock_keys(keys.iter().map(Vec::as_slice))?;
+    pub fn mget(&self, keys:&[impl AsRef<[u8]>]) -> Result<Vec<Option<Bytes>>> {
+        let _guards=self.lock_keys(keys.iter().map(|k|k.as_ref()))?;
         let now=now_ms(); let mut result=Vec::with_capacity(keys.len()); let mut size=0usize;
         for k in keys {
-            let e=self.read(k)?.filter(|e|e.live(now));
+            let e=self.read(k.as_ref())?.filter(|e|e.live(now));
             if let Some(e)=&e { size=size.checked_add(e.value.len()).ok_or_else(||anyhow!("response too large"))?; if size>MAX_RESPONSE {bail!("response too large");} }
             result.push(e.map(|e|e.value.clone()));
         }
@@ -280,16 +280,16 @@ impl Store {
         }
         Ok(results)
     }
-    pub fn mset(&self, pairs:&[Vec<u8>]) -> Result<()> {
+    pub fn mset(&self, pairs:&[impl AsRef<[u8]>]) -> Result<()> {
         if pairs.is_empty() || pairs.len()%2!=0 {bail!("invalid key/value pairs");}
-        let _guards=self.lock_for_mutation(pairs.chunks_exact(2).map(|p|p[0].as_slice()))?;
+        let _guards=self.lock_for_mutation(pairs.chunks_exact(2).map(|p|p[0].as_ref()))?;
         // Borrow parsed arguments until building the one transaction-owned map.
         // Duplicate keys retain the last value.
-        let changes=pairs.chunks_exact(2).map(|p|(p[0].clone(),Some(Entry{value:Bytes::copy_from_slice(&p[1]),expires_ms:None}))).collect();
+        let changes=pairs.chunks_exact(2).map(|p|(p[0].as_ref().to_vec(),Some(Entry{value:Bytes::copy_from_slice(p[1].as_ref()),expires_ms:None}))).collect();
         self.commit_changes(changes)
     }
-    pub fn count_keys(&self, keys:&[Vec<u8>], delete:bool) -> Result<i64> {
-        let _guards=self.lock_keys(keys.iter().map(Vec::as_slice))?;
+    pub fn count_keys(&self, keys:&[impl AsRef<[u8]>], delete:bool) -> Result<i64> {
+        let _guards=self.lock_keys(keys.iter().map(|k|k.as_ref()))?;
         self.ensure_healthy()?;
         let (count,changes)=self.db.count_keys(keys,delete,now_ms())?;
         if delete {self.commit_changes(changes)?;} Ok(count)
@@ -381,6 +381,27 @@ impl Store {
 mod integrity_tests {
     use super::*;
     #[test]
+    fn shared_request_mset_detaches_retained_payload()->Result<()> {
+        let path=std::env::temp_dir().join(format!("rustcache-owned-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024*1024,1024*1024,0,false)?;
+            let backing=Bytes::from(vec![b'x';1024*1024]);
+            let value=backing.slice(100..103);
+            let ptr=value.as_ptr();
+            let keys=[Bytes::from_static(b"key"),value];
+            store.mset(&keys)?;
+            store.inspect(b"key",|e,_|{
+                let e=e.expect("value");
+                assert_eq!(e.value.as_ref(),b"xxx");
+                assert_ne!(e.value.as_ptr(),ptr);Ok(())
+            })?;
+            assert_eq!(store.count_keys(&[Bytes::from_static(b"key"),Bytes::from_static(b"key")],false)?,2);
+            assert_eq!(store.count_keys(&[Bytes::from_static(b"key"),Bytes::from_static(b"key")],true)?,1);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
     fn lfu_eviction_reopens_table_and_preserves_hot_key()->Result<()> {
         let path=std::env::temp_dir().join(format!("rustcache-lfu-reopen-{}-{}.redb",std::process::id(),now_ms()));
         let result=(||->Result<()>{
@@ -456,8 +477,8 @@ mod integrity_tests {
 impl Engine for Store {
  fn inspect<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<T>)->Result<T>{Store::inspect(self,key,f)}
  fn apply<T>(&self,key:&[u8],f:impl FnOnce(Option<&Entry>,u64)->Result<Change<T>>)->Result<T>{Store::apply(self,key,f)}
- fn mget(&self,keys:&[Vec<u8>])->Result<Vec<Option<Bytes>>>{Store::mget(self,keys)}
- fn mset(&self,pairs:&[Vec<u8>])->Result<()>{Store::mset(self,pairs)}
- fn count_keys(&self,keys:&[Vec<u8>],delete:bool)->Result<i64>{Store::count_keys(self,keys,delete)}
+ fn mget(&self,keys:&[impl AsRef<[u8]>])->Result<Vec<Option<Bytes>>>{Store::mget(self,keys)}
+ fn mset(&self,pairs:&[impl AsRef<[u8]>])->Result<()>{Store::mset(self,pairs)}
+ fn count_keys(&self,keys:&[impl AsRef<[u8]>],delete:bool)->Result<i64>{Store::count_keys(self,keys,delete)}
  fn info(&self)->Result<Vec<u8>>{Store::info(self)}
 }

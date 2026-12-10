@@ -84,3 +84,7 @@ Backend and Transaction contracts, opaque redb adapter, metadata snapshot access
 ## BB13 scheduler increment
 
 Optional backlog-driven group collection, enqueue-relative fixed deadline, admitted payload byte budget retained through blocking commit, dispatch/queue metrics and fixed/adaptive CI comparison. Group remains disabled by default. BB12 foundation CI 48500826285 passed; BB13 requires separate evidence. Large-data/cgroup stress and NVMe gates remain open.
+
+## BB14 increment
+
+Transient zero-copy RESP argument slicing, generic borrowed multi-key contracts, compact copies at persistent/session/group ownership boundaries, ownership regression tests. BB13 CI 48502050770 completed success; adaptive group benchmark improved on the small CI workload. Large dataset stress, global memory accounting and NVMe acceptance remain open.

@@ -186,14 +186,15 @@ impl Backend for Disk {
     fn read(&self,key:&[u8])->Result<Option<Entry>>{read_entry(&self.db,key)}
     fn logical_bytes(&self)->Result<u64>{logical_bytes(&self.db)}
     fn verify(&self)->Result<Integrity>{verify_schema(&self.db)}
-    fn count_keys(&self,keys:&[Vec<u8>],delete:bool,now:u64)->Result<(i64,Mutations)> {
+    fn count_keys(&self,keys:&[impl AsRef<[u8]>],delete:bool,now:u64)->Result<(i64,Mutations)> {
         let tx=self.db.begin_read()?;let table=tx.open_table(TABLE)?;
         let mut count=0;let mut changes=BTreeMap::new();
         for key in keys {
+            let key=key.as_ref();
             if delete && changes.contains_key(key){continue;}
-            if let Some(raw)=table.get(key.as_slice())? {
+            if let Some(raw)=table.get(key)? {
                 if metadata(key,raw.value())?.live(now){count+=1;}
-                if delete{changes.insert(key.clone(),None);}
+                if delete{changes.insert(key.to_vec(),None);}
             }
         }
         Ok((count,changes))
