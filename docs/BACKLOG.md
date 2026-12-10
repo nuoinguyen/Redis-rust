@@ -112,3 +112,5 @@ BB17 follow-up: storage reuse/compaction experiment integrated into CI; JSON art
 ## BB18 increment
 
 Shared active request reservation with cancellation-safe leases, optional total application memory planning envelope, explicit overload close, metrics and partial-frame/pipeline regression. No exact RSS budget or dynamic redb cache resize. BB17 churn experiment passed its CI step; full workflow and detailed evidence pending. Long-duration stress and NVMe/full-scale gates open.
+
+BB18 follow-up: enforce dispatch-scope argument lifetime and test cancellation of started blocking work while its reservation remains held. BB17 full workflow 48506320633 passed; 17/17 records in both churn cases, no block growth for identical rewrites, no compaction allocation reduction. Exact evidence in acceptance-report.md. Full-scale stress and NVMe remain open.

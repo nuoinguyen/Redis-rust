@@ -90,6 +90,11 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
             }
             Err(_) => { timeout(IO_TIMEOUT, socket.write_all(b"-ERR Protocol error\r\n")).await??; return Ok(()); }
         };
+        // Keep transient argument ownership inside the dispatch scope.
+        // AUTH/CLIENT/pressure rejection may leave args unmoved; dropping
+        // them here prevents releasing a lease while they still pin a frame.
+        let (reply,quit) = {
+        let args=args;
         let cmd = args[0].to_ascii_uppercase();
         let mut quit = false;
         let reply = if cmd == b"QUIT" && args.len()==1 { quit=true; Reply::Simple("OK".into()) }
@@ -114,6 +119,8 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
                 Err(_) => Reply::Error("BUSY server overloaded".into()),
             }
         };
+        (reply,quit)
+        };
         let segments=reply.wire_segments();
         timeout(IO_TIMEOUT,write_segments(&mut socket,&segments)).await??;
         if quit { return Ok(()); }
@@ -130,6 +137,35 @@ pub async fn connection(mut socket: TcpStream, store: Arc<Store>, work: Arc<Sema
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn detached_blocking_work_retains_request_slot()->Result<()>{
+        use std::time::{SystemTime,UNIX_EPOCH};
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path=std::env::temp_dir().join(format!("rustcache-request-lease-{}-{stamp}.redb",std::process::id()));
+        let result=async{
+            let store=Arc::new(Store::open(path.to_str().ok_or_else(||anyhow::anyhow!("invalid path"))?,8*1024*1024,0,1024*1024,0,false)?);
+            let budget=RequestBudget::new(store,1);
+            let lease=budget.acquire().expect("first lease");
+            let retained=lease.clone();
+            let (started_tx,started_rx)=tokio::sync::oneshot::channel();
+            let (release_tx,release_rx)=std::sync::mpsc::channel();
+            let task=tokio::task::spawn_blocking(move||{
+                let _retained=retained;
+                let _=started_tx.send(());
+                let _=release_rx.recv();
+            });
+            started_rx.await?;
+            // Aborting an already-started blocking task cannot stop it.
+            task.abort();drop(lease);
+            assert!(budget.acquire().is_none());
+            release_tx.send(())?;
+            task.await?;
+            assert!(budget.acquire().is_some());
+            Ok(())
+        }.await;
+        let _=std::fs::remove_file(path);
+        result
+    }
     #[tokio::test]
     async fn partial_and_nonvectored_writes_preserve_order(){
         // Tiny duplex capacity forces repeated short writes; DuplexStream can

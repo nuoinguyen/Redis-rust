@@ -17,3 +17,5 @@ BB16 stress evidence now separates apparent file length, allocated blocks and av
 ## BB17 churn experiment
 
 Run `python3 tests/storage_churn.py` after locked debug build. Two separate 16-record databases with 1000 KiB and 1024 KiB payloads, identical and changed overwrites, delete half, refill, offline stats/compaction, exact restart verification and live TTL check. CI uploads raw JSON; timings are small development measurements, no fixed throughput or shrink target. Apparent and allocated sizes are space measurements, not bytes written to device. Payload size comparison is exploratory, not an established allocator threshold.
+
+BB17 actual CI results: see acceptance-report.md. Identical overwrites kept allocated blocks unchanged in both fixtures; 1 MiB payload fixture allocated roughly twice as much as 1000 KiB fixture initially. Compaction did not reduce allocated blocks in these fixtures. Treat as evidence for further allocator investigation, not a universal threshold or guaranteed compaction benefit.
