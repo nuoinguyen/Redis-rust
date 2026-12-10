@@ -261,7 +261,7 @@ impl<B:Backend> Store<B> {
             // first lexical prefix. Cursor is process-local; writer gate
             // already serializes eviction planning. Tie-break by keyed hash.
             let now=now_ms();
-            let mut heap:BinaryHeap<(u16,u64,Vec<u8>,u64)>=BinaryHeap::new();
+            let mut heap:BinaryHeap<(u16,u64,Vec<u8>,u64)>=BinaryHeap::with_capacity(256);
             let mut cursor=self.eviction_cursor.lock().map_err(|_|anyhow!("eviction cursor poisoned"))?;
             let (next,scanned)=tx.visit_window(cursor.as_deref(),4096,|key,value|{
                 if changes.contains_key(key){return Ok(());}
@@ -272,7 +272,12 @@ impl<B:Backend> Store<B> {
                 if heap.len()<256 {
                     heap.push((score,hash,key.to_vec(),size));
                 } else if heap.peek().is_some_and(|worst| (score,hash,key)<(worst.0,worst.1,worst.2.as_slice())) {
-                    heap.pop();heap.push((score,hash,key.to_vec(),size));
+                    // Reuse the rejected candidate's key allocation.
+                    // PeekMut restores heap order on drop.
+                    let mut worst=heap.peek_mut().expect("bounded heap nonempty");
+                    worst.0=score;worst.1=hash;
+                    worst.2.clear();worst.2.extend_from_slice(key);
+                    worst.3=size;
                 }
                 Ok(())
             })?;
