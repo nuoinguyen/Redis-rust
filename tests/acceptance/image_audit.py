@@ -66,12 +66,14 @@ def validate_db(meta,now):
     age=(now-updated).total_seconds()
     require(-300<=age<=72*3600,'advisory DB stale or timestamp in future')
     return age
-def upgraded_recipe(original):
+def upgraded_recipe(original,runtime_base='bookworm'):
     anchor='FROM debian:bookworm-slim\n'
     require(original.count(anchor)==1,'unexpected candidate runtime recipe')
-    return original.replace(anchor,anchor+
+    require(runtime_base in ('bookworm','trixie'),'unsupported runtime base')
+    replacement=f'FROM debian:{runtime_base}-slim\n'
+    return original.replace(anchor,replacement+
         'RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*\n',1)
-def run(candidate,sha,scanner,output,runtime_upgrade=False):
+def run(candidate,sha,scanner,output,runtime_upgrade=False,runtime_base='bookworm'):
     candidate=candidate.resolve(strict=True);scanner=scanner.resolve(strict=True);output=output.absolute()
     output.mkdir(mode=0o700)
     report={'candidate_sha':sha,'complete':False,'status':'ERROR','scope':'runtime OS package vulnerability scan; RustSec separate'}
@@ -95,10 +97,12 @@ def run(candidate,sha,scanner,output,runtime_upgrade=False):
             require(version.splitlines()[0]=='Version: '+VERSION,'wrong scanner version')
             report['scanner_version']=VERSION
             recipe=candidate/'deploy/Dockerfile'
-            report['runtime_variant']='debian-security-upgrade' if runtime_upgrade else 'original'
+            require(runtime_upgrade or runtime_base=='bookworm','runtime base requires upgrade variant')
+            report['runtime_variant']=('debian-security-upgrade' if runtime_base=='bookworm' else 'debian-trixie-security-upgrade') if runtime_upgrade else 'original'
+            report['runtime_base']=runtime_base
             if runtime_upgrade:
                 recipe=root/'Dockerfile'
-                recipe.write_text(upgraded_recipe((candidate/'deploy/Dockerfile').read_text()))
+                recipe.write_text(upgraded_recipe((candidate/'deploy/Dockerfile').read_text(),runtime_base))
             report['effective_dockerfile_sha256']=digest(recipe)
             (output/'Dockerfile.effective').write_bytes(recipe.read_bytes())
             build=['docker','build','--pull']
@@ -164,4 +168,5 @@ if __name__=='__main__':
     for arg in ('candidate','scanner','output'):p.add_argument('--'+arg,required=True,type=pathlib.Path)
     p.add_argument('--sha',required=True)
     p.add_argument('--runtime-upgrade',action='store_true',help='test patched runtime recipe, not original candidate image')
-    a=p.parse_args();raise SystemExit(run(a.candidate,a.sha,a.scanner,a.output,a.runtime_upgrade))
+    p.add_argument('--runtime-base',choices=('bookworm','trixie'),default='bookworm')
+    a=p.parse_args();raise SystemExit(run(a.candidate,a.sha,a.scanner,a.output,a.runtime_upgrade,a.runtime_base))

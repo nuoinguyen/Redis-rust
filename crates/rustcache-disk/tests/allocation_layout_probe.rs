@@ -1,7 +1,7 @@
 //! Experimental layout only: no production schema or migration changes.
 #![cfg(unix)]
 use anyhow::{ensure,Result};
-use redb::{Database,ReadableTableMetadata,TableDefinition};
+use redb::{Database,ReadableTable,ReadableTableMetadata,TableDefinition};
 use std::{fs,path::{Path,PathBuf},os::unix::fs::MetadataExt,time::Instant};
 const V1:TableDefinition<&[u8],&[u8]>=TableDefinition::new("probe_v1");
 const HEADER:TableDefinition<&[u8],&[u8]>=TableDefinition::new("probe_header");

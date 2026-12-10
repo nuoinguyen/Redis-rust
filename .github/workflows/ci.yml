@@ -13,6 +13,8 @@ jobs:
       - run: cargo test --locked --workspace
       - name: Experimental storage layout allocation probe
         run: cargo test --locked -p rustcache-disk --test allocation_layout_probe -- --nocapture
+      - name: Experimental chunk lifecycle and quota probe
+        run: cargo test --locked -p rustcache-disk --test chunk_lifecycle_probe -- --nocapture
       - name: Controlled transaction crash boundary evidence
         run: cargo test --locked -p rustcache-disk --test crash_boundary -- --nocapture
       - run: cargo build --locked

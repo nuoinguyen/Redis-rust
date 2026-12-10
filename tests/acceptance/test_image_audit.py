@@ -6,6 +6,8 @@ class ImageAuditTests(unittest.TestCase):
         patched=upgraded_recipe(original)
         self.assertIn('apt-get upgrade -y',patched)
         self.assertTrue(patched.endswith('USER 10001\n'))
+        self.assertIn('FROM debian:trixie-slim\n',upgraded_recipe(original,'trixie'))
+        with self.assertRaises(ValueError):upgraded_recipe(original,'unknown')
         with self.assertRaises(ValueError):upgraded_recipe('FROM unknown\n')
     def test_scan(self):
         image='sha256:'+'a'*64
