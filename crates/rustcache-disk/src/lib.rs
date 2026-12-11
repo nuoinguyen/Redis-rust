@@ -264,7 +264,17 @@ fn mutate_one(quota:u64,tx:&WriteTransaction,key:&[u8],entry:&Entry)->Result<Sta
 }
 
 fn verify_schema(db:&Database)->Result<Integrity> {
+    Ok(verify_content(db,None)?.0)
+}
+/// Optional in-process fingerprint of the complete ordered logical records.
+/// Reuse the same two seeds before and after compaction. Hashing borrows
+/// redb row slices, requires no payload copies, and is not a cryptographic
+/// or persistent checksum. Normal --check need not hash payload bytes.
+fn verify_content(db:&Database,seeds:Option<&[std::collections::hash_map::RandomState;2]>)->Result<(Integrity,Option<[u64;2]>)>{
     use redb::TableHandle;
+    use std::hash::{BuildHasher,Hash,Hasher};
+    let mut hashes=seeds.map(|s|[s[0].build_hasher(),s[1].build_hasher()]);
+    if let Some(hashes)=&mut hashes{for hash in hashes{1u8.hash(hash);}}
     let tx=db.begin_read()?;
     for table in tx.list_tables()?{
         anyhow::ensure!(matches!(table.name(),"entries_v1"|"expiry_v1"|"meta_v1"),"unrecognized V1 database table");
@@ -277,6 +287,12 @@ fn verify_schema(db:&Database)->Result<Integrity> {
     for row in table.iter()? {
         let (key,raw)=row?;
         let expires=metadata(key.value(),raw.value())?.expires_ms;
+        if let Some(hashes)=&mut hashes{
+            for hash in hashes{
+                key.value().hash(hash);
+                raw.value().hash(hash);
+            }
+        }
         report.entries=report.entries.checked_add(1).ok_or_else(||anyhow!("entry count overflow"))?;
         report.logical_bytes=report.logical_bytes.checked_add((key.value().len()+raw.value().len()) as u64).ok_or_else(||anyhow!("size overflow"))?;
         if let Some(ts)=expires {
@@ -297,7 +313,7 @@ fn verify_schema(db:&Database)->Result<Integrity> {
     if indexed!=report.ttl_entries {bail!("expiry index count mismatch");}
     let recorded=meta.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
     if recorded!=report.logical_bytes {bail!("logical quota metadata mismatch: recorded={recorded}, actual={}",report.logical_bytes);}
-    Ok(report)
+    Ok((report,hashes.map(|h|[h[0].finish(),h[1].finish()])))
 }
 
 /// Offline diagnostic: redb statistics are obtained without committing the
@@ -333,14 +349,16 @@ pub fn maintenance(path:&str,compact:bool,page_cache:usize)->Result<()> {
     let mut db=Database::builder().set_cache_size(page_cache).open(path)?;
     reject_v2(&db)?;
     println!("maintenance_page_cache_configured_bytes={page_cache}");
-    let expected=verify_schema(&db)?;
+    let seeds=compact.then(||[std::collections::hash_map::RandomState::new(),std::collections::hash_map::RandomState::new()]);
+    let (expected,before_content)=verify_content(&db,seeds.as_ref())?;
     if compact {
         report_storage(&db,path,"before")?;
         let changed=db.compact()?;
-        let actual=verify_schema(&db)?;
+        let (actual,after_content)=verify_content(&db,seeds.as_ref())?;
         if actual!=expected {bail!("integrity summary changed during compaction");}
+        if before_content!=after_content {bail!("logical content changed during compaction");}
         report_storage(&db,path,"after")?;
-        println!("compacted={changed}");
+        println!("compacted={changed} content_verified=true");
     }
     let after=std::fs::metadata(path)?.len();
     println!("integrity=ok entries={} ttl_entries={} logical_bytes={} file_before_bytes={before} file_after_bytes={after}",
@@ -578,6 +596,54 @@ impl Transaction for DiskTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v1_compaction_fingerprint_detects_equal_size_changes_and_preserves_content()->Result<()>{
+        let root=std::env::temp_dir().join(format!("rustcache-v1-content-{}-{}",std::process::id(),rustcache_expiration::now_ms()));
+        std::fs::create_dir(&root)?;
+        let result=(||->Result<()>{
+            let path=root.join("db.redb");let name=path.to_str().unwrap();
+            let disk=Disk::open(name,8*1024*1024)?;
+            let seeds=[std::collections::hash_map::RandomState::new(),std::collections::hash_map::RandomState::new()];
+            let a=vec![0,255,1];let b=vec![0,255,2];
+            let payload=bytes::Bytes::from(vec![42;1024*1024]);
+            let original=Entry{value:payload.clone(),expires_ms:Some(1000)};
+            let stable=Entry{value:bytes::Bytes::from_static(b""),expires_ms:None};
+            let seed=Mutations::from([(a.clone(),Some(original.clone())),(b.clone(),Some(stable.clone()))]);
+            let tx=disk.begin()?;assert_eq!(tx.stage(8*1024*1024,&seed)?,Stage::Applied);tx.commit()?;
+            let before=verify_content(&disk.db,Some(&seeds))?;
+            assert_eq!(verify_content(&disk.db,None)?,(before.0,None));
+            assert_eq!(verify_content(&disk.db,Some(&seeds))?,before);
+            for mode in 0..3{
+                let changes=match mode{
+                    0=>Mutations::from([(a.clone(),Some(Entry{value:bytes::Bytes::from(vec![43;payload.len()]),expires_ms:Some(1000)}))]),
+                    1=>Mutations::from([(a.clone(),Some(Entry{value:payload.clone(),expires_ms:Some(2000)}))]),
+                    _=>Mutations::from([(a.clone(),None),(vec![0,255,3],Some(original.clone()))]),
+                };
+                let tx=disk.begin()?;assert_eq!(tx.stage(8*1024*1024,&changes)?,Stage::Applied);tx.commit()?;
+                let changed=verify_content(&disk.db,Some(&seeds))?;
+                assert_eq!(changed.0,before.0);
+                assert_ne!(changed.1,before.1);
+                let tx=disk.begin()?;
+                let restore=Mutations::from([(a.clone(),Some(original.clone())),(vec![0,255,3],None)]);
+                assert_eq!(tx.stage(8*1024*1024,&restore)?,Stage::Applied);tx.commit()?;
+                assert_eq!(verify_content(&disk.db,Some(&seeds))?,before);
+            }
+            drop(disk);
+            // The actual offline compaction path must preserve the fingerprint.
+            maintenance(name,true,8*1024*1024)?;
+            let disk=Disk::open(name,8*1024*1024)?;
+            assert_eq!(verify_content(&disk.db,Some(&seeds))?,before);
+            let entry=disk.read(&a)?.unwrap();
+            assert_eq!(entry.value,payload);assert_eq!(entry.expires_ms,Some(1000));
+            assert_eq!(disk.read(&b)?.unwrap().value.len(),0);
+            drop(disk);
+            maintenance(name,true,8*1024*1024)?;
+            let reopened=Disk::open(name,8*1024*1024)?;
+            assert_eq!(verify_content(&reopened.db,Some(&seeds))?,before);
+            Ok(())
+        })();
+        let _=std::fs::remove_dir_all(root);result
+    }
     #[test]
     fn v1_startup_and_integrity_reject_unknown_schema_rows()->Result<()>{
         let root=std::env::temp_dir().join(format!("rustcache-v1-schema-extra-{}-{}",std::process::id(),rustcache_expiration::now_ms()));
