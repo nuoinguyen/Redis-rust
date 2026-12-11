@@ -36,7 +36,7 @@ def compare(before,after):
             'remaining_findings':len(newfind),'new_findings':0,
             'scope':'same-database visible OS package scanner delta only; lower layer bytes remain'}
 
-def rescan(scanner,parent,derived,summary,iid,layers,output):
+def rescan(scanner,parent,derived,summary,iid,layers,output,*,physical=False):
     import image_audit as audit
     scanner=scanner.resolve(strict=True)
     env={k:v for k,v in os.environ.items() if not k.startswith('TRIVY_')}
@@ -76,6 +76,7 @@ def rescan(scanner,parent,derived,summary,iid,layers,output):
                     report[name]=dict(info,scan_sha256=file_hash(dest))
                     scans[name]=raw
                 report['comparison']=compare(scans['parent'],scans['derived'])
+                if physical:report['comparison']['scope']='same-database OS package scanner delta for physically filtered image; not a complete vulnerability assessment'
                 report['same_original_audit_database']=report['database_sha256']==summary['database_sha256']
                 report['complete']=True
     except Exception as exc:

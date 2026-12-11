@@ -64,8 +64,10 @@ jobs:
           curl --fail --show-error --location --retry 3 -o scanner.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz
           printf '%s  %s\n' bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf scanner.tar.gz | sha256sum --check -
           tar -xzf scanner.tar.gz trivy
-      - name: Construct and regress derived runtime without rebuilding Rust
-        run: python3 -B tests/acceptance/runtime_prune_experiment.py --candidate "$GITHUB_WORKSPACE/frozen" --audit "$RUNNER_TEMP/frozen-audit" --review "$RUNNER_TEMP/live-observation-export" --output "$RUNNER_TEMP/live-observation-export/prune-experiment" --scanner "$RUNNER_TEMP/rc-trivy/trivy"
+      - name: Validate physical layer filter
+        run: python3 -B tests/acceptance/runtime_prune_physical.py
+      - name: Construct and regress physically filtered runtime without rebuilding Rust
+        run: python3 -B tests/acceptance/runtime_prune_experiment.py --candidate "$GITHUB_WORKSPACE/frozen" --audit "$RUNNER_TEMP/frozen-audit" --review "$RUNNER_TEMP/live-observation-export" --output "$RUNNER_TEMP/live-observation-export/prune-experiment" --scanner "$RUNNER_TEMP/rc-trivy/trivy" --physical
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !cancelled() }}
         with:

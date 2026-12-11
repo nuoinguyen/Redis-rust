@@ -87,8 +87,15 @@ def run(a):
     try:
         with tempfile.TemporaryDirectory(prefix='rc-prune-') as tmp:
             root=pathlib.Path(tmp);derived=root/'derived.tar'
-            iid,layers,diff=derive(archive,summary,removal,derived,tag)
-            report.update(image_id=iid,whiteout_diff_id=diff,archive_sha256=None)
+            if a.physical:
+                from runtime_prune_physical import physical_derive
+                iid,layers,physical=physical_derive(archive,summary,removal,derived,tag,rows)
+                report['physical_layer_verification']=physical
+                report['scope']='physically filtered source layers; experimental regression and paired OS scan only, no release approval'
+            else:
+                iid,layers,diff=derive(archive,summary,removal,derived,tag)
+                report['whiteout_diff_id']=diff
+            report.update(image_id=iid,archive_sha256=None)
             with derived.open('rb') as f:report['archive_sha256']=digest(f)
             command(['docker','load','-i',str(derived)]);loaded=True
             actual=json.loads(command(['docker','image','inspect',tag]))[0]
@@ -120,7 +127,7 @@ def run(a):
                 report.setdefault('regressions',{})[name]=hashlib.sha256(raw).hexdigest()
             if a.scanner is not None:
                 from runtime_prune_rescan import rescan
-                paired=rescan(a.scanner,archive,derived,summary,iid,layers,a.output)
+                paired=rescan(a.scanner,archive,derived,summary,iid,layers,a.output,physical=a.physical)
                 require(paired['complete'] is True,'paired scan incomplete')
                 report['paired_rescan_sha256']=hashlib.sha256((a.output/'paired-rescan.json').read_bytes()).hexdigest()
             report['complete']=True
@@ -148,6 +155,7 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('candidate','audit','review','output'):p.add_argument('--'+name,type=pathlib.Path)
     p.add_argument('--scanner',type=pathlib.Path)
+    p.add_argument('--physical',action='store_true')
     p.add_argument('--self-test',action='store_true');a=p.parse_args()
     if a.self_test:unittest.main(argv=[sys.argv[0]])
     else:run(a)

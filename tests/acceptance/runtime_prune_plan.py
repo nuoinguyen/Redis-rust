@@ -33,13 +33,13 @@ def terms(value):
         require(NAME.fullmatch(name) is not None,'unsupported dependency expression')
         names.add(name)
     return names
-def inventory(archive,summary):
+def inventory(archive,summary,*,image_id=IMAGE,compression='r:gz'):
     rows={}
-    with tarfile.open(archive,'r:gz') as outer:
+    with tarfile.open(archive,compression) as outer:
         manifest=json.load(outer.extractfile('manifest.json'))
         require(len(manifest)==1,'image manifest count')
         m=manifest[0];cfgraw=outer.extractfile(m['Config']).read()
-        require('sha256:'+hashlib.sha256(cfgraw).hexdigest()==IMAGE,'image config hash')
+        require('sha256:'+hashlib.sha256(cfgraw).hexdigest()==image_id,'image config hash')
         ids=json.loads(cfgraw)['rootfs']['diff_ids']
         require(ids==summary['archive_identity']['diff_ids'] and len(ids)==len(m['Layers']),'image layers')
         for name,expected in zip(m['Layers'],ids):
