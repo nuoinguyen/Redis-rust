@@ -133,3 +133,57 @@ def authentication_config_test(root):
         assert result.returncode!=0 and error in result.stderr,result.stderr
         assert not path.exists(),path
     print('authentication secret file, attempt limit and fail-closed config: PASS')
+
+
+def connection_admission_test(path):
+    # Observe connection counters through the independent loopback listener,
+    # without consuming a Redis connection while measuring saturation.
+    import contextlib
+    with socket.socket() as s:
+        s.bind(('127.0.0.1',0));metrics_port=s.getsockname()[1]
+    p,port=start(path,'disk',16,{
+        'RUSTCACHE_MAX_CONNECTIONS':'3','RUSTCACHE_METRICS_ADDR':f'127.0.0.1:{metrics_port}',
+        'RUSTCACHE_MAX_WORK':'4','RUSTCACHE_GROUP_COMMIT_US':'0'})
+    def metrics():
+        with socket.create_connection(('127.0.0.1',metrics_port),timeout=3) as s:
+            s.sendall(b'GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n')
+            with s.makefile('rb') as f:raw=f.read()
+        header,body=raw.split(b'\r\n\r\n',1)
+        assert header.startswith(b'HTTP/1.1 200 '),header
+        return {k.decode():int(v) for k,v in (line.split() for line in body.splitlines() if not line.startswith(b'#'))}
+    def wait_count(n):
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            sample=metrics()
+            if sample['rustcache_active_connections']==n:return sample
+            time.sleep(.02)
+        raise AssertionError(('connection count',n,sample))
+    try:
+        before=wait_count(0)
+        with contextlib.ExitStack() as stack:
+            clients=[]
+            for _ in range(3):
+                c=stack.enter_context(Client(port))
+                assert c.cmd('AUTH','test-only')==b'OK'
+                clients.append(c)
+            full=wait_count(3)
+            assert full['rustcache_connection_limit']==3 and full['rustcache_connection_peak']==3
+            # No request parsing or new task should be needed to reject an
+            # over-limit socket; existing admitted clients remain usable.
+            for _ in range(8):
+                with socket.create_connection(('127.0.0.1',port),timeout=3) as denied:
+                    try:assert denied.recv(1)==b''
+                    except ConnectionResetError:pass
+            assert clients[0].cmd('PING')==b'PONG'
+            sample=wait_count(3)
+            assert sample['rustcache_connection_admission_rejections_total']-before['rustcache_connection_admission_rejections_total']==8
+        wait_count(0)
+        with Client(port) as c:
+            assert c.cmd('AUTH','test-only')==b'OK'
+            assert c.cmd('SET','after','recovered')==b'OK'
+            assert c.cmd('GET','after')==b'recovered'
+        wait_count(0)
+        p.terminate();assert p.wait(timeout=15)==0
+    finally:
+        if p.poll() is None:p.kill();p.wait()
+    print('connection saturation, accounting and admission recovery: PASS')

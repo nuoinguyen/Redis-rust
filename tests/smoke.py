@@ -2,7 +2,7 @@ from support import *
 from integration.suite import run,quota_test,eviction_test,metrics_test,physical_guard_test,lfu_test,disk_reserve_test,metadata_and_batch_read_test,conditional_metadata_write_test,expiry_mutation_test
 from concurrency.suite import concurrent_snapshot_test,group_commit_test,conditional_write_race_test
 from recovery.suite import maintenance_test
-from security.suite import pressure_and_frame_test,active_request_budget_test,authentication_config_test
+from security.suite import pressure_and_frame_test,active_request_budget_test,authentication_config_test,connection_admission_test
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as temp:
@@ -24,6 +24,7 @@ if __name__=='__main__':
         pressure_and_frame_test(pathlib.Path(temp))
         active_request_budget_test(pathlib.Path(temp)/'active-budget.redb')
         authentication_config_test(pathlib.Path(temp))
+        connection_admission_test(pathlib.Path(temp)/'connection-admission.redb')
         p,port=start(pathlib.Path(temp)/'shutdown.redb','disk')
         try:
             with Client(port) as c:

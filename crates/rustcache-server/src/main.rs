@@ -1,6 +1,6 @@
 use anyhow::{bail,Context,Result};
 use std::{env,sync::Arc,time::Duration};
-use tokio::{net::TcpListener,sync::{Semaphore,watch},time::timeout};
+use tokio::{net::TcpListener,sync::{Semaphore,watch,OwnedSemaphorePermit},time::timeout};
 use rustcache_hybrid::{Backend,Store};
 use rustcache_memory::{Frequency,Pressure};
 use rustcache_core::{Group,Collection};
@@ -105,6 +105,27 @@ fn unexpected_worker_exit(name:&str,result:std::result::Result<(),tokio::task::J
     }
 }
 
+// Own the connection slot and its accounting together. Construct before
+// spawning so even cancellation before the task's first poll is counted.
+struct ConnectionLease<B:Backend>{
+    store:Arc<Store<B>>,
+    _permit:OwnedSemaphorePermit,
+}
+impl<B:Backend> ConnectionLease<B>{
+    fn acquire(store:Arc<Store<B>>,slots:&Arc<Semaphore>)->Option<Self>{
+        match slots.clone().try_acquire_owned(){
+            Ok(permit)=>{store.note_connection_acquire();Some(Self{store,_permit:permit})}
+            Err(_)=>{store.note_connection_rejection();None}
+        }
+    }
+}
+impl<B:Backend> Drop for ConnectionLease<B>{
+    fn drop(&mut self){
+        // Update before permit field drops and another connection can enter.
+        self.store.note_connection_release();
+    }
+}
+
 async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storage:Store<B>,format:&str)->Result<()>{
     let rustcache_config::Settings{addr,cache_entry_limit,cache_write_allocate,mode,disk_reserve_bytes,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures,..}=settings;
     storage.configure_disk_reserve(disk_reserve_bytes)?;
@@ -114,6 +135,7 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     storage.pressure=Pressure::new(source,high,low)?;
     storage.sample_pressure().context("initial memory sample")?;
     storage.configure_request_budget(active_slots,planned_memory_mb,memory_budget_mb);
+    storage.configure_connection_limit(max_conn);
     // Bind all listeners before spawning workers; a failed bind must not
     // leave a partially started service behind.
     let listener=TcpListener::bind(addr).await?;
@@ -180,7 +202,7 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
             }
             result=listener.accept()=>{
                 let (socket,_)=match result{Ok(v)=>v,Err(e)=>break Err(e.into())};
-                if let Ok(slot)=slots.clone().try_acquire_owned(){
+                if let Some(slot)=ConnectionLease::acquire(store.clone(),&slots){
                     let (store,work,password,group,budget)=(store.clone(),work.clone(),password.clone(),group.clone(),request_budget.clone());
                     let stopping=stop_rx.clone();
                     clients.spawn(async move {let _slot=slot; if let Err(e)=rustcache_network::connection_with_shutdown(socket,store,work,password,frame_timeout,response_timeout,group,budget,auth_max_failures,stopping).await {eprintln!("connection closed: {e}");}});
@@ -229,6 +251,28 @@ mod lifecycle_tests{
         assert!(result.as_ref().err().is_some_and(|e|e.is_panic()));
         assert!(unexpected_worker_exit("TTL cleanup",result).to_string().contains("TTL cleanup worker failed"));
         Ok(())
+    }
+    #[tokio::test]
+    async fn connection_lease_counts_saturation_and_cancelled_task()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-connection-lease-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=async{
+            let store=Arc::new(Store::open(path.to_str().unwrap(),8*1024*1024,0,1024*1024,0,false)?);
+            store.configure_connection_limit(1);
+            let slots=Arc::new(Semaphore::new(1));
+            let lease=ConnectionLease::acquire(store.clone(),&slots).unwrap();
+            assert!(ConnectionLease::acquire(store.clone(),&slots).is_none());
+            let task=tokio::spawn(async move{let _lease=lease;std::future::pending::<()>().await;});
+            task.abort();let _=task.await;
+            assert_eq!(slots.available_permits(),1);
+            let next=ConnectionLease::acquire(store.clone(),&slots).unwrap();
+            drop(next);
+            let info=String::from_utf8(store.info()?)?;
+            for line in ["active_connections:0","connection_peak:1","connection_limit:1","connection_admission_rejections:1"]{
+                assert!(info.lines().any(|v|v==line),"{line}");
+            }
+            Ok(())
+        }.await;
+        let _=std::fs::remove_file(path);result
     }
     #[tokio::test]
     async fn cancelled_supervisor_poll_does_not_cancel_worker()->Result<()>{

@@ -225,7 +225,7 @@ async fn connection_with_auth_timeout<B:Backend+'static>(mut socket: TcpStream, 
                     }).await?;
                     result.into_connection_reply(&lease)
                 }
-                Err(_) => Reply::Error("BUSY server overloaded".into()),
+                Err(_) => {store.note_worker_rejection();Reply::Error("BUSY server overloaded".into())},
             }
         };
         (reply,quit)
