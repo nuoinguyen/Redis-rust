@@ -62,42 +62,55 @@ def performance_diagnostics(policy,rows):
             'status':'FAIL' if failed else 'PASS'}
 
 def native_process_group(argv,*,cwd,env,log,timeout,grace=10):
-    """Own a fresh POSIX session. Terminate descendants before reaping leader.
+    """Own a fresh Linux process group, preserving its leader until cleanup.
 
-    A timeout of subprocess.run only kills its direct child. Native benchmark
-    servers and build tools normally inherit that child's process group.
-    Preserve the leader PID until group signalling is finished to avoid
-    signalling a reused group ID. No claim about children that escape it.
+    Handle SIGTERM/SIGINT while the workload is active; record cancellation
+    rather than interrupting the launch or cleanup of the child. Only
+    inherited group members are covered, not arbitrary detached sessions.
     """
     require(sys.platform=='linux','native process isolation requires Linux')
     require(timeout>0 and 0<=grace<=30,'invalid process timeout')
-    p=subprocess.Popen(argv,cwd=cwd,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+    pending=[]
+    def on_signal(signum,frame):
+        if not pending:pending.append(signum)
+    def check_cancel():
+        if pending:raise InterruptedError('native workload cancelled by signal '+str(pending[0]))
+    previous={}
     try:
-        # waitid WNOWAIT observes leader termination without releasing its PID.
-        # Popen.wait would reap it before remaining descendants can be checked.
-        deadline=time.monotonic()+timeout
-        while True:
-            result=os.waitid(os.P_PID,p.pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
-            if result is not None:break
-            if time.monotonic()>=deadline:raise subprocess.TimeoutExpired(argv,timeout)
-            time.sleep(min(.1,max(0,deadline-time.monotonic())))
-        # Even a successful leader must not leave live children behind.
-        remaining=group_live_members(p.pid)
-        require(not remaining,'native workload left live group members')
-    except BaseException:
-        # Leader has not been reaped. Signal only the session we created.
+        for sig in (signal.SIGTERM,signal.SIGINT):
+            previous[sig]=signal.signal(sig,on_signal)
+        check_cancel()
+        p=subprocess.Popen(argv,cwd=cwd,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
         try:
-            try:os.killpg(p.pid,signal.SIGTERM)
-            except ProcessLookupError:pass
-            deadline=time.monotonic()+grace
-            while group_live_members(p.pid) and time.monotonic()<deadline:time.sleep(.05)
-        finally:
-            try:os.killpg(p.pid,signal.SIGKILL)
-            except ProcessLookupError:pass
-            finally:p.wait(timeout=30)
-        raise
-    code=p.wait(timeout=30)
-    if code:raise subprocess.CalledProcessError(code,argv)
+            deadline=time.monotonic()+timeout
+            while True:
+                check_cancel()
+                result=os.waitid(os.P_PID,p.pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+                if result is not None:break
+                if time.monotonic()>=deadline:raise subprocess.TimeoutExpired(argv,timeout)
+                time.sleep(min(.1,max(0,deadline-time.monotonic())))
+            check_cancel()
+            require(not group_live_members(p.pid),'native workload left live group members')
+        except BaseException:
+            try:
+                try:os.killpg(p.pid,signal.SIGTERM)
+                except ProcessLookupError:pass
+                deadline=time.monotonic()+grace
+                while group_live_members(p.pid) and time.monotonic()<deadline:time.sleep(.05)
+            finally:
+                try:
+                    try:os.killpg(p.pid,signal.SIGKILL)
+                    except ProcessLookupError:pass
+                    deadline=time.monotonic()+10
+                    while group_live_members(p.pid) and time.monotonic()<deadline:time.sleep(.05)
+                    require(not group_live_members(p.pid),'native process group did not terminate after SIGKILL')
+                finally:p.wait(timeout=30)
+            raise
+        code=p.wait(timeout=30)
+        check_cancel()
+        if code:raise subprocess.CalledProcessError(code,argv)
+    finally:
+        for sig,handler in previous.items():signal.signal(sig,handler)
 
 def group_live_members(pgid):
     members=[]
@@ -332,6 +345,41 @@ class Tests(unittest.TestCase):
                 orphan='import subprocess,sys;subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"])'
                 with self.assertRaises(ValueError):
                     native_process_group([sys.executable,'-c',orphan],cwd=root,env=os.environ,log=log,timeout=5,grace=.1)
+    @unittest.skipUnless(sys.platform=='linux','Linux process group signal test')
+    def test_process_group_signal(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);marker=root/'child.pid'
+            child='import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(60)'
+            source=('import pathlib,subprocess,sys,signal,time;'
+                    'signal.signal(signal.SIGTERM,signal.SIG_IGN);'
+                    'p=subprocess.Popen([sys.executable,"-c",'+repr(child)+']);'
+                    'pathlib.Path('+repr(str(marker))+').write_text(str(p.pid));time.sleep(60)')
+            unrelated=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],start_new_session=True)
+            done=threading.Event()
+            old=signal.getsignal(signal.SIGTERM)
+            def interrupt():
+                deadline=time.monotonic()+5
+                while not done.is_set() and time.monotonic()<deadline:
+                    if marker.exists() and marker.stat().st_size:
+                        os.kill(os.getpid(),signal.SIGTERM)
+                        return
+                    done.wait(.02)
+            thread=threading.Thread(target=interrupt)
+            thread.start()
+            try:
+                with (root/'log').open('w') as log:
+                    with self.assertRaisesRegex(InterruptedError,'signal 15'):
+                        native_process_group([sys.executable,'-c',source],cwd=root,env=os.environ,log=log,timeout=10,grace=.1)
+                self.assertEqual(signal.getsignal(signal.SIGTERM),old)
+                self.assertIsNone(unrelated.poll())
+                pid=int(marker.read_text())
+                try:state=(pathlib.Path('/proc')/str(pid)/'stat').read_text().rsplit(')',1)[1].split()[0]
+                except FileNotFoundError:state='X'
+                self.assertIn(state,('Z','X','x'))
+            finally:
+                done.set();thread.join(timeout=6)
+                unrelated.terminate();unrelated.wait(timeout=5)
     def test_cleanup_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp)/'data';root.mkdir()
