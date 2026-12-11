@@ -1,7 +1,11 @@
 name: Physical hardware runner contract tests
 on:
   push:
-    branches: ['acceptance/v2-physical-hardware']
+    branches: ['develop']
+    paths:
+      - 'tests/acceptance/**'
+      - '.github/workflows/v2-physical-hardware-contract.yml'
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
@@ -16,6 +20,7 @@ jobs:
       - run: python3 -E -B tests/acceptance/runtime_prune_full_scale.py --self-test
       - run: python3 -E -B tests/acceptance/runtime_prune_result_review.py --self-test
       - run: python3 -E -B tests/acceptance/runtime_native_acceptance.py --self-test
+      - run: python3 -E -B tests/acceptance/test_runtime_local_acceptance.py
   verified-evidence:
     needs: contract
     runs-on: ubuntu-24.04
