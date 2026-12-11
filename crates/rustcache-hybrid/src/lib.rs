@@ -118,12 +118,16 @@ impl<B:Backend> Store<B> {
     // Existing physical/reserve guards already check identity; avoid an
     // extra stat in those configurations. This is not an adversarial race
     // prevention mechanism: the database directory must remain trusted.
+    fn guard_storage_identity(&self)->Result<()>{
+        if let Err(e)=self.storage_metadata(){
+            self.metrics.disk_sample_errors.fetch_add(1,Ordering::Relaxed);
+            bail!("database identity unavailable: {e}");
+        }
+        Ok(())
+    }
     fn guard_unguarded_growth(&self)->Result<()>{
         if self.physical_high_water==0 && self.disk_reserve_bytes==0{
-            if let Err(e)=self.storage_metadata(){
-                self.metrics.disk_sample_errors.fetch_add(1,Ordering::Relaxed);
-                bail!("database identity unavailable: {e}");
-            }
+            self.guard_storage_identity()?;
         }
         Ok(())
     }
@@ -433,13 +437,17 @@ impl<B:Backend> Store<B> {
         // commit outcome so a new writer cannot pass admission before failure is latched.
         let _writer=self.lock_writer()?;
         self.ensure_healthy()?;
-        // Soft pre-write file-length guard, not a filesystem-enforced quota.
-        // Deletions/expiration remain available for recovery.
-        if changes.values().any(Option::is_some){self.guard_unguarded_growth()?;}
-        if self.physical_high_water>0 && changes.values().any(Option::is_some){
+        // Capacity constraints are distinct from identity. Deletion remains
+        // available under low space/high-water, but must never acknowledge
+        // a mutation on an inode detached from the configured database path.
+        let growth=changes.values().any(Option::is_some);
+        if growth{
+            self.guard_unguarded_growth()?;
             self.guard_physical_growth()?;
+        }else{
+            self.guard_storage_identity()?;
         }
-        if self.disk_reserve_bytes>0 && changes.values().any(Option::is_some) {
+        if self.disk_reserve_bytes>0 && growth {
             let incoming=changes.iter().try_fold(0u64,|sum,(k,e)|sum.checked_add(e.as_ref().map_or(0,|e|e.size(k))).ok_or_else(||anyhow!("incoming size overflow")))?;
             self.guard_disk_growth(incoming)?;
         }
@@ -705,6 +713,9 @@ impl<B:Backend> Store<B> {
         // commit outcome so a new writer cannot pass admission before failure is latched.
         let _writer=self.lock_writer()?;
         self.ensure_healthy()?;
+        // Expiry removal is a write too. Keep low-space recovery available,
+        // but do not mutate a renamed/replaced database.
+        self.guard_storage_identity()?;
         let tx=self.precommit(self.db.begin())?;
         let (deleted,dirty)=self.precommit(tx.prune_expired_bounded(self.quota,&keys,now,TTL_CLEANUP_BYTES))?;
         if !dirty {return Ok(0);}
@@ -866,6 +877,7 @@ fn page_cache_telemetry_contract<B:Backend>(store:&Store<B>)->Result<()>{
 #[cfg(all(test,unix))]
 fn unguarded_growth_identity_contract<B:Backend>(store:&Store<B>,path:&std::path::Path)->Result<()>{
     store.mset(&[b"k".as_slice(),b"old".as_slice(),b"delete".as_slice(),b"old".as_slice()])?;
+    store.apply(b"expired",|_,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"old"),expires_ms:Some(1)},())))?;
     let original=path.with_extension("original");
     let commits=store.metrics.commit_attempts.load(Ordering::Relaxed);
     let errors=store.metrics.disk_sample_errors.load(Ordering::Relaxed);
@@ -876,19 +888,24 @@ fn unguarded_growth_identity_contract<B:Backend>(store:&Store<B>,path:&std::path
         assert!(store.mset(&[b"k".as_slice(),b"wrong".as_slice()]).is_err());
         assert!(store.group_set(&[(b"k".to_vec(),Bytes::from_static(b"wrong"))]).is_err());
         assert!(store.apply_meta(b"k",|_,now|Ok(Change::SetExpiry(Some(now+60000),()))).is_err());
+        assert!(store.count_keys(&[b"delete"],true).is_err());
+        assert!(store.apply_meta(b"delete",|_,_|Ok(Change::Delete(()))).is_err());
+        assert!(store.cleanup_expired(8).is_err());
         assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits);
+        // Reads still use the original handle for diagnostics; no mutation
+        // may be acknowledged on either the detached or replacement inode.
         assert_eq!(store.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
-        assert_eq!(store.db.verify()?.entries,2);
-        assert_eq!(store.db.verify()?.ttl_entries,0);
+        assert_eq!(store.inspect(b"delete",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
+        assert_eq!(store.db.verify()?.entries,3);
+        assert_eq!(store.db.verify()?.ttl_entries,1);
     }
-    assert_eq!(store.metrics.disk_sample_errors.load(Ordering::Relaxed),errors+6);
+    assert_eq!(store.metrics.disk_sample_errors.load(Ordering::Relaxed),errors+12);
     assert!(!store.uncertain.load(Ordering::Acquire));
-    // Preserve the established recovery policy for reads and deletes on
-    // the original handle; no writes to the unrelated replacement file.
-    assert_eq!(store.count_keys(&[b"delete"],true)?,1);
     assert_eq!(std::fs::read(path)?,b"unrelated");
     std::fs::remove_file(path)?;
     std::fs::rename(original,path)?;
+    assert_eq!(store.count_keys(&[b"delete"],true)?,1);
+    assert_eq!(store.cleanup_expired(8)?,1);
     store.mset(&[b"k".as_slice(),b"restored".as_slice()])?;
     assert_eq!(store.group_set(&[(b"g".to_vec(),Bytes::from_static(b"group"))])?,vec![true]);
     store.apply_meta(b"k",|_,now|Ok(Change::SetExpiry(Some(now+60000),())))?;
@@ -1566,12 +1583,15 @@ mod integrity_tests {
             assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits);
             assert_eq!(store.metrics.disk_sample_errors.load(Ordering::Relaxed),4);
             assert_eq!(store.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
-            // Preserve existing recovery policy: deletion uses the already
-            // open database handle, not the replaced pathname.
-            assert_eq!(store.count_keys(&[b"d"],true)?,1);
+            // Capacity recovery never bypasses identity, even under the
+            // physical guard. Restore the original path before deleting.
+            assert!(store.count_keys(&[b"d"],true).is_err());
+            assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits);
+            assert_eq!(store.metrics.disk_sample_errors.load(Ordering::Relaxed),5);
             assert_eq!(std::fs::read(&path)?,b"unrelated file");
             std::fs::remove_file(&path)?;
             std::fs::rename(&original,&path)?;
+            assert_eq!(store.count_keys(&[b"d"],true)?,1);
             store.configure_disk_reserve(1)?;
             store.mset(&[b"k".as_slice(),b"new".as_slice()])?;
             assert_eq!(store.db.verify()?.entries,1);
