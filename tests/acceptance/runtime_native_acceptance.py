@@ -3,7 +3,7 @@
 Native executable provenance is deliberately separate from the retained
 physical image; no production data, no automatic release approval.
 """
-import argparse,hashlib,json,math,os,pathlib,re,subprocess,sys,unittest,tempfile
+import argparse,hashlib,json,math,os,pathlib,re,signal,subprocess,sys,unittest,tempfile,time
 from runtime_prune_full_scale import SHA,require,cmd,require_assertions,dataset_python,hashfile,load,read_report_bytes,strict_report_json,report_snapshot
 
 ENGINES=('redis-aof-always','rustcache-disk','rustcache-hybrid','rustcache-v2-disk','rustcache-v2-hybrid')
@@ -60,6 +60,58 @@ def performance_diagnostics(policy,rows):
     failed=sum(x['status']=='FAIL' for x in results)
     return {'cases':results,'passed_cases':len(results)-failed,'failed_cases':failed,
             'status':'FAIL' if failed else 'PASS'}
+
+def native_process_group(argv,*,cwd,env,log,timeout,grace=10):
+    """Own a fresh POSIX session. Terminate descendants before reaping leader.
+
+    A timeout of subprocess.run only kills its direct child. Native benchmark
+    servers and build tools normally inherit that child's process group.
+    Preserve the leader PID until group signalling is finished to avoid
+    signalling a reused group ID. No claim about children that escape it.
+    """
+    require(sys.platform=='linux','native process isolation requires Linux')
+    require(timeout>0 and 0<=grace<=30,'invalid process timeout')
+    p=subprocess.Popen(argv,cwd=cwd,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+    try:
+        # waitid WNOWAIT observes leader termination without releasing its PID.
+        # Popen.wait would reap it before remaining descendants can be checked.
+        deadline=time.monotonic()+timeout
+        while True:
+            result=os.waitid(os.P_PID,p.pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+            if result is not None:break
+            if time.monotonic()>=deadline:raise subprocess.TimeoutExpired(argv,timeout)
+            time.sleep(min(.1,max(0,deadline-time.monotonic())))
+        # Even a successful leader must not leave live children behind.
+        remaining=group_live_members(p.pid)
+        require(not remaining,'native workload left live group members')
+    except BaseException:
+        # Leader has not been reaped. Signal only the session we created.
+        try:
+            try:os.killpg(p.pid,signal.SIGTERM)
+            except ProcessLookupError:pass
+            deadline=time.monotonic()+grace
+            while group_live_members(p.pid) and time.monotonic()<deadline:time.sleep(.05)
+        finally:
+            try:os.killpg(p.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            finally:p.wait(timeout=30)
+        raise
+    code=p.wait(timeout=30)
+    if code:raise subprocess.CalledProcessError(code,argv)
+
+def group_live_members(pgid):
+    members=[]
+    for entry in pathlib.Path('/proc').iterdir():
+        if not entry.name.isdecimal():continue
+        try:
+            # comm may contain spaces or parentheses; fields after final
+            # closing parenthesis start at state, ppid, pgrp, session.
+            fields=(entry/'stat').read_text().rsplit(')',1)[1].split()
+        except (FileNotFoundError,ProcessLookupError):continue
+        # Zombies are not running or holding listeners/files open.
+        if int(fields[2])==pgid and int(fields[3])==pgid and fields[0] not in ('Z','X','x'):
+            members.append(int(entry.name))
+    return sorted(members)
 
 def finalize_native(report,root,output):
     cleanup_error=None
@@ -161,12 +213,11 @@ def run(a):
         env['GITHUB_SHA']=SHA
         report['native_nvme']='RUNNING'
         with (output/'matrix.log').open('x') as log:
-            subprocess.run([*dataset_python(candidate/'tests/acceptance/nvme_matrix.py'),
+            native_process_group([*dataset_python(candidate/'tests/acceptance/nvme_matrix.py'),
                             '--repo',str(candidate),'--sha',SHA,'--experimental-v2',
                             '--data-root',str(root),'--output',str(dest),
                             '--clients',str(CLIENTS),'--keys',str(KEYS),'--value-bytes',str(SIZE),
-                            '--operations',str(OPS)],cwd=candidate,env=env,stdout=log,stderr=subprocess.STDOUT,
-                           check=True,timeout=14400)
+                            '--operations',str(OPS)],cwd=candidate,env=env,log=log,timeout=14400)
         path=dest/'v2-nvme-matrix.json'
         data,matrix_hash=report_snapshot(path)
         rows=hardware(data,SHA)
@@ -253,6 +304,34 @@ class Tests(unittest.TestCase):
         self.assertEqual(out['cases'][2]['metrics']['max_allocated_to_payload_ratio']['status'],'FAIL')
         for bad in (rows[:-1],rows+[rows[0]]):
             with self.assertRaises(ValueError):performance_diagnostics(policy,bad)
+    @unittest.skipUnless(sys.platform=='linux','Linux process group test')
+    def test_process_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);marker=root/'child.pid'
+            # Both parent and child ignore TERM; force the KILL fallback.
+            child='import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(60)'
+            source=('import pathlib,subprocess,sys,signal,time;'
+                    'signal.signal(signal.SIGTERM,signal.SIG_IGN);'
+                    'p=subprocess.Popen([sys.executable,"-c",'+repr(child)+']);'
+                    'pathlib.Path('+repr(str(marker))+').write_text(str(p.pid));time.sleep(60)')
+            with (root/'log').open('w') as log:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    native_process_group([sys.executable,'-c',source],cwd=root,env=os.environ,log=log,timeout=2,grace=.2)
+                self.assertTrue(marker.exists())
+                pid=int(marker.read_text());deadline=time.monotonic()+5
+                while True:
+                    try:state=(pathlib.Path('/proc')/str(pid)/'stat').read_text().rsplit(')',1)[1].split()[0]
+                    except FileNotFoundError:break
+                    if state in ('Z','X','x'):break
+                    self.assertLess(time.monotonic(),deadline,'child still live')
+                    time.sleep(.05)
+                native_process_group([sys.executable,'-c','pass'],cwd=root,env=os.environ,log=log,timeout=5)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    native_process_group([sys.executable,'-c','raise SystemExit(7)'],cwd=root,env=os.environ,log=log,timeout=5)
+                # A successful leader with a still-running descendant fails.
+                orphan='import subprocess,sys;subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"])'
+                with self.assertRaises(ValueError):
+                    native_process_group([sys.executable,'-c',orphan],cwd=root,env=os.environ,log=log,timeout=5,grace=.1)
     def test_cleanup_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp)/'data';root.mkdir()
