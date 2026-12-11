@@ -47,27 +47,58 @@ fn reject_v1(db:&Database)->Result<()>{
     Ok(())
 }
 fn open(path:&str,page_cache:usize)->Result<Database>{
-        let db = Database::builder().set_cache_size(page_cache).create(path)?;
-        reject_v2(&db)?;
-        // Upgrade an old v1 database once, without loading the dataset into RAM.
-        let txn = db.begin_write()?;
-        {
-            let t=txn.open_table(TABLE)?;
-            let mut index=txn.open_table(EXPIRY)?;
-            let mut meta=txn.open_table(META)?;
-            let initialized=meta.get(USED)?.is_some();
-            if !initialized {
-                let mut total=0u64;
-                for row in t.iter()? {
-                    let (k,v)=row?; let expiry=metadata(k.value(),v.value())?.expires_ms;
-                    total=total.checked_add((k.value().len()+v.value().len()) as u64).ok_or_else(|| anyhow!("size overflow"))?;
-                    if let Some(ts)=expiry { let ik=expiry_key(ts,k.value()); index.insert(ik.as_slice(),0u8)?; }
-                }
-                meta.insert(USED,total)?;
+    use redb::TableHandle;
+    let db=Database::builder().set_cache_size(page_cache).create(path)?;
+    reject_v2(&db)?;
+    // Classify before opening any table in a write transaction: redb's
+    // open_table on a writer creates missing tables. Only a fresh schema
+    // or the original entries-only V1 schema may be initialized.
+    let (entries,expiry,meta)={
+        let tx=db.begin_read()?;
+        let mut flags=(false,false,false);
+        for table in tx.list_tables()?{
+            match table.name(){
+                "entries_v1"=>flags.0=true,
+                "expiry_v1"=>flags.1=true,
+                "meta_v1"=>flags.2=true,
+                _=>bail!("unrecognized V1 database table"),
             }
         }
-        txn.commit()?;
- Ok(db)
+        flags
+    };
+    if entries&&expiry&&meta{
+        // A current schema must already have all typed tables and quota.
+        // Do not recreate missing metadata or commit an empty writer on open.
+        let tx=db.begin_read()?;
+        tx.open_table(TABLE)?;
+        tx.open_table(EXPIRY)?;
+        let m=tx.open_table(META)?;
+        anyhow::ensure!(m.get(USED)?.is_some(),"missing quota metadata; verify database");
+        drop(m);drop(tx);
+        return Ok(db);
+    }
+    anyhow::ensure!(!expiry&&!meta,"incomplete V1 schema; verify database");
+    // Empty database or original entries-only schema. Upgrade in one
+    // transaction, streaming old entries without materializing payloads.
+    let txn=db.begin_write()?;
+    {
+        let t=txn.open_table(TABLE)?;
+        let mut index=txn.open_table(EXPIRY)?;
+        let mut meta=txn.open_table(META)?;
+        let mut total=0u64;
+        for row in t.iter()?{
+            let(k,v)=row?;
+            let entry=metadata(k.value(),v.value())?;
+            total=total.checked_add(entry.logical_bytes).ok_or_else(||anyhow!("size overflow"))?;
+            if let Some(ts)=entry.expires_ms{
+                let ik=expiry_key(ts,k.value());
+                anyhow::ensure!(index.insert(ik.as_slice(),0u8)?.is_none(),"duplicate legacy expiry");
+            }
+        }
+        meta.insert(USED,total)?;
+    }
+    txn.commit()?;
+    Ok(db)
 }
 /// Read a single entry without exposing a read transaction to the caller.
 fn read_entry(db:&Database,key:&[u8])->Result<Option<Entry>> {
@@ -541,6 +572,55 @@ impl Transaction for DiskTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v1_open_distinguishes_legacy_and_corrupt_current_schema()->Result<()>{
+        use redb::TableHandle;
+        let root=std::env::temp_dir().join(format!("rustcache-schema-open-{}-{}",std::process::id(),rustcache_expiration::now_ms()));
+        std::fs::create_dir(&root)?;
+        let result=(||->Result<()>{
+            let legacy=root.join("legacy.redb");
+            {
+                let db=Database::create(&legacy)?;
+                let tx=db.begin_write()?;
+                {
+                    let mut t=tx.open_table(TABLE)?;
+                    let mut raw=100u64.to_be_bytes().to_vec();raw.extend_from_slice(b"old");
+                    t.insert(b"k".as_slice(),raw.as_slice())?;
+                }
+                tx.commit()?;
+            }
+            let disk=Disk::open(legacy.to_str().unwrap(),8*1024*1024)?;
+            let expected=Integrity{entries:1,ttl_entries:1,logical_bytes:12};
+            assert_eq!(disk.verify()?,expected);drop(disk);
+            let disk=Disk::open(legacy.to_str().unwrap(),8*1024*1024)?;
+            assert_eq!(disk.verify()?,expected);drop(disk);
+            for mode in 0..4{
+                let path=root.join(format!("corrupt-{mode}.redb"));
+                let disk=Disk::open(path.to_str().unwrap(),8*1024*1024)?;
+                let tx=disk.db.begin_write()?;
+                match mode{
+                    0=>{tx.delete_table(TABLE)?;}
+                    1=>{tx.delete_table(EXPIRY)?;}
+                    2=>{tx.delete_table(META)?;}
+                    _=>{let mut m=tx.open_table(META)?;m.remove(USED)?;}
+                }
+                tx.commit()?;drop(disk);
+                let table_names=|db:&Database|->Result<Vec<String>>{
+                    let tx=db.begin_read()?;
+                    let mut names:Vec<_>=tx.list_tables()?.map(|t|t.name().to_owned()).collect();
+                    names.sort();Ok(names)
+                };
+                let db=Database::open(&path)?;
+                let names=table_names(&db)?;drop(db);
+                assert!(Disk::open(path.to_str().unwrap(),8*1024*1024).is_err(),"mode={mode}");
+                let db=Database::open(&path)?;
+                assert_eq!(table_names(&db)?,names);
+                if mode==3{let tx=db.begin_read()?;assert!(tx.open_table(META)?.get(USED)?.is_none());}
+            }
+            Ok(())
+        })();
+        let _=std::fs::remove_dir_all(root);result
+    }
     #[test]
     fn expiry_only_rejects_missing_and_orphan_index_rows()->Result<()>{
         let path=std::env::temp_dir().join(format!("rustcache-expiry-corrupt-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
