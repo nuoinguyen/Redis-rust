@@ -717,6 +717,7 @@ impl<B:Backend> Store<B> {
         self.metrics.auth_failures.fetch_add(1,Ordering::Relaxed);
         if close{self.metrics.auth_limit_disconnects.fetch_add(1,Ordering::Relaxed);}
     }
+    pub fn note_auth_timeout(&self){self.metrics.auth_timeout_disconnects.fetch_add(1,Ordering::Relaxed);}
     pub fn note_response_timeout(&self){self.metrics.response_timeouts.fetch_add(1,Ordering::Relaxed);}
     pub fn note_request_rejection(&self){self.metrics.request_admission_rejections.fetch_add(1,Ordering::Relaxed);}
     pub fn note_group_admission_rejection(&self){
@@ -735,7 +736,7 @@ impl<B:Backend> Store<B> {
         for (key,kind,suffix) in [
             ("storage_format_version","gauge",""),("storage_chunk_bytes","gauge",""),("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),("page_cache_configured_bytes","gauge",""),("page_cache_metrics_available","gauge",""),("page_cache_evictions","counter","_total"),
             ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
-            ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("auth_failures","counter","_total"),("auth_limit_disconnects","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
+            ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("auth_failures","counter","_total"),("auth_limit_disconnects","counter","_total"),("auth_timeout_disconnects","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
             ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_entry_limit_bytes","gauge",""),("l1_write_allocate","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
             ("l1_hits","counter","_total"),("l1_misses","counter","_total"),("metadata_reads","counter","_total"),("metadata_disk_reads","counter","_total"),("metadata_mutations","counter","_total"),("expiry_only_commits","counter","_total"),("mget_disk_batches","counter","_total"),("mget_disk_keys","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
@@ -774,7 +775,7 @@ impl<B:Backend> Store<B> {
         output.push_str(&format!("l1_capacity_bytes:{}\r\nl1_entry_limit_bytes:{}\r\nl1_write_allocate:{}\r\n",self.cache_capacity,self.cache_entry_limit,self.cache_write_allocate as u8));
         output.push_str(&format!("lfu_tracking_bytes:{}\r\n",self.frequency.as_ref().map_or(0,Frequency::tracking_bytes)));
         for (name,counter) in [
-            ("active_request_slots",&self.metrics.active_request_slots),("active_request_peak",&self.metrics.active_request_peak),("request_slot_limit",&self.metrics.request_slot_limit),("request_admission_rejections",&self.metrics.request_admission_rejections),("response_timeouts",&self.metrics.response_timeouts),("auth_failures",&self.metrics.auth_failures),("auth_limit_disconnects",&self.metrics.auth_limit_disconnects),("planned_memory_mb",&self.metrics.planned_memory_mb),("memory_budget_mb",&self.metrics.memory_budget_mb),
+            ("active_request_slots",&self.metrics.active_request_slots),("active_request_peak",&self.metrics.active_request_peak),("request_slot_limit",&self.metrics.request_slot_limit),("request_admission_rejections",&self.metrics.request_admission_rejections),("response_timeouts",&self.metrics.response_timeouts),("auth_failures",&self.metrics.auth_failures),("auth_limit_disconnects",&self.metrics.auth_limit_disconnects),("auth_timeout_disconnects",&self.metrics.auth_timeout_disconnects),("planned_memory_mb",&self.metrics.planned_memory_mb),("memory_budget_mb",&self.metrics.memory_budget_mb),
             ("disk_reserve_rejections",&self.metrics.disk_reserve_rejections),("disk_sample_errors",&self.metrics.disk_sample_errors),
             ("metadata_reads",&self.metrics.metadata_reads),("metadata_disk_reads",&self.metrics.metadata_disk_reads),("metadata_mutations",&self.metrics.metadata_mutations),("expiry_only_commits",&self.metrics.expiry_only_commits),("mget_disk_batches",&self.metrics.mget_disk_batches),("mget_disk_keys",&self.metrics.mget_disk_keys),
             ("l1_pressure_sweeps",&self.metrics.l1_pressure_sweeps),("l1_admission_skips",&self.metrics.l1_admission_skips),

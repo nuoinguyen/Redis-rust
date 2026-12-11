@@ -7,6 +7,7 @@ use rustcache_core::Group;
 use std::{sync::Arc,time::Duration};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt,AsyncWrite},net::TcpStream,sync::{Semaphore,OwnedSemaphorePermit},time::{timeout,timeout_at,Instant}};
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const RECEIVE_CHUNK:usize=8192;
 const LARGE_RECEIVE_FRAME:usize=64*1024;
 // Called only at a completed-frame boundary, after the response and
@@ -99,7 +100,13 @@ impl<B:Backend> RequestBudget<B> {
         }
     }
 }
-pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Store<B>>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group<B>>, budget:Arc<RequestBudget<B>>,auth_max_failures:u32) -> Result<()> {
+pub async fn connection<B:Backend+'static>(socket: TcpStream, store: Arc<Store<B>>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group<B>>, budget:Arc<RequestBudget<B>>,auth_max_failures:u32) -> Result<()> {
+    connection_with_auth_timeout(socket,store,work,password,frame_timeout,response_timeout,group,budget,auth_max_failures,AUTH_TIMEOUT).await
+}
+// An absolute unauthenticated interval, independent of per-frame and idle
+// deadlines. Successful AUTH clears it; a later failed reauthentication
+// starts a new interval. Rejected commands never extend an interval.
+async fn connection_with_auth_timeout<B:Backend+'static>(mut socket: TcpStream, store: Arc<Store<B>>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group<B>>, budget:Arc<RequestBudget<B>>,auth_max_failures:u32,auth_timeout:Duration) -> Result<()> {
     socket.set_nodelay(true)?;
     // On cancellation, drop receive allocation before the connection lease.
     let mut lease:Option<Arc<RequestLease<B>>>=None;
@@ -107,11 +114,13 @@ pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Sto
     let mut decoder=Decoder::default();
     let mut input = [0u8; RECEIVE_CHUNK];
     let mut authorized = password.is_none();
+    let mut auth_deadline=(!authorized).then(||Instant::now()+auth_timeout);
     let mut auth_failures=0u32;
     let mut frame_started:Option<Instant>=None;
     let mut client_name: Option<Vec<u8>> = None;
     let mut client_info: [Option<Vec<u8>>; 2] = [None,None];
     loop {
+        if auth_deadline.is_some_and(|d|Instant::now()>=d){store.note_auth_timeout();return Ok(());}
         let before_decode=buffer.len();
         let (args,consumed) = match decoder.decode_shared(&mut buffer) {
             Ok(Some(a)) => {frame_started=None;(a,before_decode-buffer.len())},
@@ -120,22 +129,34 @@ pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Sto
                 let limit = (MAX_FRAME-buffer.len()).min(input.len());
                 let idle=Instant::now()+IO_TIMEOUT;
                 let deadline=if buffer.is_empty(){idle}else{(*frame_started.get_or_insert_with(Instant::now)+frame_timeout).min(idle)};
-                let n = timeout_at(deadline, socket.read(&mut input[..limit])).await??;
+                let deadline=auth_deadline.map_or(deadline,|d|d.min(deadline));
+                let n=match timeout_at(deadline,socket.read(&mut input[..limit])).await{
+                    Ok(result)=>result?,
+                    Err(_) if auth_deadline.is_some_and(|d|Instant::now()>=d)=>{store.note_auth_timeout();return Ok(());}
+                    Err(e)=>return Err(e.into()),
+                };
                 if n == 0 { return Ok(()); }
                 if lease.is_none(){
                     lease=budget.acquire();
                     if lease.is_none(){
                         // The stream may contain a partial command. Do not
                         // attempt to resynchronize or execute any of its bytes.
-                        timeout(IO_TIMEOUT,socket.write_all(b"-BUSY active request memory budget exhausted\r\n")).await??;
+                        let deadline=Instant::now()+response_timeout;
+                        timeout_at(auth_deadline.map_or(deadline,|d|d.min(deadline)),socket.write_all(b"-BUSY active request memory budget exhausted\r\n")).await??;
                         return Ok(());
                     }
                 }
                 if buffer.is_empty(){frame_started=Some(Instant::now());}
                 buffer.extend_from_slice(&input[..n]); continue;
             }
-            Err(_) => { timeout(IO_TIMEOUT, socket.write_all(b"-ERR Protocol error\r\n")).await??; return Ok(()); }
+            Err(_) => {
+                let deadline=Instant::now()+response_timeout;
+                timeout_at(auth_deadline.map_or(deadline,|d|d.min(deadline)),socket.write_all(b"-ERR Protocol error\r\n")).await??;
+                return Ok(());
+            }
         };
+        // A complete buffered frame must not bypass an expired AUTH deadline.
+        if auth_deadline.is_some_and(|d|Instant::now()>=d){store.note_auth_timeout();return Ok(());}
         // Keep transient argument ownership inside the dispatch scope.
         // AUTH/CLIENT/pressure rejection may leave args unmoved; dropping
         // them here prevents releasing a lease while they still pin a frame.
@@ -148,6 +169,7 @@ pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Sto
         else if cmd == b"AUTH" {
             let reply=rustcache_security::authenticate(password.as_deref().map(Vec::as_slice),&args,&mut authorized);
             if password.is_some(){
+                if authorized{auth_deadline=None;}else{auth_deadline.get_or_insert_with(||Instant::now()+auth_timeout);}
                 if matches!(&reply,Reply::Simple(_)){auth_failures=0;}
                 else{
                     auth_failures=auth_failures.saturating_add(1);
@@ -188,10 +210,12 @@ pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Sto
         };
         let segments=reply.wire_segments();
         // One deadline for the entire reply, not a renewed timeout per slice.
-        match timeout(response_timeout,write_segments(&mut socket,&segments)).await {
+        let deadline=Instant::now()+response_timeout;
+        match timeout_at(auth_deadline.map_or(deadline,|d|d.min(deadline)),write_segments(&mut socket,&segments)).await {
             Ok(result)=>result?,
             Err(_)=>{
-                store.note_response_timeout();
+                if auth_deadline.is_some_and(|d|Instant::now()>=d){store.note_auth_timeout();}
+                else{store.note_response_timeout();}
                 // A partial RESP reply is not recoverable on this stream.
                 return Ok(());
             }
@@ -300,6 +324,56 @@ mod tests {
         }.await;
         let _=std::fs::remove_file(path);
         result
+    }
+    #[tokio::test]
+    async fn unauthenticated_deadline_is_absolute_and_reauth_rearms()->Result<()>{
+        use tokio::{net::TcpListener,io::{BufReader,AsyncBufReadExt}};
+        use std::time::{SystemTime,UNIX_EPOCH};
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path=std::env::temp_dir().join(format!("rustcache-auth-deadline-{}-{stamp}.redb",std::process::id()));
+        let result=async{
+            let store=Arc::new(Store::open(path.to_str().unwrap(),8*1024*1024,0,1024*1024,0,false)?);
+            let budget=Arc::new(RequestBudget::new(store.clone(),1));
+            let work=Arc::new(Semaphore::new(1));
+            let password=Arc::new(b"secret".to_vec());
+            let auth=Duration::from_millis(400);
+            let listener=TcpListener::bind("127.0.0.1:0").await?;
+            let address=listener.local_addr()?;
+            let run=|socket,store:Arc<Store>,budget:Arc<RequestBudget>,work:Arc<Semaphore>,password:Arc<Vec<u8>>|{
+                tokio::spawn(connection_with_auth_timeout(socket,store,work,Some(password),Duration::from_secs(5),Duration::from_secs(5),None,budget,5,auth))
+            };
+            let mut client=BufReader::new(TcpStream::connect(address).await?);
+            let (socket,_)=listener.accept().await?;
+            let task=run(socket,store.clone(),budget.clone(),work.clone(),password.clone());
+            let mut line=String::new();
+            for _ in 0..3{
+                client.get_mut().write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+                line.clear();timeout(Duration::from_secs(2),client.read_line(&mut line)).await??;
+                assert!(line.starts_with("-NOAUTH"));
+            }
+            // A nonempty partial frame retains the active request slot.
+            client.get_mut().write_all(b"*2\r\n$4\r\nAUTH\r\n$6\r\nsec").await?;
+            timeout(Duration::from_secs(2),task).await???;
+            line.clear();assert_eq!(timeout(Duration::from_secs(2),client.read_line(&mut line)).await??,0);
+            assert_eq!(budget.slots.available_permits(),1);
+            let mut client=BufReader::new(TcpStream::connect(address).await?);
+            let (socket,_)=listener.accept().await?;
+            let task=run(socket,store.clone(),budget.clone(),work,password);
+            client.get_mut().write_all(b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n").await?;
+            line.clear();timeout(Duration::from_secs(2),client.read_line(&mut line)).await??;assert_eq!(line,"+OK\r\n");
+            tokio::time::sleep(auth+Duration::from_millis(100)).await;
+            client.get_mut().write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+            line.clear();timeout(Duration::from_secs(2),client.read_line(&mut line)).await??;assert_eq!(line,"+PONG\r\n");
+            client.get_mut().write_all(b"*2\r\n$4\r\nAUTH\r\n$3\r\nbad\r\n").await?;
+            line.clear();timeout(Duration::from_secs(2),client.read_line(&mut line)).await??;assert!(line.starts_with("-WRONGPASS"));
+            timeout(Duration::from_secs(2),task).await???;
+            line.clear();assert_eq!(timeout(Duration::from_secs(2),client.read_line(&mut line)).await??,0);
+            assert_eq!(budget.slots.available_permits(),1);
+            assert!(String::from_utf8(store.info()?)?.contains("auth_timeout_disconnects:2\r\n"));
+            assert!(store.prometheus()?.contains("rustcache_auth_timeout_disconnects_total 2\n"));
+            Ok(())
+        }.await;
+        let _=std::fs::remove_file(path);result
     }
     #[tokio::test]
     async fn stalled_response_has_absolute_deadline(){
