@@ -1,0 +1,15 @@
+name: Physical hardware runner contract tests
+on:
+  push:
+    branches: ['acceptance/v2-physical-hardware']
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B tests/acceptance/runtime_prune_full_scale.py --self-test

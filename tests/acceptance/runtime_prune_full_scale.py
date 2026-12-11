@@ -1,0 +1,178 @@
+"""Manual exact-archive full-scale experiment on a dedicated Linux Docker host.
+
+Download both artifacts from a successful, exact experiment workflow run.
+No production endpoint, no image rebuild, no release authorization.
+"""
+import argparse,hashlib,json,os,pathlib,re,subprocess,sys,tempfile,unittest
+from live_library_observation import SHA,IMAGE,require
+from runtime_prune_soak import qualify,hashfile,load
+
+REPO='nuoinguyen/Redis-rust'
+WORKFLOW='.github/workflows/v2-live-library-observation.yml'
+BRANCH='experiment/v2-live-library-observation'
+PRODUCER='frozen-v2-live-library-observation'
+SOAK='physical-v2-experimental-soak'
+MIB=1024*1024
+
+def cmd(args,*,cwd=None,timeout=120):
+    return subprocess.check_output(args,text=True,cwd=cwd,timeout=timeout).strip()
+
+def check_run(run,source_sha,run_id):
+    require(type(run_id) is int and run_id>0 and run['id']==run_id,'run identity mismatch')
+    require(re.fullmatch('[0-9a-f]{40}',source_sha) is not None,'invalid experiment source SHA')
+    require(run['head_sha']==source_sha and run['head_branch']==BRANCH and run['path']==WORKFLOW,'workflow source mismatch')
+    require(run['head_repository']['full_name']==REPO and run['repository']['full_name']==REPO,'repository mismatch')
+    require(run['status']=='completed' and run['conclusion']=='success' and run['event']=='push','experiment workflow not successful')
+
+def check_jobs(jobs):
+    required={
+        'observe':('Construct and regress physically filtered runtime without rebuilding Rust','Run actions/upload-artifact@v4'),
+        'physical-soak':('Run exact retained physical image soak','Run actions/upload-artifact@v4')
+    }
+    for name,steps in required.items():
+        matched=[j for j in jobs if j['name']==name]
+        require(len(matched)==1,'missing or duplicate job: '+name)
+        job=matched[0]
+        require(job['status']=='completed' and job['conclusion']=='success','unsuccessful job: '+name)
+        for step in steps:
+            found=[s for s in job['steps'] if s['name']==step]
+            require(len(found)==1 and found[0]['status']=='completed' and found[0]['conclusion']=='success','unsuccessful step: '+step)
+
+def download(root,source_sha,run_id):
+    prefix=f'repos/{REPO}/actions/runs/{run_id}'
+    run=json.loads(cmd(['gh','api',prefix]));check_run(run,source_sha,run_id)
+    job_data=json.loads(cmd(['gh','api',prefix+'/jobs?per_page=100']))
+    require(job_data['total_count']==len(job_data['jobs']),'incomplete job listing')
+    check_jobs(job_data['jobs'])
+    artifacts=json.loads(cmd(['gh','api',prefix+'/artifacts?per_page=100']))
+    require(artifacts['total_count']==len(artifacts['artifacts']),'incomplete artifact listing')
+    ids={}
+    for name,folder in ((PRODUCER,'producer'),(SOAK,'soak')):
+        matches=[x for x in artifacts['artifacts'] if x['name']==name]
+        require(len(matches)==1 and matches[0]['expired'] is False and matches[0]['size_in_bytes']>0,'missing current artifact: '+name)
+        ids[name]=matches[0]['id']
+        dest=root/folder;dest.mkdir(mode=0o700)
+        cmd(['gh','run','download',str(run_id),'--repo',REPO,'--name',name,'--dir',str(dest)],timeout=600)
+    return ids
+
+def verify_soak(root,producer,producer_path,paired,source_sha,run_id):
+    from audited_soak import bind_report
+    result_path=root/'physical-soak-experiment.json';result=load(result_path)
+    for k,v in {
+        'candidate_sha':SHA,'experiment_source_sha':source_sha,'experiment_run_id':run_id,
+        'complete':True,'release_authorized':False,'image_id':producer['image_id'],
+        'archive_sha256':producer['archive_sha256'],'retained_archive_sha256':producer['retained_archive']['sha256'],
+        'derived_scan_sha256':paired['derived']['scan_sha256'],'producer_report_sha256':hashfile(producer_path),
+        'paired_rescan_sha256':producer['paired_rescan_sha256'],'security_status':paired['derived']['status']
+    }.items():
+        require(type(result[k]) is type(v) and result[k]==v,'soak binding mismatch: '+k)
+    require(not any(k in result for k in ('error','cleanup_error','cleanup_errors')),'soak reported errors')
+    raw_path=root/'physical-soak.raw.json';raw=load(raw_path);h=hashfile(raw_path)
+    require(h==result['raw_sha256'],'raw soak hash mismatch')
+    validated=bind_report(raw,{'image_id':producer['image_id'],'image_archive_sha256':producer['archive_sha256'],
+                               'scan_sha256':paired['derived']['scan_sha256']},SHA,run_id,h)
+    require(validated['operations']==result['operations'] and validated['verified_records']==result['verified_records'],'soak counters mismatch')
+    return hashfile(result_path),h
+
+def validate_dataset(value,image_id,tolerance):
+    from full_scale import validate_report
+    require(value['image_id']==image_id and value['image_revision']==SHA,'full-scale image identity mismatch')
+    return validate_report(value,SHA,tolerance*MIB,'v2')
+
+def run(a):
+    require(a.dedicated_disposable_host,'explicit dedicated disposable host confirmation required')
+    require(0<=a.peak_tolerance_mib<=4,'invalid peak tolerance')
+    require(sys.platform=='linux','Linux host required')
+    candidate=a.candidate.resolve(strict=True)
+    require(cmd(['git','rev-parse','HEAD'],cwd=candidate)==SHA and not cmd(['git','status','--porcelain','--untracked-files=all'],cwd=candidate),'frozen checkout not clean')
+    require(not os.environ.get('DOCKER_HOST') and not os.environ.get('DOCKER_CONTEXT'),'explicit remote Docker configuration not supported')
+    context=json.loads(cmd(['docker','context','inspect']))[0]
+    require(context['Endpoints']['docker']['Host']=='unix:///var/run/docker.sock','local Docker socket required')
+    sys.path[:0]=[str(candidate/'tests'),str(candidate/'tests/acceptance')]
+    from full_scale import DATASET,MEMORY,CLIENTS,PAGE,HOT,FLOOR
+    output=a.output.resolve()
+    require(not output.is_relative_to(candidate),'evidence must be outside frozen checkout')
+    output.mkdir(mode=0o700)
+    report={'candidate_sha':SHA,'experiment_source_sha':a.source_sha,'experiment_run_id':a.run_id,
+            'status':'EXPERIMENT_ONLY','complete':False,'release_authorized':False,
+            'scope':'full-scale dataset on exact retained physical image; native NVMe and manual security approval separate'}
+    tag=None;loaded=False
+    try:
+        info=json.loads(cmd(['docker','info','--format','{{json .}}']))
+        require(info['OSType']=='linux' and str(info['CgroupVersion'])=='2','Linux Docker cgroup v2 required')
+        require(info['MemTotal']>=4*1024*MIB and info['NCPU']>=4,'insufficient dedicated host capacity')
+        report['host_inventory']={k:info.get(k) for k in ('Name','OperatingSystem','KernelVersion','NCPU','MemTotal','Driver','DockerRootDir')}
+        # Actual free space in the disposable volume is checked again by
+        # the frozen dataset runner before it starts writing.
+        report['required_volume_free_bytes']=FLOOR
+        report['artifact_ids']=download(output,a.source_sha,a.run_id)
+        p=output/'producer'/'prune-experiment'
+        producer,archive,paired,tag=qualify(p,a.source_sha,a.run_id)
+        soak_hash,raw_hash=verify_soak(output/'soak',producer,p/'prune-experiment.json',paired,a.source_sha,a.run_id)
+        iid=producer['image_id']
+        report.update(image_id=iid,archive_sha256=producer['archive_sha256'],
+                      retained_archive_sha256=producer['retained_archive']['sha256'],
+                      derived_scan_sha256=paired['derived']['scan_sha256'],
+                      security_status=paired['derived']['status'],
+                      producer_report_sha256=hashfile(p/'prune-experiment.json'),
+                      soak_report_sha256=soak_hash,raw_soak_sha256=raw_hash)
+        # Do not overwrite an existing tag on the dedicated host.
+        existing=cmd(['docker','image','ls','--filter','reference='+tag,'--format','{{.ID}}'])
+        require(not existing,'experiment tag already exists')
+        subprocess.run(['docker','load','-i',str(archive)],check=True,timeout=600);loaded=True
+        image=json.loads(cmd(['docker','image','inspect',tag]))[0]
+        require(image['Id']==iid and image['RootFS']['Layers']==producer['diff_ids'] and
+                image['Config']['Labels']['org.opencontainers.image.revision']==SHA,'loaded image identity mismatch')
+        raw=output/'physical-full-scale.raw.json'
+        env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
+        env['GITHUB_SHA']=SHA
+        with (output/'dataset.log').open('x') as log:
+            subprocess.run([sys.executable,'-B',str(candidate/'tests/dataset_stress.py'),
+                            '--image',iid,'--storage-format','v2','--require-image-revision',
+                            '--dataset-mib',str(DATASET),'--memory-mib',str(MEMORY),'--clients',str(CLIENTS),
+                            '--payload-pattern','shake256','--page-cache-mib',str(PAGE),'--hot-cache-mib',str(HOT),
+                            '--max-peak-overshoot-mib',str(a.peak_tolerance_mib),'--output',str(raw)],
+                           cwd=candidate,env=env,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=14400)
+        report['dataset_evidence']=validate_dataset(load(raw),iid,a.peak_tolerance_mib)
+        report['dataset_sha256']=hashfile(raw)
+        report['complete']=True
+    except Exception as exc:
+        report['error']=str(exc);raise
+    finally:
+        error=None
+        if loaded:
+            try:subprocess.run(['docker','image','rm',tag],check=True,timeout=120)
+            except Exception as exc:error=str(exc);report.update(complete=False,cleanup_error=error)
+        with (output/'physical-full-scale-experiment.json').open('x') as f:json.dump(report,f,indent=2,allow_nan=False)
+        if error:raise RuntimeError(error)
+
+class Tests(unittest.TestCase):
+    def test_run_identity(self):
+        sha='a'*40
+        run={'id':1,'head_sha':sha,'head_branch':BRANCH,'path':WORKFLOW,'head_repository':{'full_name':REPO},
+             'repository':{'full_name':REPO},'status':'completed','conclusion':'success','event':'push'}
+        check_run(run,sha,1)
+        for change in ({'id':2},{'head_sha':'b'*40},{'head_branch':'master'},{'path':'other'},
+                       {'conclusion':'failure'},{'status':'in_progress'},{'repository':{'full_name':'other/repo'}}):
+            with self.assertRaises(ValueError):check_run(dict(run,**change),sha,1)
+    def test_job_gate(self):
+        def job(name,step):
+            return {'name':name,'status':'completed','conclusion':'success',
+                    'steps':[{'name':s,'status':'completed','conclusion':'success'} for s in (step,'Run actions/upload-artifact@v4')]}
+        jobs=[job('observe','Construct and regress physically filtered runtime without rebuilding Rust'),
+              job('physical-soak','Run exact retained physical image soak')]
+        check_jobs(jobs)
+        with self.assertRaises(ValueError):check_jobs(jobs[:1])
+        with self.assertRaises(ValueError):check_jobs(jobs+[jobs[0]])
+        jobs[1]['steps'][1]['conclusion']='failure'
+        with self.assertRaises(ValueError):check_jobs(jobs)
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--candidate',type=pathlib.Path);p.add_argument('--source-sha');p.add_argument('--run-id',type=int)
+    p.add_argument('--output',type=pathlib.Path);p.add_argument('--peak-tolerance-mib',type=int,default=0)
+    p.add_argument('--dedicated-disposable-host',action='store_true');p.add_argument('--self-test',action='store_true')
+    a=p.parse_args()
+    if a.self_test:unittest.main(argv=[sys.argv[0]])
+    else:
+        p.error('candidate, source SHA, run ID and output required') if None in (a.candidate,a.source_sha,a.run_id,a.output) else run(a)
