@@ -136,12 +136,22 @@ fn mutate_borrowed<'a>(quota:u64,tx:&WriteTransaction,changes:impl IntoIterator<
                     None=>(None,new.is_none(),false)
                 }
             };
-            if unchanged {continue;}
             let new_expiry=new.and_then(|e|e.expires_ms);
-            if old_expiry!=new_expiry {
-                if let Some(ts)=old_expiry {let ik=expiry_key(ts,k);index.remove(ik.as_slice())?;}
-                if let Some(ts)=new_expiry {let ik=expiry_key(ts,k);index.insert(ik.as_slice(),0u8)?;}
+            anyhow::ensure!(new_expiry!=Some(0),"invalid expiry sentinel");
+            if let Some(ts)=old_expiry{
+                let ik=expiry_key(ts,k);
+                if old_expiry==new_expiry{
+                    anyhow::ensure!(index.get(ik.as_slice())?.is_some(),"missing expiry index");
+                }else{
+                    anyhow::ensure!(index.remove(ik.as_slice())?.is_some(),"missing expiry index");
+                }
             }
+            if old_expiry!=new_expiry{
+                if let Some(ts)=new_expiry{
+                    anyhow::ensure!(index.insert(expiry_key(ts,k).as_slice(),0u8)?.is_none(),"orphan destination expiry");
+                }
+            }
+            if unchanged {continue;}
             if let Some(e)=new {
                 // Write the existing v1 encoding directly into redb's reserved
                 // value buffer. Every byte is initialized before the guard drops.
@@ -696,6 +706,44 @@ mod tests {
             assert_eq!(tx.stage(1024,&clear)?,Stage::Applied);tx.commit()?;
             assert_eq!(db.verify()?.ttl_entries,0);
             assert_eq!(db.verify()?.logical_bytes,15);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn batch_stage_rejects_invalid_expiry_and_index_inconsistency()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-batch-expiry-integrity-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let db=Disk::open(path.to_str().unwrap(),8*1024*1024)?;
+            let make=|expiry:u64|->Result<Entry>{
+                let mut bytes=expiry.to_be_bytes().to_vec();bytes.extend_from_slice(b"old");Entry::decode(&bytes)
+            };
+            let seed=Mutations::from([(b"z".to_vec(),Some(make(100)?))]);
+            let tx=db.begin()?;assert_eq!(tx.stage(1024,&seed)?,Stage::Applied);tx.commit()?;
+            let before=db.verify()?;
+            for mode in 0..4{
+                let tx=db.begin()?;
+                if mode==1||mode==2{
+                    let mut index=tx.tx.open_table(EXPIRY)?;
+                    index.remove(expiry_key(100,b"z").as_slice())?;
+                }
+                if mode==3{
+                    let mut index=tx.tx.open_table(EXPIRY)?;
+                    index.insert(expiry_key(200,b"z").as_slice(),0u8)?;
+                }
+                let entry=match mode{
+                    0=>{let mut e=make(0)?;e.expires_ms=Some(0);Some(e)}
+                    1=>Some(make(100)?),
+                    2=>None,
+                    _=>Some(make(200)?),
+                };
+                // The first row is staged before the invalid final row.
+                let changes=Mutations::from([(b"a".to_vec(),Some(make(0)?)),(b"z".to_vec(),entry)]);
+                assert!(tx.stage(1024,&changes).is_err());
+                assert!(tx.commit().is_err());
+                assert!(db.read(b"a")?.is_none());assert_eq!(db.verify()?,before);
+                assert_eq!(db.read(b"z")?.unwrap().expires_ms,Some(100));
+            }
             Ok(())
         })();
         let _=std::fs::remove_file(path);result

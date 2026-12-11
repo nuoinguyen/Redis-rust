@@ -7,6 +7,7 @@ import argparse,collections,hashlib,json,pathlib,re
 from evidence import require,equal
 from image_audit import validate_scan,triage_findings,SEVERITIES
 from v2_release_gate import image_security
+from runtime_sbom import package_components
 
 def register(scan_bytes,summary,sha):
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA')
@@ -24,13 +25,16 @@ def register(scan_bytes,summary,sha):
     for k,v in counts.items():equal(summary[k],v,k)
     equal(summary['triage'],triage_findings(raw),'triage')
     findings=[];seen=set();inventory={}
+    # Reuse the scanner inventory parser that reconstructs Debian epochs
+    # from PURL and verifies the exact package ID. Version alone is not
+    # canonical and may not even be present in a Trivy package row.
+    for pkg in package_components(raw,summary['os_packages']):
+        name,version=pkg['name'],pkg['version']
+        pid=name+'@'+version
+        require(pid not in inventory,'duplicate package ID')
+        inventory[pid]=(name,version)
     for row in raw['Results']:
         if row.get('Class')!='os-pkgs':continue
-        for pkg in row['Packages']:
-            pid=pkg['ID'];name=pkg['Name'];version=pkg['Version']
-            require(all(type(v) is str and v for v in (pid,name,version)),'invalid package identity')
-            require(pid not in inventory,'duplicate package ID')
-            inventory[pid]=(name,version)
         for v in row.get('Vulnerabilities') or []:
             pid=v['PkgID'];advisory=v['VulnerabilityID']
             name=v['PkgName'];version=v['InstalledVersion']
@@ -70,5 +74,6 @@ def main():
     except (OSError,ValueError,TypeError,KeyError,IndexError,OverflowError,AttributeError) as exc:
         report=dict(schema=1,candidate_sha=a.sha,complete=False,error=str(exc),release_authorized=False,security_approval='PENDING')
     with a.output.open('x') as f:json.dump(report,f,indent=2,allow_nan=False)
+    if not report['complete']:print('advisory register validation failed: '+report['error'])
     return 0 if report['complete'] else 1
 if __name__=='__main__':raise SystemExit(main())

@@ -5,12 +5,13 @@ SHA='a'*40;IMAGE='sha256:'+'b'*64
 def fixture():
     layers=['sha256:'+'c'*64]
     archive={'config_id':IMAGE,'diff_ids':layers}
-    pkg={'ID':'libfoo@1','Name':'libfoo','Version':'1'}
+    pkg={'ID':'libfoo@1:2.0-1','Name':'libfoo','Arch':'amd64',
+         'Identifier':{'PURL':'pkg:deb/debian/libfoo@2.0-1?arch=amd64&epoch=1'}}
     raw={'SchemaVersion':2,'ArtifactType':'container_image',
          'Metadata':{'ImageID':IMAGE,'DiffIDs':layers,'ImageConfig':{'rootfs':{'diff_ids':layers}},'OS':{'Family':'debian'}},
          'Results':[{'Class':'os-pkgs','Packages':[pkg],'Vulnerabilities':[
-            {'PkgID':'libfoo@1','PkgName':'libfoo','InstalledVersion':'1','VulnerabilityID':'CVE-TEST-1','Severity':'MEDIUM','FixedVersion':'2'},
-            {'PkgID':'libfoo@1','PkgName':'libfoo','InstalledVersion':'1','VulnerabilityID':'CVE-TEST-2','Severity':'LOW'}]}]}
+            {'PkgID':'libfoo@1:2.0-1','PkgName':'libfoo','InstalledVersion':'1:2.0-1','VulnerabilityID':'CVE-TEST-1','Severity':'MEDIUM','FixedVersion':'2'},
+            {'PkgID':'libfoo@1:2.0-1','PkgName':'libfoo','InstalledVersion':'1:2.0-1','VulnerabilityID':'CVE-TEST-2','Severity':'LOW'}]}]}
     summary=dict(candidate_sha=SHA,complete=True,storage_format='v2',runtime_variant='original',
         image_id=IMAGE,image_archive_sha256='d'*64,archive_identity=archive)
     return raw,summary
@@ -23,6 +24,7 @@ class RegisterTests(unittest.TestCase):
     def test_review_queue(self):
         data,s=bind(*fixture());r=register(data,s,SHA)
         self.assertEqual(r['findings_count'],2)
+        self.assertEqual(r['findings'][0]['installed_version'],'1:2.0-1')
         self.assertEqual(r['findings'][0]['action'],'INVESTIGATE_REPORTED_FIX')
         self.assertEqual(r['findings'][1]['action'],'ASSESS_APPLICABILITY_AND_UPSTREAM_STATUS')
         self.assertEqual(r['scan_status'],'REVIEW_REQUIRED')

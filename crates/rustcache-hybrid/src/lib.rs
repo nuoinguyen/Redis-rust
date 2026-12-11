@@ -202,6 +202,12 @@ impl<B:Backend> Store<B> {
         self.metrics.writer_wait_max_ns.fetch_max(ns,Ordering::Relaxed);
         Ok(WriterGuard{_guard:guard,uncertain:&self.uncertain})
     }
+    // Backend failures before commit abort the write snapshot. They are
+    // observable separately from quota rejection and ambiguous durability.
+    fn precommit<T>(&self,result:Result<T>)->Result<T>{
+        if result.is_err(){self.metrics.precommit_errors.fetch_add(1,Ordering::Relaxed);}
+        result
+    }
     fn commit_measured(&self,tx:B::Tx)->Result<()> {
         self.metrics.commit_attempts.fetch_add(1,Ordering::Relaxed);
         let start=Instant::now();
@@ -331,7 +337,7 @@ impl<B:Backend> Store<B> {
     // All changed entries, TTL index and logical quota are committed together.
     // Callers hold the affected shard locks until cache publication completes.
     fn mutate(&self,tx:&B::Tx,changes:&BTreeMap<Vec<u8>,Option<Entry>>)->Result<()> {
-        match tx.stage(self.quota,changes)? {
+        match self.precommit(tx.stage(self.quota,changes))? {
             Stage::Applied=>Ok(()),
             Stage::QuotaRejected=>{self.metrics.rejected.fetch_add(1,Ordering::Relaxed);bail!("logical disk quota exceeded")}
         }
@@ -341,7 +347,7 @@ impl<B:Backend> Store<B> {
     // Incoming keys are protected; failed admissions roll back all victims.
     fn plan_evictions(&self, tx:&B::Tx, changes:&mut BTreeMap<Vec<u8>,Option<Entry>>) -> Result<usize> {
         if !self.eviction || !changes.values().any(Option::is_some) { return Ok(0); }
-        let projection=tx.project(changes)?;
+        let projection=self.precommit(tx.project(changes))?;
         let mut total=projection.after;
         if projection.fits(self.quota){return Ok(0);}
         // A write larger than the entire logical quota cannot be admitted by
@@ -361,7 +367,7 @@ impl<B:Backend> Store<B> {
             let now=now_ms();
             let mut heap:BinaryHeap<(u16,u64,Vec<u8>,u64)>=BinaryHeap::with_capacity(256);
             let mut cursor=self.eviction_cursor.lock().map_err(|_|anyhow!("eviction cursor poisoned"))?;
-            let (next,scanned)=tx.visit_window(cursor.as_deref(),4096,|key,value|{
+            let (next,scanned)=self.precommit(tx.visit_window(cursor.as_deref(),4096,|key,value|{
                 if changes.contains_key(key){return Ok(());}
                 let expiry=value.expires_ms;
                 let hash=self.key_hash(key);
@@ -378,7 +384,7 @@ impl<B:Backend> Store<B> {
                     worst.3=size;
                 }
                 Ok(())
-            })?;
+            }))?;
             // Advance even when the bounded candidates cannot admit the write;
             // a later attempt explores a different window. No data is changed here.
             *cursor=next;
@@ -393,12 +399,12 @@ impl<B:Backend> Store<B> {
             // Storage-order selection does not need to inspect later rows
             // once the target or victim cap is reached. LFU above must still
             // inspect its entire bounded window to rank candidates.
-            tx.visit_window_until(None,4096,|key,meta|{
+            self.precommit(tx.visit_window_until(None,4096,|key,meta|{
                 if changes.contains_key(key){return Ok(true);}
                 total=total.checked_sub(meta.logical_bytes).ok_or_else(||anyhow!("quota underflow"))?;
                 changes.insert(key.to_vec(),None);victims+=1;
                 Ok(total>self.quota&&victims<256)
-            })?;
+            }))?;
         }
         if total>self.quota {
             self.metrics.rejected.fetch_add(1,Ordering::Relaxed);
@@ -423,7 +429,7 @@ impl<B:Backend> Store<B> {
             let incoming=changes.iter().try_fold(0u64,|sum,(k,e)|sum.checked_add(e.as_ref().map_or(0,|e|e.size(k))).ok_or_else(||anyhow!("incoming size overflow")))?;
             self.guard_disk_growth(incoming)?;
         }
-        let tx=self.db.begin()?;
+        let tx=self.precommit(self.db.begin())?;
         let victims=self.plan_evictions(&tx,&mut changes)?;
         self.mutate(&tx,&changes)?;
         self.commit_measured(tx)?;
@@ -520,7 +526,7 @@ impl<B:Backend> Store<B> {
         self.guard_unguarded_growth()?;
         self.guard_physical_growth()?;
         self.guard_disk_growth(expected.logical_bytes)?;
-        let tx=self.db.begin_expiry(key,expected,expiry)?;
+        let tx=self.precommit(self.db.begin_expiry(key,expected,expiry))?;
         self.commit_measured(tx)?;
         self.metrics.expiry_only_commits.fetch_add(1,Ordering::Relaxed);
         // Never materialize a cold payload just to publish TTL. Existing
@@ -618,7 +624,7 @@ impl<B:Backend> Store<B> {
             let incoming=requests.iter().try_fold(0u64,|sum,(k,v)|sum.checked_add((k.len()+v.len()+8) as u64).ok_or_else(||anyhow!("incoming size overflow")))?;
             self.guard_disk_growth(incoming)?;
         }
-        let tx=self.db.begin()?;
+        let tx=self.precommit(self.db.begin())?;
         let mut results=Vec::with_capacity(requests.len());
         // Borrow keys until final publication; a disk-only store has no
         // publication map entries to retain.
@@ -628,7 +634,7 @@ impl<B:Backend> Store<B> {
             let entry=Entry{value:value.clone(),expires_ms:None};
             // Stage already projects quota before mutation. Avoid a second
             // read of entry metadata and quota for each request in the group.
-            match tx.stage_entry(self.quota,key,&entry)? {
+            match self.precommit(tx.stage_entry(self.quota,key,&entry))? {
                 Stage::Applied=>{},
                 Stage::QuotaRejected=>{
                     self.metrics.rejected.fetch_add(1,Ordering::Relaxed);
@@ -685,8 +691,8 @@ impl<B:Backend> Store<B> {
         // commit outcome so a new writer cannot pass admission before failure is latched.
         let _writer=self.lock_writer()?;
         self.ensure_healthy()?;
-        let tx=self.db.begin()?;
-        let (deleted,dirty)=tx.prune_expired(self.quota,&keys,now)?;
+        let tx=self.precommit(self.db.begin())?;
+        let (deleted,dirty)=self.precommit(tx.prune_expired(self.quota,&keys,now))?;
         if !dirty {return Ok(0);}
         self.commit_measured(tx)?;
         if let Some(cache)=&self.cache {
@@ -738,7 +744,7 @@ impl<B:Backend> Store<B> {
             ("memory_pressure_rejections","counter","_total"),("memory_sample_errors","counter","_total"),
             ("lfu_tracking_bytes","gauge",""),("lfu_scanned","counter","_total"),("lfu_windows","counter","_total"),
             ("writer_acquires","counter","_total"),("writer_wait_ns","counter","_total"),("writer_wait_max_ns","gauge",""),
-            ("commit_attempts","counter","_total"),("commit_errors","counter","_total"),("commit_ns","counter","_total"),("commit_max_ns","gauge",""),
+            ("commit_attempts","counter","_total"),("commit_errors","counter","_total"),("precommit_errors","counter","_total"),("commit_ns","counter","_total"),("commit_max_ns","gauge",""),
             ("group_commits","counter","_total"),("group_writes","counter","_total"),("group_rejections","counter","_total"),
             ("group_admission_rejections","counter","_total"),("group_dispatched","counter","_total"),("group_dispatch_requests","counter","_total"),("group_singletons","counter","_total"),("group_queue_wait_ns","counter","_total"),("group_queue_wait_max_ns","gauge",""),
         ] {
@@ -772,7 +778,7 @@ impl<B:Backend> Store<B> {
             ("l1_pressure_sweeps",&self.metrics.l1_pressure_sweeps),("l1_admission_skips",&self.metrics.l1_admission_skips),
             ("writer_acquires",&self.metrics.writer_acquires),("writer_wait_ns",&self.metrics.writer_wait_ns),
             ("writer_wait_max_ns",&self.metrics.writer_wait_max_ns),("commit_attempts",&self.metrics.commit_attempts),
-            ("commit_errors",&self.metrics.commit_errors),("commit_ns",&self.metrics.commit_ns),("commit_max_ns",&self.metrics.commit_max_ns),
+            ("commit_errors",&self.metrics.commit_errors),("precommit_errors",&self.metrics.precommit_errors),("commit_ns",&self.metrics.commit_ns),("commit_max_ns",&self.metrics.commit_max_ns),
             ("group_commits",&self.metrics.group_commits),("group_writes",&self.metrics.group_writes),("group_rejections",&self.metrics.group_rejections),
             ("lfu_scanned",&self.metrics.lfu_scanned),("lfu_windows",&self.metrics.lfu_windows),
             ("group_admission_rejections",&self.metrics.group_admission_rejections),("group_dispatched",&self.metrics.group_dispatched),("group_dispatch_requests",&self.metrics.group_dispatch_requests),("group_singletons",&self.metrics.group_singletons),("group_queue_wait_ns",&self.metrics.group_queue_wait_ns),("group_queue_wait_max_ns",&self.metrics.group_queue_wait_max_ns)
@@ -844,6 +850,27 @@ fn unguarded_growth_identity_contract<B:Backend>(store:&Store<B>,path:&std::path
     store.apply_meta(b"k",|_,now|Ok(Change::SetExpiry(Some(now+60000),())))?;
     assert_eq!(store.db.verify()?.entries,2);
     assert_eq!(store.db.verify()?.ttl_entries,1);
+    Ok(())
+}
+#[cfg(test)]
+fn precommit_failure_contract<B:Backend>(store:&Store<B>)->Result<()>{
+    store.mset(&[b"k".as_slice(),b"old".as_slice()])?;
+    let commits=store.metrics.commit_attempts.load(Ordering::Relaxed);
+    let before=store.db.verify()?;
+    assert!(store.mset(&[b"big".as_slice(),vec![0;1024].as_slice()]).is_err());
+    assert_eq!(store.metrics.precommit_errors.load(Ordering::Relaxed),0);
+    assert!(store.apply_meta(b"k",|_,_|Ok(Change::SetExpiry(Some(0),()))).is_err());
+    assert!(store.apply_meta(b"k",|_,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"bad"),expires_ms:Some(0)},()))).is_err());
+    assert_eq!(store.metrics.precommit_errors.load(Ordering::Relaxed),2);
+    assert_eq!(store.metrics.commit_errors.load(Ordering::Relaxed),0);
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits);
+    assert!(!store.uncertain.load(Ordering::Acquire));
+    assert_eq!(store.db.verify()?,before);
+    assert_eq!(store.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
+    assert!(String::from_utf8(store.info()?)?.contains("precommit_errors:2"));
+    assert!(store.prometheus()?.contains("rustcache_precommit_errors_total 2"));
+    store.mset(&[b"k".as_slice(),b"new".as_slice()])?;
+    assert_eq!(store.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"new");
     Ok(())
 }
 #[cfg(test)]
@@ -994,6 +1021,12 @@ mod v2_integration_tests{
         let(_root,path)=create("borrowed-read-inline-shards")?;
         let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
         hybrid_borrowed_read_and_inline_shards_contract(&mut store)
+    }
+    #[test]
+    fn v2_precommit_failure_is_distinct_from_quota_and_commit()->Result<()>{
+        let(_root,path)=create("precommit-failure")?;
+        let store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,128,0,false)?;
+        precommit_failure_contract(&store)
     }
     #[test]
     fn v2_page_cache_telemetry()->Result<()>{
@@ -1418,6 +1451,15 @@ mod integrity_tests {
         let result=(||->Result<()>{
             let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024*1024,16*1024*1024,0,false)?;
             hybrid_borrowed_read_and_inline_shards_contract(&mut store)
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn v1_precommit_failure_is_distinct_from_quota_and_commit()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-precommit-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let store=Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,128,0,false)?;
+            precommit_failure_contract(&store)
         })();
         let _=std::fs::remove_file(path);result
     }
