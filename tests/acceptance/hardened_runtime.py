@@ -1,7 +1,7 @@
 """Exercise the actual opt-in Compose profile in an isolated project.
 Scaled fixture, not production security or full-scale hardware acceptance.
 """
-import argparse,json,os,pathlib,subprocess,sys,tempfile,uuid
+import argparse,datetime,json,os,pathlib,subprocess,sys,tempfile,time,uuid
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from support import Client
 from integration.container_runtime import inspect,wait_ready,docker,MIB
@@ -9,6 +9,28 @@ from integration.container_runtime import inspect,wait_ready,docker,MIB
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 def require(ok,msg):
     if not ok:raise ValueError(msg)
+def wait_container_health(container):
+    """Require a successful Docker-managed probe from this process incarnation."""
+    deadline=time.monotonic()+60
+    last_status='missing'
+    while time.monotonic()<deadline:
+        state=inspect(container)
+        require(state['State']['Running'],'container exited during healthcheck')
+        health=state['State'].get('Health')
+        require(isinstance(health,dict),'Docker healthcheck missing')
+        last_status=health.get('Status')
+        require(last_status!='unhealthy','Docker healthcheck unhealthy')
+        logs=health.get('Log',[])
+        if last_status=='healthy' and logs:
+            sample=logs[-1]
+            started=datetime.datetime.fromisoformat(state['State']['StartedAt'].replace('Z','+00:00'))
+            checked=datetime.datetime.fromisoformat(sample['Start'].replace('Z','+00:00'))
+            if sample.get('ExitCode')==0 and checked>=started:
+                return {'status':'healthy','started_at':state['State']['StartedAt'],
+                        'probe_started_at':sample['Start'],'probe_exit_code':0}
+        time.sleep(.5)
+    raise RuntimeError('Docker healthcheck did not produce a fresh success: '+str(last_status))
+
 def run(image,output,storage_format='v1'):
     require(storage_format in ('v1','v2'),'invalid storage format')
     report={'sha':os.getenv('GITHUB_SHA','local'),'complete':False,'storage_format':storage_format,'scope':'isolated hardened Compose regression'}
@@ -49,6 +71,17 @@ def run(image,output,storage_format='v1'):
             require(settings.get('RUSTCACHE_STORAGE_FORMAT','v1')==storage_format,'wrong configured format')
             require('RUSTCACHE_PASSWORD' not in settings,'password in environment')
             require(settings['RUSTCACHE_PASSWORD_FILE']=='/run/secrets/rustcache_password','wrong secret path')
+            health=state['Config'].get('Healthcheck',{})
+            require(health.get('Test')==['CMD','/usr/local/bin/rustcache','--healthcheck','ready','127.0.0.1:8081'],'wrong healthcheck command')
+            for key,value in {'Interval':15_000_000_000,'Timeout':5_000_000_000,'Retries':3,'StartPeriod':30_000_000_000}.items():
+                require(health.get(key)==value,'wrong healthcheck setting: '+key)
+            require(settings.get('RUSTCACHE_METRICS_ADDR')=='127.0.0.1:8081','monitoring not loopback')
+            require(set(host['PortBindings'])=={'6380/tcp'},'unexpected published port')
+            for kind in ('live','ready'):
+                docker('exec',cid,'/usr/local/bin/rustcache','--healthcheck',kind,'127.0.0.1:8081')
+            report['initial_health']=wait_container_health(cid)
+            report['native_probe_checks']=['live','ready']
+            save()
             mounts={m['Destination']:m for m in state['Mounts']}
             require(mounts['/run/secrets/rustcache_password']['RW'] is False,'secret mount writable')
             require(mounts['/data']['RW'] is True and mounts['/data']['Type']=='volume','data volume missing')
@@ -75,6 +108,10 @@ def run(image,output,storage_format='v1'):
             stopped=inspect(cid)['State']
             require(stopped['ExitCode']==0 and not stopped['OOMKilled'],'unclean shutdown')
             compose('start','rustcache');port=wait_ready(cid)
+            report['restart_health']=wait_container_health(cid)
+            require(report['restart_health']['started_at']!=report['initial_health']['started_at'],'process incarnation did not change')
+            docker('exec',cid,'/usr/local/bin/rustcache','--healthcheck','ready','127.0.0.1:8081')
+            save()
             with Client(port) as c:
                 require(c.cmd('AUTH','test-only')==b'OK','restart authentication failed')
                 require(c.cmd('GET','binary')==payload,'binary recovery failed')
