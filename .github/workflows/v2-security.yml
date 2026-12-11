@@ -2,13 +2,19 @@ name: Experimental V2 exact-SHA security
 on:
   workflow_dispatch:
   push:
-    branches: ['acceptance/full-scale-bb30', 'experiment/v2-minimal-runtime']
-    # Every candidate SHA needs its own audit; path filters leave gaps.
+    branches: ['develop']
+    # Audit changes to the actual runtime inputs. Other nominated candidate
+    # SHAs require an explicit dispatch; never inherit a previous audit.
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'deploy/Dockerfile.v2'
+      - 'deploy/docker-compose.hardened.yml'
 permissions:
   contents: read
 jobs:
   runtime-signature:
-    if: ${{ github.ref == 'refs/heads/experiment/v2-minimal-runtime' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -88,7 +94,7 @@ jobs:
           python3 -B tests/acceptance/audited_soak.py --sha "$GITHUB_SHA" --audit-run "$GITHUB_RUN_ID" --audit "$RUNNER_TEMP/v2-image-audit" --qualify-only
           echo "eligible=true" >> "$GITHUB_OUTPUT"
       - name: Distroless experiment image inventory
-        if: ${{ always() && !cancelled() && steps.eligibility.outcome == 'success' && github.ref == 'refs/heads/experiment/v2-minimal-runtime' }}
+        if: ${{ always() && !cancelled() && steps.eligibility.outcome == 'success' }}
         run: |
           python3 -B tests/acceptance/runtime_experiment.py --audit "$RUNNER_TEMP/v2-image-audit" --sha "$GITHUB_SHA" --output "$RUNNER_TEMP/runtime-experiment.json" --sbom "$RUNNER_TEMP/runtime-sbom.cdx.json"
       - uses: actions/upload-artifact@v4

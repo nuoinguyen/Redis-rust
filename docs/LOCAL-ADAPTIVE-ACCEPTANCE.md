@@ -71,3 +71,19 @@ python3 -E -B tests/acceptance/runtime_local_comparison_review.py \
 ```
 
 For a distinct candidate build, use a fresh result directory, same trusted Linux host, workload configuration and repeat count, then add `--baseline ../baseline-native-result --confirm-same-host`. The reviewer rejects changed recorded environment, identical binaries, reused raw evidence and incomplete/tampered matrices. It reports median and observed range changes for RustCache and Redis controls; no automatic regression PASS or approved policy is implied. Identical recorded metadata is not proof of actual host conditions. Do not compare schema 1 reports as schema 2; rerun if needed. Native A/B is not physical-image A/B or NVMe acceptance. Unit fixtures are synthetic, not measured benchmarks.
+
+## Stage 6 — unified local quality evidence
+
+Run read-only consolidation on raw result directories (not on caller-supplied analysis summaries):
+```sh
+python3 -E -B tests/acceptance/runtime_local_quality.py \
+  --dataset ../local-dataset-result --native ../local-native-result \
+  --output ../local-quality-report.json
+```
+Each input is optional and missing input remains NOT_RUN. A completed L2 content replay records the first 10x dataset/memory milestone, not local or production authorization. Dataset evidence belongs to the frozen physical image; native evidence belongs to a native binary, potentially a different source SHA. No inheritance of audit or acceptance across these subjects.
+
+For A/B evaluation supply `--baseline ../native-baseline --confirm-same-host`. Optional policy requires both `--policy /trusted/local-ab-policy.json --policy-sha256 EXTERNALLY_APPROVED_SHA256`. Schema 1 uses scope LOCAL_NATIVE_AB, policy_id, baseline_sha, candidate_sha, workload_sha and targets for all 12 cases (engine, distribution, read_ratio, pipeline). Each row supplies max_throughput_drop_pct, max_p99_increase_pct, max_hwm_increase_pct, max_allocation_increase_pct. Redis controls are evaluated for absolute drift; RustCache for adverse changes. Zero-baseline metrics remain NOT_EVALUABLE. No default thresholds. Policy bytes pinned by SHA do not prove approval identity. PASS_CONTENT never authorizes local acceptance or release; current CI, manual security review, human review, actual host attestation and stability remain separately checked. CONTENT_FAILURE exits 2; REVIEW_REQUIRED is a successful report generation, not acceptance.
+
+### Security workflow restoration (RC-R02)
+
+V2 security automatic push triggers now follow develop runtime source inputs; other nominated exact SHAs require explicit workflow dispatch where available. No paid runner is selected, and this tooling-only commit does not trigger a full security rebuild/soak by path. Confirm standard Actions quota before dispatch. The signature and inventory jobs no longer depend on deleted branch names; collector always requires both for new audits. No security result from the frozen image is transferred to a new build. Previous frozen run artifacts/pins and official release gates remain unchanged. Actual develop security audit and manual 26-finding review remain open.
