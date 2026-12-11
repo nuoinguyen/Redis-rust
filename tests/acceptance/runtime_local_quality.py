@@ -9,6 +9,7 @@ from runtime_local_acceptance import exact,integer
 from runtime_local_analysis import analyze
 from runtime_local_comparison_review import review,compare_candidates,digest
 from runtime_local_comparison import case_plan
+from runtime_local_stability import review as review_stability
 
 FIELDS=('engine','distribution','read_ratio','pipeline')
 METRICS={'max_throughput_drop_pct':'ops_per_sec','max_p99_increase_pct':'p99_ms',
@@ -67,7 +68,7 @@ def evaluate_policy(policy,ab):
     return dict(status='FAIL' if 'FAIL' in states else 'NOT_EVALUABLE' if 'NOT_EVALUABLE' in states else 'PASS_CONTENT',
         policy_id=policy['policy_id'],policy_authority='NOT_VERIFIED',results=results)
 
-def consolidate(dataset=None,native=None,baseline=None,policy=None,policy_sha=None,confirm=False):
+def consolidate(dataset=None,native=None,baseline=None,policy=None,policy_sha=None,confirm=False,stability=None):
     require_assertions()
     require((policy is None)==(policy_sha is None),'policy and external digest must be paired')
     require(baseline is None or native is not None,'baseline requires native result')
@@ -86,6 +87,8 @@ def consolidate(dataset=None,native=None,baseline=None,policy=None,policy_sha=No
     d=gate('dataset',dataset,analyze)
     n=gate('native',native,review)
     b=gate('baseline',baseline,review)
+    soak=gate('stability',stability,review_stability)
+    if soak is not None:gates['stability']['duration_seconds']=soak['metrics']['duration_seconds']
     if d is not None:
         achieved=[row['level'] for row in d['results']]
         # The local plan's first 10x profile is L2. This is a planning
@@ -128,11 +131,11 @@ def consolidate(dataset=None,native=None,baseline=None,policy=None,policy_sha=No
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    for k in ('dataset','native','baseline','policy'):p.add_argument('--'+k,type=pathlib.Path)
+    for k in ('dataset','native','baseline','policy','stability'):p.add_argument('--'+k,type=pathlib.Path)
     p.add_argument('--policy-sha256');p.add_argument('--confirm-same-host',action='store_true')
     p.add_argument('--output',required=True,type=pathlib.Path)
     a=p.parse_args()
-    result=consolidate(a.dataset,a.native,a.baseline,a.policy,a.policy_sha256,a.confirm_same_host)
+    result=consolidate(a.dataset,a.native,a.baseline,a.policy,a.policy_sha256,a.confirm_same_host,a.stability)
     with a.output.open('x') as f:json.dump(result,f,indent=2,allow_nan=False)
     return 2 if result['status']=='CONTENT_FAILURE' else 0
 

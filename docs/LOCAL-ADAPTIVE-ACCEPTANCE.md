@@ -87,3 +87,25 @@ For A/B evaluation supply `--baseline ../native-baseline --confirm-same-host`. O
 ### Security workflow restoration (RC-R02)
 
 V2 security automatic push triggers now follow develop runtime source inputs; other nominated exact SHAs require explicit workflow dispatch where available. No paid runner is selected, and this tooling-only commit does not trigger a full security rebuild/soak by path. Confirm standard Actions quota before dispatch. The signature and inventory jobs no longer depend on deleted branch names; collector always requires both for new audits. No security result from the frozen image is transferred to a new build. Previous frozen run artifacts/pins and official release gates remain unchanged. Actual develop security audit and manual 26-finding review remain open.
+
+## Stage 7 — local stability and historical security register
+
+Use isolated Docker and the same clean frozen checkout as Stage 2. The local stability runner reuses the frozen mixed workload unchanged (256 MiB cgroup cap, zero swap, fixed 4 MiB peak tolerance). Default 65 seconds, optional 300 or 1800. It verifies the exact retained image with live GitHub provenance, probes the disposable volume, requires 5 GiB available volume and 20 GiB host reserve plus 5 GiB workload margin. These are conservative preflight observations, not continuous reservations; monitor free space manually while running, especially Docker Desktop. The frozen runner's internal minimum is only 1 GiB; post-run raw validation requires the stronger local initial floor. Stop if space is threatened. No concurrent Docker activity. Timeout or abrupt host/process kill can leave containers; inspect manually without pruning unrelated resources.
+
+```sh
+python3 -E -B tests/acceptance/runtime_local_stability.py run \
+  --candidate ../rustcache-frozen --host-path /actual/docker/backing/filesystem \
+  --output ../local-stability-new --confirm-isolated-docker --seconds 65
+python3 -E -B tests/acceptance/runtime_local_stability.py review \
+  --result ../local-stability-new --output ../stability-review.json
+```
+
+The mixed workload verifies 77 records after a drained SIGKILL, not mid-commit crash or power-loss. Review replays raw bytes, validates elapsed duration, progress, memory, disk, group writes, raw hash and inventories. It computes running/restart peaks and observed disk allocation/free-space snapshots. Add `--stability ../local-stability-new` to Stage 6 consolidation; the external local stability attestation remains NOT_VERIFIED. The scope is not official audited-soak acceptance.
+
+Generate the pending historical advisory register from verified retained physical evidence:
+```sh
+python3 -E -B tests/acceptance/runtime_local_security_register.py \
+  --scan ../local-stability-new/verified/producer/prune-experiment/derived-rescan.json \
+  --output ../physical-security-register.json
+```
+The exact pinned scan digest, image identity, 12 packages and 26 findings are checked. Each package/advisory is emitted as PENDING_REVIEW, not accepted or dismissed. This is not a fresh scan. Review applicability, package versions, fix state and mitigation separately with an authorized reviewer; no automatic closure of RC-R03.
