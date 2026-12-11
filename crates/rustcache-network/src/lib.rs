@@ -5,7 +5,7 @@ use rustcache_protocol::{Decoder,Reply,MAX_FRAME,uppercase_token,MAX_COMMAND_TOK
 use rustcache_hybrid::{Backend,Disk,Store};
 use rustcache_core::Group;
 use std::{sync::Arc,time::Duration};
-use tokio::{io::{AsyncReadExt,AsyncWriteExt,AsyncWrite},net::TcpStream,sync::{Semaphore,OwnedSemaphorePermit},time::{timeout,timeout_at,Instant}};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt,AsyncWrite},net::TcpStream,sync::{Semaphore,OwnedSemaphorePermit,watch},time::{timeout,timeout_at,Instant}};
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const RECEIVE_CHUNK:usize=8192;
@@ -101,12 +101,26 @@ impl<B:Backend> RequestBudget<B> {
     }
 }
 pub async fn connection<B:Backend+'static>(socket: TcpStream, store: Arc<Store<B>>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group<B>>, budget:Arc<RequestBudget<B>>,auth_max_failures:u32) -> Result<()> {
-    connection_with_auth_timeout(socket,store,work,password,frame_timeout,response_timeout,group,budget,auth_max_failures,AUTH_TIMEOUT).await
+    connection_with_auth_timeout(socket,store,work,password,frame_timeout,response_timeout,group,budget,auth_max_failures,AUTH_TIMEOUT,None).await
+}
+/// Stop admitting new frames during graceful shutdown; an already dispatched
+/// command keeps its existing durability and response semantics.
+pub async fn connection_with_shutdown<B:Backend+'static>(socket:TcpStream,store:Arc<Store<B>>,work:Arc<Semaphore>,password:Option<Arc<Vec<u8>>>,frame_timeout:Duration,response_timeout:Duration,group:Option<Group<B>>,budget:Arc<RequestBudget<B>>,auth_max_failures:u32,stop:watch::Receiver<bool>)->Result<()>{
+    connection_with_auth_timeout(socket,store,work,password,frame_timeout,response_timeout,group,budget,auth_max_failures,AUTH_TIMEOUT,Some(stop)).await
+}
+fn stopping(stop:&Option<watch::Receiver<bool>>)->bool{
+    stop.as_ref().is_some_and(|s|*s.borrow()||s.has_changed().is_err())
+}
+async fn wait_for_stop(stop:&mut Option<watch::Receiver<bool>>){
+    match stop{
+        Some(s)=>{let _=s.wait_for(|v|*v).await;}
+        None=>std::future::pending::<()>().await,
+    }
 }
 // An absolute unauthenticated interval, independent of per-frame and idle
 // deadlines. Successful AUTH clears it; a later failed reauthentication
 // starts a new interval. Rejected commands never extend an interval.
-async fn connection_with_auth_timeout<B:Backend+'static>(mut socket: TcpStream, store: Arc<Store<B>>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group<B>>, budget:Arc<RequestBudget<B>>,auth_max_failures:u32,auth_timeout:Duration) -> Result<()> {
+async fn connection_with_auth_timeout<B:Backend+'static>(mut socket: TcpStream, store: Arc<Store<B>>, work: Arc<Semaphore>, password: Option<Arc<Vec<u8>>>, frame_timeout:Duration,response_timeout:Duration, group:Option<Group<B>>, budget:Arc<RequestBudget<B>>,auth_max_failures:u32,auth_timeout:Duration,mut stop:Option<watch::Receiver<bool>>) -> Result<()> {
     socket.set_nodelay(true)?;
     // On cancellation, drop receive allocation before the connection lease.
     let mut lease:Option<Arc<RequestLease<B>>>=None;
@@ -120,6 +134,7 @@ async fn connection_with_auth_timeout<B:Backend+'static>(mut socket: TcpStream, 
     let mut client_name: Option<Vec<u8>> = None;
     let mut client_info: [Option<Vec<u8>>; 2] = [None,None];
     loop {
+        if stopping(&stop){return Ok(());}
         if auth_deadline.is_some_and(|d|Instant::now()>=d){store.note_auth_timeout();return Ok(());}
         let before_decode=buffer.len();
         let (args,consumed) = match decoder.decode_shared(&mut buffer) {
@@ -130,7 +145,12 @@ async fn connection_with_auth_timeout<B:Backend+'static>(mut socket: TcpStream, 
                 let idle=Instant::now()+IO_TIMEOUT;
                 let deadline=if buffer.is_empty(){idle}else{(*frame_started.get_or_insert_with(Instant::now)+frame_timeout).min(idle)};
                 let deadline=auth_deadline.map_or(deadline,|d|d.min(deadline));
-                let n=match timeout_at(deadline,socket.read(&mut input[..limit])).await{
+                let read=tokio::select!{
+                    biased;
+                    _=wait_for_stop(&mut stop)=>return Ok(()),
+                    result=timeout_at(deadline,socket.read(&mut input[..limit]))=>result,
+                };
+                let n=match read{
                     Ok(result)=>result?,
                     Err(_) if auth_deadline.is_some_and(|d|Instant::now()>=d)=>{store.note_auth_timeout();return Ok(());}
                     Err(e)=>return Err(e.into()),
@@ -155,6 +175,8 @@ async fn connection_with_auth_timeout<B:Backend+'static>(mut socket: TcpStream, 
                 return Ok(());
             }
         };
+        // A buffered pipeline cannot bypass shutdown admission.
+        if stopping(&stop){return Ok(());}
         // A complete buffered frame must not bypass an expired AUTH deadline.
         if auth_deadline.is_some_and(|d|Instant::now()>=d){store.note_auth_timeout();return Ok(());}
         // Keep transient argument ownership inside the dispatch scope.
@@ -340,7 +362,7 @@ mod tests {
             let listener=TcpListener::bind("127.0.0.1:0").await?;
             let address=listener.local_addr()?;
             let run=|socket,store:Arc<Store>,budget:Arc<RequestBudget>,work:Arc<Semaphore>,password:Arc<Vec<u8>>|{
-                tokio::spawn(connection_with_auth_timeout(socket,store,work,Some(password),Duration::from_secs(5),Duration::from_secs(5),None,budget,5,auth))
+                tokio::spawn(connection_with_auth_timeout(socket,store,work,Some(password),Duration::from_secs(5),Duration::from_secs(5),None,budget,5,auth,None))
             };
             let mut client=BufReader::new(TcpStream::connect(address).await?);
             let (socket,_)=listener.accept().await?;
@@ -371,6 +393,33 @@ mod tests {
             assert_eq!(budget.slots.available_permits(),1);
             assert!(String::from_utf8(store.info()?)?.contains("auth_timeout_disconnects:2\r\n"));
             assert!(store.prometheus()?.contains("rustcache_auth_timeout_disconnects_total 2\n"));
+            Ok(())
+        }.await;
+        let _=std::fs::remove_file(path);result
+    }
+    #[tokio::test]
+    async fn shutdown_discards_partial_frame_and_releases_request_slot()->Result<()>{
+        use tokio::net::TcpListener;
+        use std::time::{SystemTime,UNIX_EPOCH};
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path=std::env::temp_dir().join(format!("rustcache-shutdown-{}-{stamp}.redb",std::process::id()));
+        let result=async{
+            let store=Arc::new(Store::open(path.to_str().unwrap(),8*1024*1024,0,1024*1024,0,false)?);
+            let budget=Arc::new(RequestBudget::new(store.clone(),1));
+            let listener=TcpListener::bind("127.0.0.1:0").await?;
+            let mut client=TcpStream::connect(listener.local_addr()?).await?;
+            let (socket,_)=listener.accept().await?;
+            let (stop,rx)=watch::channel(false);
+            let task=tokio::spawn(connection_with_shutdown(socket,store.clone(),Arc::new(Semaphore::new(1)),None,Duration::from_secs(30),Duration::from_secs(30),None,budget.clone(),5,rx));
+            client.write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3\r\nva").await?;
+            timeout(Duration::from_secs(3),async{
+                while budget.slots.available_permits()!=0{tokio::task::yield_now().await;}
+            }).await?;
+            stop.send(true)?;
+            timeout(Duration::from_secs(3),task).await???;
+            assert_eq!(budget.slots.available_permits(),1);
+            let mut byte=[0;1];assert_eq!(timeout(Duration::from_secs(2),client.read(&mut byte)).await??,0);
+            assert!(store.inspect(b"k",|e,_|Ok(e.is_none()))?);
             Ok(())
         }.await;
         let _=std::fs::remove_file(path);result

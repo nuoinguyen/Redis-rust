@@ -1,6 +1,6 @@
 use anyhow::{bail,Context,Result};
 use std::{env,sync::Arc,time::Duration};
-use tokio::{net::TcpListener,sync::Semaphore,time::timeout};
+use tokio::{net::TcpListener,sync::{Semaphore,watch},time::timeout};
 use rustcache_hybrid::{Backend,Store};
 use rustcache_memory::{Frequency,Pressure};
 use rustcache_core::{Group,Collection};
@@ -102,15 +102,27 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     storage.pressure=Pressure::new(source,high,low)?;
     storage.sample_pressure().context("initial memory sample")?;
     storage.configure_request_budget(active_slots,planned_memory_mb,memory_budget_mb);
+    // Bind all listeners before spawning workers; a failed bind must not
+    // leave a partially started service behind.
+    let listener=TcpListener::bind(addr).await?;
+    let monitoring=if let Some(addr)=metrics_addr{
+        Some(TcpListener::bind(addr).await.context("bind metrics")?)
+    }else{None};
+    let (stop,stop_rx)=watch::channel(false);
     let store=Arc::new(storage);
     let request_budget=Arc::new(rustcache_network::RequestBudget::new(store.clone(),active_slots));
     let (group,group_task)=if group_us>0 {let (g,t)=Group::start(store.clone(),if group_adaptive{Collection::Adaptive}else{Collection::Fixed(Duration::from_micros(group_us))});(Some(g),Some(t))}else{(None,None)};
     let pressure_task=if store.pressure.enabled(){
-        let store=store.clone();
+        let store=store.clone();let mut stopping=stop_rx.clone();
         Some(tokio::spawn(async move{
             let mut tick=tokio::time::interval(Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {tick.tick().await;let s=store.clone();
+            loop {
+                tokio::select!{biased;
+                    _=stopping.wait_for(|v|*v)=>break,
+                    _=tick.tick()=>{},
+                }
+                let s=store.clone();
                 match tokio::task::spawn_blocking(move||s.sample_pressure()).await {
                     Ok(Ok(()))=>{},
                     Ok(Err(e))=>eprintln!("memory sample failed: {e}"),
@@ -132,9 +144,7 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
         }))
     }else{None};
     let work=Arc::new(Semaphore::new(max_work)); let slots=Arc::new(Semaphore::new(max_conn));
-    let listener=TcpListener::bind(addr).await?;
-    let metrics_task=if let Some(addr)=metrics_addr {
-        let listener=TcpListener::bind(addr).await.context("bind metrics")?;
+    let metrics_task=if let Some(listener)=monitoring {
         Some(tokio::spawn(rustcache_metrics::serve(listener,{let store=store.clone(); Arc::new(move||store.prometheus())},{let store=store.clone();Arc::new(move||store.readiness())},work.clone())))
     } else {None};
     let cleaner=rustcache_expiration::start_cleaner({let store=store.clone();move |limit|store.cleanup_expired(limit)},work.clone(),Duration::from_millis(cleanup_ms),cleanup_batch);
@@ -142,27 +152,40 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     eprintln!("rustcache listening on {addr} ({mode}, storage={format})");
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
-    loop {
+    let accept_result:Result<()>=loop {
         tokio::select! {
+            biased;
+            _=&mut shutdown=>break Ok(()),
             result=listener.accept()=>{
-                let (socket,_)=result?;
+                let (socket,_)=match result{Ok(v)=>v,Err(e)=>break Err(e.into())};
                 if let Ok(slot)=slots.clone().try_acquire_owned(){
                     let (store,work,password,group,budget)=(store.clone(),work.clone(),password.clone(),group.clone(),request_budget.clone());
-                    clients.spawn(async move {let _slot=slot; if let Err(e)=rustcache_network::connection(socket,store,work,password,frame_timeout,response_timeout,group,budget,auth_max_failures).await {eprintln!("connection closed: {e}");}});
+                    let stopping=stop_rx.clone();
+                    clients.spawn(async move {let _slot=slot; if let Err(e)=rustcache_network::connection_with_shutdown(socket,store,work,password,frame_timeout,response_timeout,group,budget,auth_max_failures,stopping).await {eprintln!("connection closed: {e}");}});
                 }
             }
             _=clients.join_next(), if !clients.is_empty()=>{},
-            _=&mut shutdown=>break,
         }
-    }
-    if let Some(task)=pressure_task {task.abort();let _=task.await;}
+    };
+    drop(listener);
+    // Publish shutdown before waiting for any work. Idle clients wake up;
+    // admitted commands may finish, but buffered new frames are discarded.
+    stop.send_replace(true);
     if let Some(task)=metrics_task {task.abort(); let _=task.await;}
     cleaner.abort();
     let _ = cleaner.await;
-    drop(listener);
     if timeout(Duration::from_secs(5),async {while clients.join_next().await.is_some() {}}).await.is_err() {clients.abort_all(); while clients.join_next().await.is_some() {}}
     // Closing the last sender drains admitted writes before exiting.
     drop(group);
-    if let Some(task)=group_task {task.await?;}
-    Ok(())
+    let group_result=if let Some(task)=group_task {task.await.map_err(anyhow::Error::from)}else{Ok(())};
+    // Dropping an async waiter cannot cancel started spawn_blocking work.
+    // Wait for every command/cleaner/metrics permit after producers stop.
+    // No arbitrary timeout can safely promise those writes have finished.
+    let _drained=work.acquire_many(max_work as u32).await.context("drain storage workers")?;
+    // Pressure sampling has no shared work permit: stop cooperatively and
+    // join after its current blocking sample/invalidation has finished.
+    let pressure_result=if let Some(task)=pressure_task {task.await.map_err(anyhow::Error::from)}else{Ok(())};
+    group_result?;
+    pressure_result?;
+    accept_result
 }
