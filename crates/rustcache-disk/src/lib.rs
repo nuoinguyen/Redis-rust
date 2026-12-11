@@ -2,7 +2,7 @@
 pub mod experimental_v2;
 use anyhow::{anyhow,bail,Result};
 use std::{cell::Cell,collections::BTreeMap};
-use redb::{Database,ReadableTable,TableDefinition,WriteTransaction};
+use redb::{Database,ReadableTable,ReadableTableMetadata,TableDefinition,WriteTransaction};
 use rustcache_storage::{Backend,Entry,EntryMeta,ExpiryCandidate,Integrity,Mutations,Projection,Stage,Transaction};
 use rustcache_expiration::expiry_key;
 mod capacity;
@@ -74,6 +74,7 @@ fn open(path:&str,page_cache:usize)->Result<Database>{
         tx.open_table(EXPIRY)?;
         let m=tx.open_table(META)?;
         anyhow::ensure!(m.get(USED)?.is_some(),"missing quota metadata; verify database");
+        anyhow::ensure!(m.len()?==1,"unexpected V1 metadata row");
         drop(m);drop(tx);
         return Ok(db);
     }
@@ -263,10 +264,15 @@ fn mutate_one(quota:u64,tx:&WriteTransaction,key:&[u8],entry:&Entry)->Result<Sta
 }
 
 fn verify_schema(db:&Database)->Result<Integrity> {
+    use redb::TableHandle;
     let tx=db.begin_read()?;
+    for table in tx.list_tables()?{
+        anyhow::ensure!(matches!(table.name(),"entries_v1"|"expiry_v1"|"meta_v1"),"unrecognized V1 database table");
+    }
     let table=tx.open_table(TABLE)?;
     let index=tx.open_table(EXPIRY)?;
     let meta=tx.open_table(META)?;
+    anyhow::ensure!(meta.len()?==1,"unexpected V1 metadata row count");
     let mut report=Integrity{entries:0,ttl_entries:0,logical_bytes:0};
     for row in table.iter()? {
         let (key,raw)=row?;
@@ -572,6 +578,32 @@ impl Transaction for DiskTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v1_startup_and_integrity_reject_unknown_schema_rows()->Result<()>{
+        let root=std::env::temp_dir().join(format!("rustcache-v1-schema-extra-{}-{}",std::process::id(),rustcache_expiration::now_ms()));
+        std::fs::create_dir(&root)?;
+        let result=(||->Result<()>{
+            const EXTRA:TableDefinition<&str,u64>=TableDefinition::new("unexpected_table");
+            for mode in 0..2{
+                let path=root.join(format!("{mode}.redb"));
+                let disk=Disk::open(path.to_str().unwrap(),8*1024*1024)?;
+                assert_eq!(disk.verify()?.entries,0);
+                let tx=disk.db.begin_write()?;
+                if mode==0{tx.open_table(EXTRA)?.insert("marker",9u64)?;}
+                else{tx.open_table(META)?.insert("unexpected_metadata",9u64)?;}
+                tx.commit()?;
+                assert!(disk.verify().is_err());
+                drop(disk);
+                assert!(Disk::open(path.to_str().unwrap(),8*1024*1024).is_err());
+                let db=Database::open(&path)?;
+                let tx=db.begin_read()?;
+                if mode==0{assert_eq!(tx.open_table(EXTRA)?.get("marker")?.unwrap().value(),9);}
+                else{assert_eq!(tx.open_table(META)?.get("unexpected_metadata")?.unwrap().value(),9);}
+            }
+            Ok(())
+        })();
+        let _=std::fs::remove_dir_all(root);result
+    }
     #[test]
     fn v1_open_distinguishes_legacy_and_corrupt_current_schema()->Result<()>{
         use redb::TableHandle;

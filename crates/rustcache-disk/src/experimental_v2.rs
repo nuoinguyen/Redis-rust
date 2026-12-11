@@ -540,6 +540,22 @@ pub fn inspect_storage(path:&Path,page_cache:usize)->Result<StorageStats>{
 /// threshold to disk; opening an existing file never creates tables.
 /// Do not open this file with the legacy V1 server.
 pub struct ExperimentalDisk{db:Database,chunk:usize}
+ // Startup and offline verification must agree on the format contract.
+fn validate_schema(tx:&redb::ReadTransaction)->Result<usize>{
+    use redb::TableHandle;
+    for table in tx.list_tables()?{
+        ensure!(matches!(table.name(),"experimental_head"|"experimental_data"|"experimental_ttl"|"experimental_meta"),"unrecognized V2 database table");
+    }
+    let m=tx.open_table(META)?;
+    ensure!(m.len()?==4,"unexpected V2 metadata row count");
+    ensure!(m.get(FORMAT)?.map(|v|v.value())==Some(VERSION),"unsupported experimental format");
+    ensure!(m.get(INLINE_LIMIT)?.map(|v|v.value())==Some(INLINE as u64),"inline limit mismatch");
+    let chunk=usize::try_from(m.get(CHUNK_SIZE)?.ok_or_else(||anyhow::anyhow!("missing chunk size"))?.value())?;
+    ensure!([60*1024,120*1024,240*1024].contains(&chunk),"unsupported chunk size");
+    ensure!(m.get(USED)?.is_some(),"missing quota");
+    tx.open_table(HEAD)?;tx.open_table(DATA)?;tx.open_table(TTL)?;
+    Ok(chunk)
+}
 impl ExperimentalDisk{
     pub fn create(path:&Path,page_cache:usize,chunk:usize)->Result<Self>{
         ensure!([60*1024,120*1024,240*1024].contains(&chunk),"unsupported chunk size");
@@ -563,17 +579,8 @@ impl ExperimentalDisk{
         ensure!(fs::symlink_metadata(path)?.file_type().is_file(),"V2 database must be a regular file");
         let db=Database::builder().set_cache_size(page_cache).open(path)?;
         crate::reject_v1(&db)?;
-        let chunk={
-            let tx=db.begin_read()?;
-            let m=tx.open_table(META)?;
-            ensure!(m.get(FORMAT)?.map(|v|v.value())==Some(VERSION),"unsupported experimental format");
-            ensure!(m.get(INLINE_LIMIT)?.map(|v|v.value())==Some(INLINE as u64),"inline limit mismatch");
-            let chunk=usize::try_from(m.get(CHUNK_SIZE)?.ok_or_else(||anyhow::anyhow!("missing chunk size"))?.value())?;
-            ensure!([60*1024,120*1024,240*1024].contains(&chunk),"unsupported chunk size");
-            ensure!(m.get(USED)?.is_some(),"missing quota");
-            tx.open_table(HEAD)?;tx.open_table(DATA)?;tx.open_table(TTL)?;
-            chunk
-        };Ok(Self{db,chunk})
+        let chunk={let tx=db.begin_read()?;validate_schema(&tx)?};
+        Ok(Self{db,chunk})
     }
     pub fn chunk_size(&self)->usize{self.chunk}
     pub fn begin(&self)->Result<ExperimentalTransaction>{
@@ -661,6 +668,7 @@ impl ExperimentalDisk{
             for hash in hashes{VERSION.hash(hash);self.chunk.hash(hash);INLINE.hash(hash);}
         }
         let tx=self.db.begin_read()?;
+        ensure!(validate_schema(&tx)?==self.chunk,"chunk size changed since open");
         let h=tx.open_table(HEAD)?;let d=tx.open_table(DATA)?;let t=tx.open_table(TTL)?;let m=tx.open_table(META)?;
         let(mut count,mut expiries,mut chunks,mut logical)=(0u64,0u64,0u64,0u64);
         for row in h.iter()?{
@@ -1705,6 +1713,40 @@ fn binary_key_snapshot_reads_and_v1_copy()->Result<()>{
     Ok(())
 }
 
+#[test]
+fn v2_startup_and_verify_share_schema_contract()->Result<()>{
+    const EXTRA:TableDefinition<&str,u64>=TableDefinition::new("unexpected_table");
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-schema-contract-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    for mode in 0..7{
+        let path=root.0.join(format!("{mode}.redb"));
+        let disk=ExperimentalDisk::create(&path,8*1024*1024,60*1024)?;
+        assert_eq!(disk.verify()?.entries,0);
+        let tx=disk.db.begin_write()?;
+        match mode{
+            0=>{tx.open_table(EXTRA)?.insert("marker",9u64)?;}
+            1=>{tx.open_table(META)?.insert("unexpected_metadata",9u64)?;}
+            2=>{tx.open_table(META)?.insert(FORMAT,1u64)?;}
+            3=>{tx.open_table(META)?.insert(INLINE_LIMIT,0u64)?;}
+            4=>{tx.open_table(META)?.remove(USED)?;}
+            5=>{tx.delete_table(TTL)?;}
+            _=>{tx.open_table(META)?.insert(CHUNK_SIZE,120*1024u64)?;}
+        }
+        tx.commit()?;
+        assert!(disk.verify().is_err(),"mode={mode}");
+        drop(disk);
+        if mode==6{
+            // A supported chunk marker is valid on a fresh open; an empty
+            // database has no payload layout to contradict it. A live
+            // adapter must nevertheless reject drift from its pinned chunk.
+            let reopened=ExperimentalDisk::open(&path,8*1024*1024)?;
+            assert_eq!(reopened.chunk_size(),120*1024);
+        }else{
+            assert!(ExperimentalDisk::open(&path,8*1024*1024).is_err(),"mode={mode}");
+        }
+    }
+    Ok(())
+}
 #[test]
 fn adaptive_layout_transitions_and_format_marker()->Result<()>{
     let root=Temp(std::env::temp_dir().join(format!("rustcache-adaptive-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
