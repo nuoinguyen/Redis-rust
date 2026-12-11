@@ -36,6 +36,11 @@ impl PartKey{
         self.0.extend_from_slice(id);
         self.0.extend_from_slice(&0u32.to_be_bytes());
     }
+    fn prepare<'a>(scratch:&'a mut Option<Self>,id:&[u8])->&'a mut Self{
+        if let Some(key)=scratch.as_mut(){key.reset(id);}
+        else{*scratch=Some(Self::new(id));}
+        scratch.as_mut().expect("chunk key initialized")
+    }
     fn at(&mut self,index:usize)->&[u8]{
         let end=self.0.len();
         self.0[end-4..].copy_from_slice(&(index as u32).to_be_bytes());
@@ -103,6 +108,7 @@ fn stage_counted<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl Int
     if !projection.fits(quota){return Ok((Stage::QuotaRejected,stats));}
     {
         let mut h=tx.open_table(HEAD)?;let mut d=tx.open_table(DATA)?;let mut t=tx.open_table(TTL)?;let mut m=tx.open_table(META)?;
+        let mut scratch=None;
         for(id,new)in changes{
             // Reuse the first header lookup for equality as well as metadata.
             // A validated V2 header has a unique encoding for expiry/length;
@@ -124,32 +130,35 @@ fn stage_counted<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl Int
             // Verify each old chunk before replacing or deleting it. A
             // missing or malformed chunk is never silently overwritten.
             let count=old_parts.max(new_parts);
-            let mut key=(count!=0).then(||PartKey::new(id));
-            for j in 0..count{
-                let p=key.as_mut().expect("chunk key initialized").at(j);
-                let wanted=if j<new_parts{
+            if count!=0{
+                let key=PartKey::prepare(&mut scratch,id);
+                for j in 0..count{
+                    let p=key.at(j);
+                    if j>=new_parts{
+                        // remove returns the previous value: validate without
+                        // a separate lookup. Failure poisons the writer.
+                        let previous=d.remove(p)?.ok_or_else(||anyhow::anyhow!("missing old chunk"))?;
+                        ensure!(previous.value().len()==(old_len-j*chunk).min(chunk),"invalid old chunk length");
+                        stats.removed+=1;
+                        continue;
+                    }
                     let bytes=new.expect("nonempty chunked value").0;
                     let offset=j*chunk;
-                    Some(&bytes[offset..(offset+chunk).min(bytes.len())])
-                }else{None};
-                let same={
-                    let previous=d.get(p)?;
-                    if j<old_parts{
-                        let previous=previous.ok_or_else(||anyhow::anyhow!("missing old chunk"))?;
+                    let wanted=&bytes[offset..(offset+chunk).min(bytes.len())];
+                    if j>=old_parts{
+                        // No previous chunk may exist beyond the old header.
+                        // A conflicting insert is rolled back on error.
+                        ensure!(d.insert(p,wanted)?.is_none(),"orphan destination chunk");
+                        stats.inserted+=1;
+                        continue;
+                    }
+                    let same={
+                        let previous=d.get(p)?.ok_or_else(||anyhow::anyhow!("missing old chunk"))?;
                         ensure!(previous.value().len()==(old_len-j*chunk).min(chunk),"invalid old chunk length");
-                        wanted.is_some_and(|bytes|bytes==previous.value())
-                    }else{
-                        ensure!(previous.is_none(),"orphan destination chunk");
-                        false
-                    }
-                };
-                if same{stats.reused+=1;continue;}
-                match wanted{
-                    Some(bytes)=>{
-                        d.insert(p,bytes)?;
-                        if j<old_parts{stats.replaced+=1;}else{stats.inserted+=1;}
-                    }
-                    None=>{d.remove(p)?;stats.removed+=1;}
+                        wanted==previous.value()
+                    };
+                    if same{stats.reused+=1;}
+                    else{d.insert(p,wanted)?;stats.replaced+=1;}
                 }
             }
             if old_expiry!=0{
@@ -308,9 +317,7 @@ fn read_payload(
     let mut bytes=Vec::with_capacity(len);
     if len<=INLINE{bytes.extend_from_slice(&raw.value()[16..]);}
     else{
-        if let Some(key)=scratch.as_mut(){key.reset(id);}
-        else{*scratch=Some(PartKey::new(id));}
-        let key=scratch.as_mut().expect("chunk key initialized");
+        let key=PartKey::prepare(scratch,id);
         for j in 0..parts(len,chunk){
             let v=d.get(key.at(j))?.ok_or_else(||anyhow::anyhow!("missing chunk"))?;
             let expected=(len-j*chunk).min(chunk);
@@ -1113,6 +1120,64 @@ fn chunk_delta_writes_preserve_unchanged_pages()->Result<()>{
     Ok(())
 }
 
+#[test]
+fn chunk_insert_remove_validate_previous_rows_and_poison_batch()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-chunk-mutation-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    for chunk in [60*1024,120*1024,240*1024]{
+        let path=root.0.join(format!("{chunk}.redb"));
+        let disk=ExperimentalDisk::create(&path,8*1024*1024,chunk)?;
+        let quota=16*1024*1024;
+        let long=vec![255;4096];
+        let original=value(chunk+1,1,100);
+        let small=value(INLINE,2,200);
+        let large=value(2*chunk+7,3,300);
+        assert!(disk.apply(quota,&Changes::from([
+            (b"a".to_vec(),Some(original.clone())),
+            (long.clone(),Some(small.clone())),
+        ]))?);
+        let before=disk.verify()?;
+        // Shrink one chunked value and grow a distinct inline value.
+        // The same scratch must handle the short and maximum-length keys.
+        let changes=Changes::from([(b"a".to_vec(),Some(small.clone())),(long.clone(),Some(large.clone()))]);
+        let tx=disk.begin()?;
+        let (stage,stats)=tx.checked(||stage_counted(&tx.tx,chunk,quota,borrowed(&changes)))?;
+        assert_eq!(stage,Stage::Applied);
+        assert_eq!(stats,ChunkWrites{inserted:3,removed:2,..Default::default()});
+        tx.abort()?;
+        assert_eq!(disk.verify()?,before);
+        // Inject faults only inside the uncommitted writer. The failure
+        // must poison all earlier stages, including the injection itself.
+        for mode in 0..3{
+            let tx=disk.begin()?;
+            assert_eq!(tx.stage(quota,&Changes::from([(b"prior".to_vec(),Some(value(1,9,0)))]))?,Stage::Applied);
+            {
+                let mut d=tx.tx.open_table(DATA)?;
+                match mode{
+                    0=>{d.insert(part(&long,1).as_slice(),b"orphan".as_slice())?;}
+                    1=>{d.remove(part(b"a",1).as_slice())?;}
+                    _=>{d.insert(part(b"a",1).as_slice(),b"bad length".as_slice())?;}
+                }
+            }
+            assert!(tx.stage(quota,&changes).is_err());
+            assert!(tx.commit().is_err());
+            assert_eq!(disk.verify()?,before);
+            assert!(disk.read(b"prior")?.is_none());
+            assert_eq!(disk.read_many(&[b"a",long.as_slice()],0,MAX)?,
+                vec![Some(Arc::new(original.clone())),Some(Arc::new(small.clone()))]);
+        }
+        assert!(disk.apply(quota,&changes)?);
+        let after=disk.verify()?;
+        assert_eq!(after.entries,2);assert_eq!(after.ttl_entries,2);
+        assert_eq!(after.logical_bytes,charge(b"a",small.bytes.len())+charge(&long,large.bytes.len()));
+        drop(disk);
+        let disk=ExperimentalDisk::open(&path,8*1024*1024)?;
+        assert_eq!(disk.verify()?,after);
+        assert_eq!(disk.read_many(&[b"a",long.as_slice()],0,MAX)?,
+            vec![Some(Arc::new(small)),Some(Arc::new(large))]);
+    }
+    Ok(())
+}
 #[test]
 fn content_verification_detects_equal_length_payload_and_expiry_changes()->Result<()>{
     let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-content-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
