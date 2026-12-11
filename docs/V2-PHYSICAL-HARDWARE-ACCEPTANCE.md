@@ -65,3 +65,7 @@ python3 -E -B tests/acceptance/runtime_native_acceptance.py \
 ```
 
 Report native benchmark validation and target compliance separately. Preserve raw matrix and policy hashes, native and Redis executable digests, storage identity and cleanup checks. No claim of exact audited container executable identity, hardware attestation, or release approval. Actual host execution remains NOT_RUN; no policy thresholds supplied or approved. Closure 58 cleanup contract tests passed. No changes to active image/soak.
+
+## Closure 60 — physical soak passed, freeze the entire lineage
+
+Experiment run 48685831645 jobs observe and physical-soak passed. Producer artifact 16475115005 and soak artifact 16476750364 are now pinned together with raw and wrapper soak SHA-256. Raw evidence reports 2,844,891 operations over 1800.008 seconds, 59 periodic samples, peak 197,238,784 bytes, zero OOM, 77/77 recovered, exact physical image ID. Add CI evidence-only integration job to replay the existing qualification and frozen validator using original artifacts. This does not run Docker, full-scale or NVMe workloads; only the small verification report is uploaded. Closure 59 contract tests PASS. No security approval or release authorization. Dedicated hardware and externally approved policy still required.

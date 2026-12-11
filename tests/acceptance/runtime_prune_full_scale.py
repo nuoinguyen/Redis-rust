@@ -16,6 +16,9 @@ SOAK='physical-v2-experimental-soak'
 EXPERIMENT_SHA='d498fa54ae75cb18ae1dd152cbd1865caf769adb'
 EXPERIMENT_RUN=48685831645
 PRODUCER_ARTIFACT_ID=16475115005
+SOAK_ARTIFACT_ID=16476750364
+SOAK_REPORT_SHA256='21ac9875ddb6852706ba3d74c0fd50f8760bde04a98e96184bd22f28c0ddea23'
+SOAK_RAW_SHA256='a76015bc8744884ea193d33443cf66f534764368f530f62acbebbefaeb61b713'
 PRODUCER_REPORT_SHA256='8391fbf9a36cda5729a9ea909bd61c0f07a15de267339f51445aa4ace1976aa9'
 PHYSICAL_IMAGE='sha256:0f86ff3ee5363b1dac15b74f6a555a390cd797eaaa9bba4da350aeeeeef2b627'
 PHYSICAL_ARCHIVE_SHA256='730e6b11644d1e98580a5835d7960e0af03fba2756756e3d76737a07c8328175'
@@ -102,7 +105,7 @@ def download(root,source_sha,run_id):
     check_jobs(job_data['jobs'])
     artifacts=json.loads(cmd(['gh','api',prefix+'/artifacts?per_page=100']))
     index=artifact_index(artifacts)
-    require(index[PRODUCER]['id']==PRODUCER_ARTIFACT_ID,'producer artifact is not the reviewed artifact')
+    require(index[PRODUCER]['id']==PRODUCER_ARTIFACT_ID and index[SOAK]['id']==SOAK_ARTIFACT_ID,'unreviewed producer or soak artifact')
     for name,folder in ((PRODUCER,'producer'),(SOAK,'soak')):
         dest=root/folder;dest.mkdir(mode=0o700)
         cmd(['gh','run','download',str(run_id),'--repo',REPO,'--name',name,'--dir',str(dest)],timeout=600)
@@ -111,6 +114,9 @@ def download(root,source_sha,run_id):
     current=json.loads(cmd(['gh','api',prefix+'/artifacts?per_page=100']))
     require(artifact_index(current)==index,'artifact identity changed during download')
     return {name:record['id'] for name,record in index.items()}
+
+def reviewed_soak_hashes(wrapper,raw):
+    require(wrapper==SOAK_REPORT_SHA256 and raw==SOAK_RAW_SHA256,'unreviewed soak report bytes')
 
 def verify_soak(root,producer,producer_path,paired,source_sha,run_id):
     from audited_soak import bind_report
@@ -125,6 +131,7 @@ def verify_soak(root,producer,producer_path,paired,source_sha,run_id):
         require(type(result[k]) is type(v) and result[k]==v,'soak binding mismatch: '+k)
     require(not any(k in result for k in ('error','cleanup_error','cleanup_errors')),'soak reported errors')
     raw_path=root/'physical-soak.raw.json';raw=load(raw_path);h=hashfile(raw_path)
+    reviewed_soak_hashes(hashfile(result_path),h)
     require(h==result['raw_sha256'],'raw soak hash mismatch')
     validated=bind_report(raw,{'image_id':producer['image_id'],'image_archive_sha256':producer['archive_sha256'],
                                'scan_sha256':paired['derived']['scan_sha256']},SHA,run_id,h)
@@ -291,6 +298,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(artifact_index(data([p,q]))[SOAK]['id'],12)
         for rows in ([p],[p,q,p],[p,dict(q,id=11)],[p,dict(q,expired=True)],[p,dict(q,size_in_bytes=0)]):
             with self.assertRaises(ValueError):artifact_index(data(rows))
+    def test_soak_pin(self):
+        reviewed_soak_hashes(SOAK_REPORT_SHA256,SOAK_RAW_SHA256)
+        for pair in (('0'*64,SOAK_RAW_SHA256),(SOAK_REPORT_SHA256,'0'*64)):
+            with self.assertRaises(ValueError):reviewed_soak_hashes(*pair)
     def test_physical_pin(self):
         p={'image_id':PHYSICAL_IMAGE,'archive_sha256':PHYSICAL_ARCHIVE_SHA256,
            'retained_archive':{'sha256':PHYSICAL_GZIP_SHA256}}

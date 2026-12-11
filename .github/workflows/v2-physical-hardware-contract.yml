@@ -4,6 +4,7 @@ on:
     branches: ['acceptance/v2-physical-hardware']
 permissions:
   contents: read
+  actions: read
 jobs:
   contract:
     runs-on: ubuntu-24.04
@@ -15,3 +16,30 @@ jobs:
       - run: python3 -E -B tests/acceptance/runtime_prune_full_scale.py --self-test
       - run: python3 -E -B tests/acceptance/runtime_prune_result_review.py --self-test
       - run: python3 -E -B tests/acceptance/runtime_native_acceptance.py --self-test
+  verified-evidence:
+    needs: contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 35d710d4a53c34646289c64409b2dcb59369ce89
+          path: frozen
+          persist-credentials: false
+      - name: Verify exact producer and soak without hardware execution
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -E -B tests/acceptance/runtime_prune_full_scale.py \
+            --candidate "$GITHUB_WORKSPACE/frozen" \
+            --source-sha d498fa54ae75cb18ae1dd152cbd1865caf769adb \
+            --run-id 48685831645 --output "$RUNNER_TEMP/verified-physical" --verify-only
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() }}
+        with:
+          name: physical-evidence-only-verification
+          path: ${{ runner.temp }}/verified-physical/physical-evidence-verification.json
+          if-no-files-found: error
