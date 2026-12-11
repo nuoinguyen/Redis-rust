@@ -3,6 +3,7 @@ import argparse,json,pathlib,shutil,subprocess,sys
 from runtime_prune_full_scale import cmd,require,report_snapshot,require_assertions
 from runtime_local_acceptance import GIB,profile,preflight
 from runtime_local_session import publish
+from runtime_local_session_review import review
 from runtime_local_execution import daemon_identity,docker_resources
 
 def run(a):
@@ -34,10 +35,16 @@ def run(a):
             check=False).returncode
         result,h=report_snapshot(session/'session.json')
         summary.update(session_sha256=h,session_status=result['status'],exit_code=code)
+        replay=review(session)
+        require(replay['session_sha256']==h,'session changed during smoke replay')
+        publish(a.output/'session-review.json',replay)
+        summary['session_replay_status']=replay['status']
         if code==2 and result['status']=='BLOCKED_RESOURCE':
+            require(replay['status']=='RESOURCE_BLOCKED_PREFIX_VALIDATED','invalid blocked session replay')
             summary.update(status='SKIPPED_RESOURCE',reason='runtime capacity check blocked')
             return
-        require(code==0 and result['status']=='REVIEW_REQUIRED','local session smoke failed')
+        require(code==0 and result['status']=='REVIEW_REQUIRED' and
+                replay['status']=='SESSION_CONTENT_VALIDATED','local session smoke failed')
         require(all(s['status']=='PASS_CONTENT' for s in result['stages'] if s['name']!='native'),
                 'incomplete smoke stage coverage')
         summary['status']='PASS_EXECUTED_CI_SMOKE'

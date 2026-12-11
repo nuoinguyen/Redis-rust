@@ -134,3 +134,14 @@ The existing standard Ubuntu CI verified-evidence job now attempts a single L0 +
 ### Stage 10 — host reserve evidence replay
 
 New dataset and stability wrappers bind the configured host reserve. Independent replay validates the exact guard fields, reserve, minimum observed free bytes, sample count, interval and explicitly unverified hardware status. Older wrappers without observations are labeled NOT_RECORDED; they do not satisfy a fresh session's guard requirement. Recorded observations are content checks only, not disk reservation, authenticated telemetry, actual host attestation or release authorization. The session requires the 20 GiB reserve and validated observations for every completed profile and stability stage. Regression fixtures cover missing, malformed and below-reserve observations.
+
+### Stage 11 — independent session evidence replay
+
+New sessions use schema 2 and bind requested native SHA/repeats, dataset tolerance, quality report digest and pending security register digest. Replay a finalized session without Docker, Redis or any workload execution:
+
+```sh
+python3 -E -B tests/acceptance/runtime_local_session_review.py \
+  --result ../local-session-new --output ../local-session-review.json
+```
+
+The reviewer reconstructs quality from raw stage evidence, verifies exact stage order and states, requested coverage, recorded host guards, native identity and the pinned historical security register. A dataset resource-blocked prefix is replayable but exits 2; a complete content replay exits 0. Failed, interrupted, unfinished and schema 1 sessions are not eligible for this replay; retain them for diagnostics and rerun to generate schema 2. Standard runner smoke now requires independent replay and retains its review JSON when the session is eligible. Evidence must remain unchanged during review; local file hashes are not signatures or proof of execution. No approval, host attestation, fresh security scan or release authorization is granted.

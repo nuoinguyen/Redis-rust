@@ -6,7 +6,7 @@ No paid infrastructure, automatic deployment, or removal of unknown resources.
 import argparse,json,os,pathlib,subprocess,sys
 from runtime_prune_full_scale import SHA,PHYSICAL_IMAGE,cmd,require,require_assertions,report_snapshot
 from runtime_local_acceptance import PROFILES,GIB,exact
-from runtime_local_analysis import analyze
+from runtime_local_analysis import analyze,safe_read
 from runtime_local_stability import DURATIONS,review as review_stability
 from runtime_local_comparison_review import review as review_native
 from runtime_local_quality import consolidate
@@ -108,10 +108,13 @@ def run(a,launch=child):
             require(cmd(['git','rev-parse','HEAD'],cwd=build)==a.build_sha and
                 not cmd(['git','status','--porcelain','--untracked-files=all'],cwd=build),'build checkout not clean')
     output.mkdir(mode=0o700)
-    report=dict(schema=1,scope='LOCAL_ACCEPTANCE_SESSION_ONLY',release_authorized=False,
+    report=dict(schema=2,scope='LOCAL_ACCEPTANCE_SESSION_ONLY',release_authorized=False,
         local_acceptance_authorized=False,candidate_sha=SHA,image_id=PHYSICAL_IMAGE,
         requested_max_level=a.max_level,requested_stability_seconds=a.seconds,
-        native_requested=native_root is not None,status='INCOMPLETE',stages=[],
+        requested_peak_tolerance_mib=a.peak_tolerance_mib,
+        native_requested=native_root is not None,
+        requested_native_sha=(a.build_sha or SHA) if native_root is not None else None,
+        requested_native_repeats=a.repeats if native_root is not None else None,status='INCOMPLETE',stages=[],
         caveat='Content validation only; no hardware attestation or independent human approval.')
     def save(rows):
         report['stages']=rows;publish(output/'session.json',report)
@@ -130,6 +133,7 @@ def run(a,launch=child):
             require(code in (0,2),'dataset subprocess failed: '+str(code))
             result=analyze(dataset)
             exact(result['host_guard_reserve_bytes'],20*GIB,'session dataset host reserve')
+            exact(result['environment']['peak_tolerance_mib'],a.peak_tolerance_mib,'session dataset tolerance')
             require(all(r['host_space_guard']['status']=='OBSERVED_ABOVE_RESERVE' for r in result['results']),
                     'missing dataset host guard observation')
             return dict(status=classify_dataset(result,code,a.max_level),exit_code=code,
@@ -156,10 +160,11 @@ def run(a,launch=child):
             exact(result['requested_repeats'],a.repeats,'requested repeats')
             return dict(status='PASS_CONTENT',exit_code=code,wrapper_sha256=result['wrapper_sha256'])
         require(name=='security_register','unknown stage')
-        raw,h=report_snapshot(evidence/'producer'/'prune-experiment'/'derived-rescan.json')
+        raw,h=safe_read(dataset,['verified','producer','prune-experiment','derived-rescan.json'])
         value=register(raw,h)
         publish(output/'security-register.json',value)
-        return dict(status='PASS_CONTENT',scan_sha256=h,findings_count=value['findings_count'],
+        return dict(status='PASS_CONTENT',scan_sha256=h,
+                    register_sha256=report_snapshot(output/'security-register.json')[1],findings_count=value['findings_count'],
                     security_approval='PENDING')
     run_stages(stages,execute,save)
     # Re-read every available validated workload directory. Preserve the
@@ -178,6 +183,7 @@ def run(a,launch=child):
             require(gate['status'] in ('PASS_CONTENT','NOT_RUN'),'stage evidence invalid')
         publish(output/'quality.json',quality)
         report['quality_status']=quality['status']
+        report['quality_sha256']=report_snapshot(output/'quality.json')[1]
         report['status']='CONTENT_FAILURE' if quality['status']=='CONTENT_FAILURE' or 'FAIL' in states.values() else (
             'INTERRUPTED' if 'INTERRUPTED' in states.values() else (
             'BLOCKED_RESOURCE' if 'BLOCKED_RESOURCE' in states.values() else 'REVIEW_REQUIRED'))
