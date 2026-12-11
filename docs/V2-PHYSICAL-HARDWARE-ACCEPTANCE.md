@@ -88,3 +88,7 @@ python3 -E -B tests/acceptance/runtime_native_acceptance.py \
   --policy /path/to/independent/approved-policy.json \
   --policy-sha256 APPROVED_SHA256 --output /path/to/native-review.json
 ```
+
+## Closure 64 — explicit native target diagnostics and fail-closed cleanup
+
+Closure 63 contract and evidence replay passed (run 48691962773). Fix a native runner exit-status defect: if data-root cleanup failed only in the final check, the old wrapper could mark `complete: false` but still exit zero. Now the finalizer persists failure and raises; a missing/unreadable data directory also produces a failed report instead of silently losing evidence. Unknown files are not removed. After frozen matrix validation, compute per-case observed values versus all three approved thresholds (20 cases / 60 metric checks), retain diagnostics even when the frozen policy rejects a case, and keep the frozen policy authoritative. Reviewer independently reconstructs the diagnostics and requires explicit cleanup PASS. Synthetic tests exercise three distinct threshold misses, incomplete/duplicate coverage, leftover files and unavailable directories. No real NVMe measurements or thresholds are fabricated; hardware execution remains NOT_RUN.

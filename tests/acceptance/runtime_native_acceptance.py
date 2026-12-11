@@ -32,6 +32,49 @@ def validate_targets(raw,expected_digest):
     require(found==expected,'incomplete policy matrix')
     return x
 
+def performance_diagnostics(policy,rows):
+    # Call only after frozen hardware validation. Preserve every target
+    # outcome instead of stopping at the first missed performance threshold.
+    indexed={}
+    for row in rows:
+        key=tuple(row[k] for k in FIELDS)
+        require(key not in indexed,'duplicate measured case')
+        indexed[key]=row
+    expected={tuple(t[k] for k in FIELDS) for t in policy['targets']}
+    require(len(expected)==len(policy['targets']) and set(indexed)==expected,'diagnostic case coverage mismatch')
+    results=[]
+    for target in policy['targets']:
+        key=tuple(target[k] for k in FIELDS);row=indexed[key]
+        metrics={}
+        for field,actual,minimum in (
+            ('min_ops_per_sec',row['ops_per_sec'],True),
+            ('max_p99_ms',row['latency']['p99_ms'],False),
+            ('max_allocated_to_payload_ratio',row['allocated_to_payload_ratio'],False)):
+            bound=target[field]
+            require(type(actual) in (int,float) and math.isfinite(actual) and actual>=0,'invalid measured metric')
+            require(type(bound) in (int,float) and math.isfinite(bound) and bound>0,'invalid threshold')
+            passed=actual>=bound if minimum else actual<=bound
+            metrics[field]={'measured':actual,'target':bound,'status':'PASS' if passed else 'FAIL'}
+        results.append(dict(zip(FIELDS,key),metrics=metrics,
+                            status='PASS' if all(m['status']=='PASS' for m in metrics.values()) else 'FAIL'))
+    failed=sum(x['status']=='FAIL' for x in results)
+    return {'cases':results,'passed_cases':len(results)-failed,'failed_cases':failed,
+            'status':'FAIL' if failed else 'PASS'}
+
+def finalize_native(report,root,output):
+    cleanup_error=None
+    try:
+        remaining=sorted(x.name for x in root.iterdir())
+        report['data_root_remaining_entries']=remaining
+        require(not remaining,'benchmark data root not cleaned; inspect manually')
+        report['resource_cleanup']='PASS'
+    except Exception as exc:
+        cleanup_error=str(exc)
+        report.update(complete=False,native_nvme='FAIL',resource_cleanup='FAIL',cleanup_error=cleanup_error)
+    # Retain original execution/policy error while recording cleanup failure.
+    with (output/'native-acceptance.json').open('x') as f:json.dump(report,f,indent=2,allow_nan=False)
+    if cleanup_error:raise RuntimeError(cleanup_error)
+
 def review_native(root,raw_policy,expected_digest,hardware_validator,policy_validator):
     require_assertions()
     policy=validate_targets(raw_policy,expected_digest)
@@ -55,12 +98,16 @@ def review_native(root,raw_policy,expected_digest,hardware_validator,policy_vali
     same('base_cases',len(rows));same('tuning_cases',len(data['tuning_cases']))
     same('native_binary_sha256',data['binary_sha256']);same('redis_sha256',data['host']['redis_sha256'])
     same('storage_before',data['storage']);same('storage_after',data['storage'])
+    diagnostics=performance_diagnostics(policy,rows)
+    same('performance_diagnostics',diagnostics)
+    same('resource_cleanup','PASS')
+    require(diagnostics['status']=='PASS','performance diagnostic failed')
     policy_validator(policy,rows,SHA)
     return {'candidate_sha':SHA,'native_wrapper_sha256':hashfile(wrapper_path),'matrix_sha256':hashfile(matrix_path),
             'policy_sha256':expected_digest,'policy_id':policy['policy_id'],
             'native_binary_sha256':data['binary_sha256'],'redis_sha256':data['host']['redis_sha256'],
             'base_cases':len(rows),'tuning_cases':len(data['tuning_cases']),
-            'native_evidence_verification':'PASS','performance_targets':'PASS',
+            'native_evidence_verification':'PASS','performance_targets':'PASS','performance_diagnostics':diagnostics,
             'hardware_execution_attestation':'NOT_VERIFIED','complete':True,'release_authorized':False,
             'scope':'native content validation only; not hardware attestation or audited container binary equivalence'}
 
@@ -128,7 +175,11 @@ def run(a):
                       redis_sha256=data['host']['redis_sha256'],base_cases=len(rows),tuning_cases=len(data['tuning_cases']),
                       storage_after=storage_identity(root))
         report['performance_targets']='RUNNING'
+        report['performance_diagnostics']=performance_diagnostics(policy,rows)
+        # The frozen policy remains authoritative. Preserve detailed failures
+        # in the wrapper if it rejects the matrix.
         validate_performance(policy,rows,SHA)
+        require(report['performance_diagnostics']['status']=='PASS','diagnostic disagrees with frozen policy')
         report.update(performance_targets='PASS',complete=True)
     except BaseException as exc:
         for key in ('native_nvme','performance_targets'):
@@ -137,10 +188,7 @@ def run(a):
         raise
     finally:
         # On failure do not delete unidentified files or processes.
-        report['data_root_remaining_entries']=sorted(x.name for x in root.iterdir())
-        if report['data_root_remaining_entries']:
-            report.update(complete=False,native_nvme='FAIL')
-        with (output/'native-acceptance.json').open('x') as f:json.dump(report,f,indent=2,allow_nan=False)
+        finalize_native(report,root,output)
 
 class Tests(unittest.TestCase):
     def fixture(self):
@@ -154,7 +202,8 @@ class Tests(unittest.TestCase):
         return validate_targets(raw,hashlib.sha256(raw).hexdigest())
     def test_native_review(self):
         raw=json.dumps(self.fixture()).encode();h=hashlib.sha256(raw).hexdigest()
-        rows=[{'case':i} for i in range(20)]
+        rows=[dict(zip(FIELDS,tuple(t[k] for k in FIELDS)),ops_per_sec=1,
+                   latency={'p99_ms':1},allocated_to_payload_ratio=1) for t in self.fixture()['targets']]
         data={'cases':rows,'tuning_cases':[{}]*6,'binary_sha256':'a'*64,
               'host':{'redis_sha256':'b'*64},'storage':{'namespace':'nvme0n1'}}
         with tempfile.TemporaryDirectory() as tmp:
@@ -166,7 +215,8 @@ class Tests(unittest.TestCase):
                      'native_nvme':'PASS','performance_targets':'PASS','policy_sha256':h,'policy_id':'synthetic-test',
                      'data_root_remaining_entries':[],'matrix_sha256':hashfile(path),'base_cases':20,'tuning_cases':6,
                      'native_binary_sha256':'a'*64,'redis_sha256':'b'*64,
-                     'storage_before':data['storage'],'storage_after':data['storage']}
+                     'storage_before':data['storage'],'storage_after':data['storage'],'resource_cleanup':'PASS',
+                     'performance_diagnostics':performance_diagnostics(self.fixture(),rows)}
             w.write_text(json.dumps(wrapper))
             # Inject synthetic validators only for wrapper tests. The CLI
             # always imports the frozen real matrix and policy validators.
@@ -177,7 +227,8 @@ class Tests(unittest.TestCase):
             self.assertEqual(result['hardware_execution_attestation'],'NOT_VERIFIED')
             for change in ({'complete':False},{'release_authorized':True},{'base_cases':19},
                            {'data_root_remaining_entries':['leftover']},{'storage_after':{}},
-                           {'performance_targets':'FAIL'},{'cleanup_error':'failed'},{'matrix_sha256':'0'*64}):
+                           {'performance_targets':'FAIL'},{'cleanup_error':'failed'},{'matrix_sha256':'0'*64},
+                           {'resource_cleanup':'FAIL'},{'performance_diagnostics':{}}):
                 w.write_text(json.dumps(dict(wrapper,**change)))
                 with self.assertRaises(ValueError):review_native(root,raw,h,hv,pv)
             w.write_text(json.dumps(wrapper))
@@ -188,6 +239,37 @@ class Tests(unittest.TestCase):
             (root/'approved-policy.json').write_bytes(raw)
             path.write_text(json.dumps(data)+' ')
             with self.assertRaises(ValueError):review_native(root,raw,h,hv,pv)
+    def test_diagnostics(self):
+        policy=self.fixture()
+        rows=[dict(zip(FIELDS,tuple(t[k] for k in FIELDS)),ops_per_sec=1,
+                   latency={'p99_ms':1},allocated_to_payload_ratio=1) for t in policy['targets']]
+        self.assertEqual(performance_diagnostics(policy,rows)['passed_cases'],20)
+        rows[0]['ops_per_sec']=0.5;rows[1]['latency']['p99_ms']=2;rows[2]['allocated_to_payload_ratio']=1.1
+        out=performance_diagnostics(policy,rows)
+        self.assertEqual((out['status'],out['failed_cases'],out['passed_cases']),('FAIL',3,17))
+        self.assertEqual(out['cases'][0]['metrics']['min_ops_per_sec']['status'],'FAIL')
+        self.assertEqual(out['cases'][1]['metrics']['max_p99_ms']['status'],'FAIL')
+        self.assertEqual(out['cases'][2]['metrics']['max_allocated_to_payload_ratio']['status'],'FAIL')
+        for bad in (rows[:-1],rows+[rows[0]]):
+            with self.assertRaises(ValueError):performance_diagnostics(policy,bad)
+    def test_cleanup_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)/'data';root.mkdir()
+            output=pathlib.Path(tmp)/'evidence';output.mkdir()
+            report={'complete':True,'native_nvme':'PASS'}
+            finalize_native(report,root,output)
+            self.assertEqual(load(output/'native-acceptance.json')['resource_cleanup'],'PASS')
+            (output/'native-acceptance.json').unlink()
+            (root/'leftover').touch()
+            with self.assertRaises(RuntimeError):finalize_native(report,root,output)
+            saved=load(output/'native-acceptance.json')
+            self.assertFalse(saved['complete'])
+            self.assertEqual(saved['resource_cleanup'],'FAIL')
+            self.assertTrue((root/'leftover').exists())
+            (output/'native-acceptance.json').unlink()
+            (root/'leftover').unlink();root.rmdir()
+            with self.assertRaises(RuntimeError):finalize_native(report,root,output)
+            self.assertEqual(load(output/'native-acceptance.json')['native_nvme'],'FAIL')
     def test_policy(self):
         self.assertEqual(len(self.check(self.fixture())['targets']),20)
         for change in ('missing','duplicate','boolean','negative','wrong_sha','nan','wrong_pipeline'):
