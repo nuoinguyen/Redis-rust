@@ -8,6 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m compileall -q tests benches
+      - run: python3 -B tests/compatibility/test_resp_decoder.py
       - run: python3 tests/acceptance/test_evidence.py
       - run: python3 tests/acceptance/test_storage_evidence.py
       - run: python3 tests/acceptance/test_release_gate.py
