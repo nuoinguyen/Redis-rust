@@ -150,13 +150,31 @@ def reviewed_physical(producer,paired):
     require(producer['retained_archive']['sha256']==PHYSICAL_GZIP_SHA256,'unreviewed compressed archive')
     require(paired['derived']['scan_sha256']==PHYSICAL_SCAN_SHA256,'unreviewed derived scan')
 
-def collect_evidence(output,source_sha,run_id,report):
-    report['artifact_ids']=download(output,source_sha,run_id)
-    p=output/'producer'/'prune-experiment'
+EVIDENCE_FILES=tuple('producer/prune-experiment/'+name for name in (
+    'prune-experiment.json','physical-image.tar.gz','paired-rescan.json',
+    'parent-rescan.json','derived-rescan.json','hardened.json','dataset.json','mixed.json'
+)) + ('soak/physical-soak-experiment.json','soak/physical-soak.raw.json')
+
+def check_evidence_paths(root):
+    require(root.is_dir() and not root.is_symlink(),'invalid evidence root')
+    for name in EVIDENCE_FILES:
+        p=root
+        parts=pathlib.PurePosixPath(name).parts
+        for part in parts[:-1]:
+            p=p/part
+            require(p.is_dir() and not p.is_symlink(),'invalid evidence directory: '+str(p))
+        p=p/parts[-1]
+        require(p.is_file() and not p.is_symlink(),'invalid evidence file: '+str(p))
+        limit=64*1024*1024 if p.suffix=='.gz' else 16*1024*1024
+        require(0<p.stat().st_size<=limit,'invalid evidence file size: '+str(p))
+
+def verify_evidence_files(root,source_sha,run_id,report):
+    check_evidence_paths(root)
+    p=root/'producer'/'prune-experiment'
     require(hashfile(p/'prune-experiment.json')==PRODUCER_REPORT_SHA256,'unreviewed producer report')
     producer,archive,paired,tag=qualify(p,source_sha,run_id)
     reviewed_physical(producer,paired)
-    soak_hash,raw_hash=verify_soak(output/'soak',producer,p/'prune-experiment.json',paired,source_sha,run_id)
+    soak_hash,raw_hash=verify_soak(root/'soak',producer,p/'prune-experiment.json',paired,source_sha,run_id)
     report.update(image_id=producer['image_id'],archive_sha256=producer['archive_sha256'],
                   retained_archive_sha256=producer['retained_archive']['sha256'],
                   derived_scan_sha256=paired['derived']['scan_sha256'],
@@ -166,10 +184,17 @@ def collect_evidence(output,source_sha,run_id,report):
                   evidence_verification='PASS')
     return producer,archive,tag
 
+def collect_evidence(output,source_sha,run_id,report):
+    report['artifact_ids']=download(output,source_sha,run_id)
+    result=verify_evidence_files(output,source_sha,run_id,report)
+    report['provenance_verification']='LIVE_GITHUB_PASS'
+    return result
+
 def run(a):
     require_assertions()
     require(a.source_sha==EXPERIMENT_SHA and a.run_id==EXPERIMENT_RUN,'unreviewed experiment identity')
     require(a.verify_only or a.dedicated_disposable_host,'explicit dedicated disposable host confirmation required')
+    require(a.offline_evidence is None or a.verify_only,'offline evidence is verification-only, not hardware authorization')
     require(0<=a.peak_tolerance_mib<=4,'invalid peak tolerance')
     require(not a.verify_only or a.peak_tolerance_mib==0,'peak tolerance does not apply to evidence-only mode')
     require(a.verify_only or sys.platform=='linux','Linux host required')
@@ -179,6 +204,11 @@ def run(a):
     from full_scale import DATASET,MEMORY,CLIENTS,PAGE,HOT,FLOOR
     output=a.output.resolve()
     require(not output.is_relative_to(candidate),'evidence must be outside frozen checkout')
+    offline=None
+    if a.offline_evidence is not None:
+        require(not a.offline_evidence.is_symlink(),'symlink evidence root')
+        offline=a.offline_evidence.resolve(strict=True)
+        require(not output.is_relative_to(offline) and not offline.is_relative_to(output),'offline input and output must be separate')
     output.mkdir(mode=0o700)
     report={'candidate_sha':SHA,'experiment_source_sha':a.source_sha,'experiment_run_id':a.run_id,
             'status':'EXPERIMENT_ONLY','complete':False,'release_authorized':False,
@@ -189,7 +219,14 @@ def run(a):
     try:
         if a.verify_only:
             report['scope']='artifact provenance and evidence verification only; no hardware execution'
-            collect_evidence(output,a.source_sha,a.run_id,report)
+            if offline is not None:
+                report['mode']='OFFLINE_EVIDENCE_ONLY'
+                report['scope']='pinned content verification only; no live GitHub provenance or hardware execution'
+                report['pinned_artifact_ids']={PRODUCER:PRODUCER_ARTIFACT_ID,SOAK:SOAK_ARTIFACT_ID}
+                report['provenance_verification']='NOT_CHECKED_OFFLINE'
+                verify_evidence_files(offline,a.source_sha,a.run_id,report)
+            else:
+                collect_evidence(output,a.source_sha,a.run_id,report)
             report['complete']=True
             return
         require(not os.environ.get('DOCKER_HOST') and not os.environ.get('DOCKER_CONTEXT'),'explicit remote Docker configuration not supported')
@@ -298,6 +335,18 @@ class Tests(unittest.TestCase):
         self.assertEqual(artifact_index(data([p,q]))[SOAK]['id'],12)
         for rows in ([p],[p,q,p],[p,dict(q,id=11)],[p,dict(q,expired=True)],[p,dict(q,size_in_bytes=0)]):
             with self.assertRaises(ValueError):artifact_index(data(rows))
+    def test_offline_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            for name in EVIDENCE_FILES:
+                p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(b'x')
+            check_evidence_paths(root)
+            p=root/EVIDENCE_FILES[0];p.unlink()
+            with self.assertRaises(ValueError):check_evidence_paths(root)
+            p.symlink_to(root/EVIDENCE_FILES[1])
+            with self.assertRaises(ValueError):check_evidence_paths(root)
+            p.unlink();p.touch()
+            with self.assertRaises(ValueError):check_evidence_paths(root)
     def test_soak_pin(self):
         reviewed_soak_hashes(SOAK_REPORT_SHA256,SOAK_RAW_SHA256)
         for pair in (('0'*64,SOAK_RAW_SHA256),(SOAK_REPORT_SHA256,'0'*64)):
@@ -330,6 +379,7 @@ if __name__=='__main__':
     mode=p.add_mutually_exclusive_group()
     mode.add_argument('--dedicated-disposable-host',action='store_true')
     mode.add_argument('--verify-only',action='store_true')
+    p.add_argument('--offline-evidence',type=pathlib.Path,help='read-only extracted evidence directory; verify-only mode')
     p.add_argument('--self-test',action='store_true')
     a=p.parse_args()
     if a.self_test:unittest.main(argv=[sys.argv[0]])

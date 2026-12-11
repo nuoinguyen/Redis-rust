@@ -37,9 +37,19 @@ jobs:
             --candidate "$GITHUB_WORKSPACE/frozen" \
             --source-sha d498fa54ae75cb18ae1dd152cbd1865caf769adb \
             --run-id 48685831645 --output "$RUNNER_TEMP/verified-physical" --verify-only
+      - name: Replay the same pinned evidence offline
+        run: |
+          python3 -E -B tests/acceptance/runtime_prune_full_scale.py \
+            --candidate "$GITHUB_WORKSPACE/frozen" \
+            --source-sha d498fa54ae75cb18ae1dd152cbd1865caf769adb \
+            --run-id 48685831645 --verify-only \
+            --offline-evidence "$RUNNER_TEMP/verified-physical" \
+            --output "$RUNNER_TEMP/offline-physical"
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !cancelled() }}
         with:
           name: physical-evidence-only-verification
-          path: ${{ runner.temp }}/verified-physical/physical-evidence-verification.json
+          path: |
+            ${{ runner.temp }}/verified-physical/physical-evidence-verification.json
+            ${{ runner.temp }}/offline-physical/physical-evidence-verification.json
           if-no-files-found: error
