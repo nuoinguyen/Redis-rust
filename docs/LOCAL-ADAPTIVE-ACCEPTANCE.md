@@ -177,3 +177,7 @@ The existing V2 security collector now binds audits to the clean candidate check
 ### Final integration A — audit provenance classification
 
 A completed, validated audit reporting REVIEW_REQUIRED intentionally exits nonzero. Treat its matching failed audit step/job as observed execution provenance, not as a clean scan or approved advisory disposition. Missing/invalid content, mismatched conclusions, skipped or incomplete steps still fail provenance. Use a single attempt-specific job snapshot for security checks, share the functional job snapshot, and recheck run identity/attempt after collecting artifacts. This prevents a detected mid-collection rerun from satisfying the checklist. No security review, performance approval or release authority is granted.
+
+### Final integration B — typed RESP2 differential regression
+
+The shared acceptance client preserves RESP type tags on demand while retaining its existing value-only API for workloads. The V1/V2 shared differential suite compares reply types and nested values against Redis, and checks an explicit mixed pipeline with null versus empty bulk, simple versus bulk, integers, binary data, duplicate MGET/EXISTS/DEL, CLIENT naming and recovery after a command-level error. Error text parity is outside the contract. These are source-level regression additions; exact-candidate execution is required.

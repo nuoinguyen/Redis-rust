@@ -70,9 +70,41 @@ def boundaries(a,b,same):
     same('DEL',key,'edge-counter')
     same('MGET',key,'edge-counter')
 
+def wire_contract(a,b):
+    # Check canonical types as well as values; normalized byte responses
+    # alone cannot distinguish +OK from $2/OK or null from an empty bulk.
+    key=b'wire\\x00\\xff'
+    commands=[
+        (('PING',),('simple',b'PONG')),
+        (('PING',b''),('bulk',b'')),
+        (('ECHO',b'\\x00\\r\\n\\xff'),('bulk',b'\\x00\\r\\n\\xff')),
+        (('GET','wire-missing'),('bulk',None)),
+        (('SET',key,b''),('simple',b'OK')),
+        (('GET',key),('bulk',b'')),
+        (('TYPE',key),('simple',b'string')),
+        (('EXISTS',key,key,'wire-missing'),('integer',2)),
+        (('MGET',key,'wire-missing',key),('array',[('bulk',b''),('bulk',None),('bulk',b'')])),
+        (('CLIENT','SETNAME','wire-client'),('simple',b'OK')),
+        (('CLIENT','GETNAME'),('bulk',b'wire-client')),
+        (('CLIENT','SETNAME',''),('simple',b'OK')),
+        (('CLIENT','GETNAME'),('bulk',None)),
+        (('GET',),None),
+        (('SET',key,b'x'),('simple',b'OK')),
+        (('MGET',key,'wire-missing'),('array',[('bulk',b'x'),('bulk',None)])),
+        (('DEL',key,key),('integer',1)),
+        (('PING',),('simple',b'PONG')),
+    ]
+    for client in (a,b):
+        client.s.sendall(b''.join(client.frame(*cmd) for cmd,_ in commands))
+        for cmd,want in commands:
+            got=client.read(typed=True)
+            if want is None:
+                assert isinstance(got,tuple) and got[0]=='error',(cmd,got)
+            else:assert got==want,(cmd,got,want)
+
 def run(a,b):
     def same(*args,error=False):
-        x=a.cmd(*args);y=b.cmd(*args)
+        x=a.cmd(*args,typed=True);y=b.cmd(*args,typed=True)
         if error:
             assert isinstance(x,tuple) and isinstance(y,tuple) and x[0]==y[0]=='error',(args,x,y)
         else:assert x==y,(args,x,y)
@@ -95,6 +127,7 @@ def run(a,b):
                 ('SETEX','temp',60,'value'),('MSET','temp','new'),('TTL','temp')]:same(*cmd)
     same('SET','gone','v','PX',80);time.sleep(.2);same('GET','gone');same('PTTL','gone')
     boundaries(a,b,same)
+    wire_contract(a,b)
     for client in (a,b):
         client.s.sendall(client.frame('PING')+client.frame('GET','a'))
         assert client.read()==b'PONG' and client.read()==b'3'
