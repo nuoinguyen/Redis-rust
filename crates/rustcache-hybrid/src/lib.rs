@@ -238,20 +238,26 @@ impl<B:Backend> Store<B> {
         result
     }
     fn commit_measured(&self,tx:B::Tx)->Result<()> {
-        // A different shard may have failed while this writer was staging.
-        // Dropping the uncommitted snapshot is safe; do not count it as an
-        // attempted durable commit or claim an uncertain commit outcome.
+        self.commit_measured_with(tx,|tx|{
+            #[cfg(not(test))]
+            {tx.commit()}
+            #[cfg(test)]
+            {match self.commit_fault.swap(0,Ordering::AcqRel){
+                1=>{drop(tx);Err(anyhow!("injected commit error before durable commit"))}
+                2=>tx.commit().and_then(|()|Err(anyhow!("injected error after durable commit"))),
+                _=>tx.commit(),
+            }}
+        })
+    }
+    fn commit_measured_with(&self,tx:B::Tx,commit:impl FnOnce(B::Tx)->Result<()>)->Result<()>{
+        // Capacity admission occurred before staging; recheck only identity,
+        // not capacity (deletion must remain possible under low space).
+        // A rejected snapshot has not attempted a durable commit.
         self.ensure_healthy()?;
+        self.guard_storage_identity()?;
         self.metrics.commit_attempts.fetch_add(1,Ordering::Relaxed);
         let start=Instant::now();
-        #[cfg(not(test))]
-        let result=tx.commit();
-        #[cfg(test)]
-        let result=match self.commit_fault.swap(0,Ordering::AcqRel){
-            1=>{drop(tx);Err(anyhow!("injected commit error before durable commit"))}
-            2=>tx.commit().and_then(|()|Err(anyhow!("injected error after durable commit"))),
-            _=>tx.commit(),
-        };
+        let result=commit(tx);
         let ns=start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.metrics.commit_ns.fetch_add(ns,Ordering::Relaxed);
         self.metrics.commit_max_ns.fetch_max(ns,Ordering::Relaxed);
@@ -260,9 +266,17 @@ impl<B:Backend> Store<B> {
             self.fail_commit();
             return Err(e.into());
         }
+        // redb may have committed to the original inode while the configured
+        // path was replaced. Do not publish cache or ACK that result. This
+        // is a service-level uncertain outcome, not a backend commit error.
+        if let Err(e)=self.guard_storage_identity(){
+            self.fail_commit();
+            bail!("commit succeeded but storage identity unavailable; verify original database before restart: {e}");
+        }
         Ok(())
     }
-    /// Sticky until reopen; safe to observe during shutdown without a disk read.
+    /// Sticky until reopen; includes a durable commit whose configured
+    /// pathname could not be confirmed. Safe to observe without disk I/O.
     pub fn commit_outcome_uncertain(&self)->bool{self.uncertain.load(Ordering::Acquire)}
     /// Fatal runtime state is distinct from an ordinary precommit error.
     /// Neither latch is reset in the live store.
@@ -910,6 +924,63 @@ fn page_cache_telemetry_contract<B:Backend>(store:&Store<B>)->Result<()>{
     Ok(())
 }
 #[cfg(all(test,unix))]
+fn commit_identity_boundary_contract<B:Backend>(store:Store<B>,path:&std::path::Path,reopen:impl FnOnce()->Result<Store<B>>)->Result<()>{
+    store.mset(&[b"k".as_slice(),b"old".as_slice()])?;
+    let original=path.with_extension("commit-original");
+    let before=store.db.verify()?;
+    let attempts=store.metrics.commit_attempts.load(Ordering::Relaxed);
+    let errors=store.metrics.commit_errors.load(Ordering::Relaxed);
+    let samples=store.metrics.disk_sample_errors.load(Ordering::Relaxed);
+    let entry=Entry{value:Bytes::from_static(b"new"),expires_ms:None};
+    {
+        let _shard=store.lock_shard(store.shard(b"k"))?;
+        let _writer=store.lock_writer()?;
+        let tx=store.db.begin()?;
+        assert_eq!(tx.stage_entry(store.quota,b"k",&entry)?,Stage::Applied);
+        std::fs::rename(path,&original)?;
+        std::fs::write(path,b"replacement")?;
+        assert!(store.commit_measured_with(tx,|_|panic!("detached transaction must not commit")).is_err());
+    }
+    assert!(!store.commit_outcome_uncertain());
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),attempts);
+    assert_eq!(store.db.verify()?,before);
+    assert_eq!(store.db.read(b"k")?.unwrap().value.as_ref(),b"old");
+    assert_eq!(std::fs::read(path)?,b"replacement");
+    std::fs::remove_file(path)?;std::fs::rename(&original,path)?;
+    {
+        let _shard=store.lock_shard(store.shard(b"k"))?;
+        let _writer=store.lock_writer()?;
+        let tx=store.db.begin()?;
+        assert_eq!(tx.stage_entry(store.quota,b"k",&entry)?,Stage::Applied);
+        let result=store.commit_measured_with(tx,|tx|{
+            tx.commit()?;
+            // Deterministic external replacement after actual durable
+            // commit, before cache publication or client acknowledgement.
+            std::fs::rename(path,&original)?;
+            std::fs::write(path,b"replacement")?;
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("commit succeeded but storage identity unavailable"));
+    }
+    assert!(store.commit_outcome_uncertain());
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),attempts+1);
+    assert_eq!(store.metrics.commit_errors.load(Ordering::Relaxed),errors);
+    assert_eq!(store.metrics.disk_sample_errors.load(Ordering::Relaxed),samples+2);
+    assert_eq!(store.db.read(b"k")?.unwrap().value.as_ref(),b"new");
+    assert_eq!(store.db.verify()?,before);
+    assert!(store.inspect(b"k",|_,_|Ok(())).is_err());
+    assert_eq!(store.readiness(),Some("storage_commit_uncertain"));
+    assert_eq!(std::fs::read(path)?,b"replacement");
+    std::fs::remove_file(path)?;std::fs::rename(&original,path)?;
+    assert!(store.mset(&[b"k".as_slice(),b"wrong".as_slice()]).is_err());
+    drop(store);
+    let reopened=reopen()?;
+    assert_eq!(reopened.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"new");
+    assert_eq!(reopened.db.verify()?,before);
+    reopened.mset(&[b"k".as_slice(),b"recovered".as_slice()])?;
+    Ok(())
+}
+#[cfg(all(test,unix))]
 fn unguarded_growth_identity_contract<B:Backend>(store:&Store<B>,path:&std::path::Path)->Result<()>{
     store.mset(&[b"k".as_slice(),b"old".as_slice(),b"delete".as_slice(),b"old".as_slice()])?;
     store.apply(b"expired",|_,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"old"),expires_ms:Some(1)},())))?;
@@ -1351,6 +1422,13 @@ mod v2_integration_tests{
     }
     #[cfg(unix)]
     #[test]
+    fn v2_commit_identity_boundary()->Result<()>{
+        let(_root,path)=create("commit-identity-boundary")?;
+        let open=||Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
+        commit_identity_boundary_contract(open()?,&path,open)
+    }
+    #[cfg(unix)]
+    #[test]
     fn v2_unguarded_growth_checks_database_identity()->Result<()>{
         let(_root,path)=create("unguarded-growth-identity")?;
         let store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
@@ -1632,6 +1710,14 @@ mod v2_integration_tests{
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn v1_commit_identity_boundary()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-commit-identity-{}-{}.redb",std::process::id(),now_ms()));
+        let open=||Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
+        let result=(||->Result<()>{commit_identity_boundary_contract(open()?,&path,open)})();
+        let _=std::fs::remove_file(&path);let _=std::fs::remove_file(path.with_extension("commit-original"));result
+    }
     #[cfg(unix)]
     #[test]
     fn v1_unguarded_growth_checks_database_identity()->Result<()>{
