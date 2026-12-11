@@ -107,6 +107,21 @@ impl<B:Backend> Store<B> {
         self.storage_metadata()?;
         Ok(sample)
     }
+    // Growth admission must check the opened database's pathname even
+    // when optional capacity guards are disabled. Otherwise a successful SET
+    // could target a renamed/unlinked inode that will not reopen at this path.
+    // Existing physical/reserve guards already check identity; avoid an
+    // extra stat in those configurations. This is not an adversarial race
+    // prevention mechanism: the database directory must remain trusted.
+    fn guard_unguarded_growth(&self)->Result<()>{
+        if self.physical_high_water==0 && self.disk_reserve_bytes==0{
+            if let Err(e)=self.storage_metadata(){
+                self.metrics.disk_sample_errors.fetch_add(1,Ordering::Relaxed);
+                bail!("database identity unavailable: {e}");
+            }
+        }
+        Ok(())
+    }
     fn guard_physical_growth(&self)->Result<()>{
         if self.physical_high_water==0{return Ok(());}
         let size=match self.storage_metadata(){
@@ -400,6 +415,7 @@ impl<B:Backend> Store<B> {
         self.ensure_healthy()?;
         // Soft pre-write file-length guard, not a filesystem-enforced quota.
         // Deletions/expiration remain available for recovery.
+        if changes.values().any(Option::is_some){self.guard_unguarded_growth()?;}
         if self.physical_high_water>0 && changes.values().any(Option::is_some){
             self.guard_physical_growth()?;
         }
@@ -501,6 +517,7 @@ impl<B:Backend> Store<B> {
         self.ensure_healthy()?;
         // Preserve the same physical admission policy as a full replacement.
         // Logical size never increases, so no quota eviction is necessary.
+        self.guard_unguarded_growth()?;
         self.guard_physical_growth()?;
         self.guard_disk_growth(expected.logical_bytes)?;
         let tx=self.db.begin_expiry(key,expected,expiry)?;
@@ -596,6 +613,7 @@ impl<B:Backend> Store<B> {
         let _guards=self.lock_keys(requests.iter().map(|(k,_)|k.as_slice()))?;
         let _writer=self.lock_writer()?;
         self.ensure_healthy()?;
+        self.guard_unguarded_growth()?;
         if self.disk_reserve_bytes>0 {
             let incoming=requests.iter().try_fold(0u64,|sum,(k,v)|sum.checked_add((k.len()+v.len()+8) as u64).ok_or_else(||anyhow!("incoming size overflow")))?;
             self.guard_disk_growth(incoming)?;
@@ -795,6 +813,39 @@ fn page_cache_telemetry_contract<B:Backend>(store:&Store<B>)->Result<()>{
     assert_eq!(store.db.verify()?.entries,16);
     Ok(())
 }
+#[cfg(all(test,unix))]
+fn unguarded_growth_identity_contract<B:Backend>(store:&Store<B>,path:&std::path::Path)->Result<()>{
+    store.mset(&[b"k".as_slice(),b"old".as_slice(),b"delete".as_slice(),b"old".as_slice()])?;
+    let original=path.with_extension("original");
+    let commits=store.metrics.commit_attempts.load(Ordering::Relaxed);
+    let errors=store.metrics.disk_sample_errors.load(Ordering::Relaxed);
+    std::fs::rename(path,&original)?;
+    // Test both a missing pathname and a replacement with another inode.
+    for replacement in [false,true]{
+        if replacement{std::fs::write(path,b"unrelated")?;}
+        assert!(store.mset(&[b"k".as_slice(),b"wrong".as_slice()]).is_err());
+        assert!(store.group_set(&[(b"k".to_vec(),Bytes::from_static(b"wrong"))]).is_err());
+        assert!(store.apply_meta(b"k",|_,now|Ok(Change::SetExpiry(Some(now+60000),()))).is_err());
+        assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits);
+        assert_eq!(store.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
+        assert_eq!(store.db.verify()?.entries,2);
+        assert_eq!(store.db.verify()?.ttl_entries,0);
+    }
+    assert_eq!(store.metrics.disk_sample_errors.load(Ordering::Relaxed),errors+6);
+    assert!(!store.uncertain.load(Ordering::Acquire));
+    // Preserve the established recovery policy for reads and deletes on
+    // the original handle; no writes to the unrelated replacement file.
+    assert_eq!(store.count_keys(&[b"delete"],true)?,1);
+    assert_eq!(std::fs::read(path)?,b"unrelated");
+    std::fs::remove_file(path)?;
+    std::fs::rename(original,path)?;
+    store.mset(&[b"k".as_slice(),b"restored".as_slice()])?;
+    assert_eq!(store.group_set(&[(b"g".to_vec(),Bytes::from_static(b"group"))])?,vec![true]);
+    store.apply_meta(b"k",|_,now|Ok(Change::SetExpiry(Some(now+60000),())))?;
+    assert_eq!(store.db.verify()?.entries,2);
+    assert_eq!(store.db.verify()?.ttl_entries,1);
+    Ok(())
+}
 #[cfg(test)]
 fn duplicate_mset_copy_contract<B:Backend>(store:&Store<B>)->Result<()>{
     use std::cell::Cell;
@@ -949,6 +1000,20 @@ mod v2_integration_tests{
         let(_root,path)=create("page-cache-telemetry")?;
         let store=Store::open_v2(path.to_str().unwrap(),1024*1024,0,16*1024*1024,0,false)?;
         page_cache_telemetry_contract(&store)
+    }
+    #[cfg(unix)]
+    #[test]
+    fn v2_unguarded_growth_checks_database_identity()->Result<()>{
+        let(_root,path)=create("unguarded-growth-identity")?;
+        let store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
+        unguarded_growth_identity_contract(&store,&path)?;
+        drop(store);
+        let reopened=Store::open_v2(path.to_str().unwrap(),8*1024*1024,0,16*1024*1024,0,false)?;
+        assert_eq!(reopened.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"restored");
+        assert_eq!(reopened.inspect(b"g",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"group");
+        assert!(reopened.inspect(b"delete",|e,_|Ok(e.is_none()))?);
+        assert_eq!(reopened.db.verify()?.ttl_entries,1);
+        Ok(())
     }
     #[test]
     fn v2_disk_read_fast_path_preserves_snapshot_budget_and_metrics()->Result<()>{
@@ -1219,6 +1284,25 @@ mod v2_integration_tests{
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn v1_unguarded_growth_checks_database_identity()->Result<()>{
+        let root=std::env::temp_dir().join(format!("rustcache-unguarded-growth-{}-{}",std::process::id(),now_ms()));
+        std::fs::create_dir(&root)?;
+        let result=(||->Result<()>{
+            let path=root.join("db.redb");
+            let store=Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
+            unguarded_growth_identity_contract(&store,&path)?;
+            drop(store);
+            let reopened=Store::open(path.to_str().unwrap(),8*1024*1024,0,16*1024*1024,0,false)?;
+            assert_eq!(reopened.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"restored");
+            assert_eq!(reopened.inspect(b"g",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"group");
+            assert!(reopened.inspect(b"delete",|e,_|Ok(e.is_none()))?);
+            assert_eq!(reopened.db.verify()?.ttl_entries,1);
+            Ok(())
+        })();
+        let _=std::fs::remove_dir_all(root);result
+    }
     #[cfg(unix)]
     #[test]
     fn capacity_guard_rejects_replaced_database_path()->Result<()>{
