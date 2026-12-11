@@ -15,6 +15,11 @@ SOAK='physical-v2-experimental-soak'
 # Only the reviewed producer/consumer implementation is accepted here.
 EXPERIMENT_SHA='d498fa54ae75cb18ae1dd152cbd1865caf769adb'
 EXPERIMENT_RUN=48685831645
+PRODUCER_ARTIFACT_ID=16475115005
+PHYSICAL_IMAGE='sha256:0f86ff3ee5363b1dac15b74f6a555a390cd797eaaa9bba4da350aeeeeef2b627'
+PHYSICAL_ARCHIVE_SHA256='730e6b11644d1e98580a5835d7960e0af03fba2756756e3d76737a07c8328175'
+PHYSICAL_GZIP_SHA256='d37d3708d03118bc12e2e32648a62807ec4575df6adf7a468cfc6abb20a84ccc'
+PHYSICAL_SCAN_SHA256='8ed293aededdfe4cd71b9a2e1564d39050089c6787e9367a96889a7dffa34714'
 MIB=1024*1024
 
 def cmd(args,*,cwd=None,timeout=120):
@@ -63,6 +68,7 @@ def download(root,source_sha,run_id):
     check_jobs(job_data['jobs'])
     artifacts=json.loads(cmd(['gh','api',prefix+'/artifacts?per_page=100']))
     index=artifact_index(artifacts)
+    require(index[PRODUCER]['id']==PRODUCER_ARTIFACT_ID,'producer artifact is not the reviewed artifact')
     for name,folder in ((PRODUCER,'producer'),(SOAK,'soak')):
         dest=root/folder;dest.mkdir(mode=0o700)
         cmd(['gh','run','download',str(run_id),'--repo',REPO,'--name',name,'--dir',str(dest)],timeout=600)
@@ -96,16 +102,35 @@ def validate_dataset(value,image_id,tolerance):
     require(value['image_id']==image_id and value['image_revision']==SHA,'full-scale image identity mismatch')
     return validate_report(value,SHA,tolerance*MIB,'v2')
 
+def reviewed_physical(producer,paired):
+    require(producer['image_id']==PHYSICAL_IMAGE,'unreviewed physical image')
+    require(producer['archive_sha256']==PHYSICAL_ARCHIVE_SHA256,'unreviewed archive')
+    require(producer['retained_archive']['sha256']==PHYSICAL_GZIP_SHA256,'unreviewed compressed archive')
+    require(paired['derived']['scan_sha256']==PHYSICAL_SCAN_SHA256,'unreviewed derived scan')
+
+def collect_evidence(output,source_sha,run_id,report):
+    report['artifact_ids']=download(output,source_sha,run_id)
+    p=output/'producer'/'prune-experiment'
+    producer,archive,paired,tag=qualify(p,source_sha,run_id)
+    reviewed_physical(producer,paired)
+    soak_hash,raw_hash=verify_soak(output/'soak',producer,p/'prune-experiment.json',paired,source_sha,run_id)
+    report.update(image_id=producer['image_id'],archive_sha256=producer['archive_sha256'],
+                  retained_archive_sha256=producer['retained_archive']['sha256'],
+                  derived_scan_sha256=paired['derived']['scan_sha256'],
+                  security_status=paired['derived']['status'],
+                  producer_report_sha256=hashfile(p/'prune-experiment.json'),
+                  soak_report_sha256=soak_hash,raw_soak_sha256=raw_hash,
+                  evidence_verification='PASS')
+    return producer,archive,tag
+
 def run(a):
     require(a.source_sha==EXPERIMENT_SHA and a.run_id==EXPERIMENT_RUN,'unreviewed experiment identity')
-    require(a.dedicated_disposable_host,'explicit dedicated disposable host confirmation required')
+    require(a.verify_only or a.dedicated_disposable_host,'explicit dedicated disposable host confirmation required')
     require(0<=a.peak_tolerance_mib<=4,'invalid peak tolerance')
-    require(sys.platform=='linux','Linux host required')
+    require(not a.verify_only or a.peak_tolerance_mib==0,'peak tolerance does not apply to evidence-only mode')
+    require(a.verify_only or sys.platform=='linux','Linux host required')
     candidate=a.candidate.resolve(strict=True)
     require(cmd(['git','rev-parse','HEAD'],cwd=candidate)==SHA and not cmd(['git','status','--porcelain','--untracked-files=all'],cwd=candidate),'frozen checkout not clean')
-    require(not os.environ.get('DOCKER_HOST') and not os.environ.get('DOCKER_CONTEXT'),'explicit remote Docker configuration not supported')
-    context=json.loads(cmd(['docker','context','inspect']))[0]
-    require(context['Endpoints']['docker']['Host']=='unix:///var/run/docker.sock','local Docker socket required')
     sys.path[:0]=[str(candidate/'tests'),str(candidate/'tests/acceptance')]
     from full_scale import DATASET,MEMORY,CLIENTS,PAGE,HOT,FLOOR
     output=a.output.resolve()
@@ -113,9 +138,19 @@ def run(a):
     output.mkdir(mode=0o700)
     report={'candidate_sha':SHA,'experiment_source_sha':a.source_sha,'experiment_run_id':a.run_id,
             'status':'EXPERIMENT_ONLY','complete':False,'release_authorized':False,
+            'mode':'EVIDENCE_ONLY' if a.verify_only else 'FULL_SCALE',
+            'evidence_verification':'NOT_RUN','dataset_execution':'NOT_RUN',
             'scope':'full-scale dataset on exact retained physical image; native NVMe and manual security approval separate'}
     tag=None;loaded=False
     try:
+        if a.verify_only:
+            report['scope']='artifact provenance and evidence verification only; no hardware execution'
+            collect_evidence(output,a.source_sha,a.run_id,report)
+            report['complete']=True
+            return
+        require(not os.environ.get('DOCKER_HOST') and not os.environ.get('DOCKER_CONTEXT'),'explicit remote Docker configuration not supported')
+        context=json.loads(cmd(['docker','context','inspect']))[0]
+        require(context['Endpoints']['docker']['Host']=='unix:///var/run/docker.sock','local Docker socket required')
         info=json.loads(cmd(['docker','info','--format','{{json .}}']))
         require(info['OSType']=='linux' and str(info['CgroupVersion'])=='2','Linux Docker cgroup v2 required')
         require(info['MemTotal']>=4*1024*MIB and info['NCPU']>=4,'insufficient dedicated host capacity')
@@ -123,17 +158,8 @@ def run(a):
         # Actual free space in the disposable volume is checked again by
         # the frozen dataset runner before it starts writing.
         report['required_volume_free_bytes']=FLOOR
-        report['artifact_ids']=download(output,a.source_sha,a.run_id)
-        p=output/'producer'/'prune-experiment'
-        producer,archive,paired,tag=qualify(p,a.source_sha,a.run_id)
-        soak_hash,raw_hash=verify_soak(output/'soak',producer,p/'prune-experiment.json',paired,a.source_sha,a.run_id)
+        producer,archive,tag=collect_evidence(output,a.source_sha,a.run_id,report)
         iid=producer['image_id']
-        report.update(image_id=iid,archive_sha256=producer['archive_sha256'],
-                      retained_archive_sha256=producer['retained_archive']['sha256'],
-                      derived_scan_sha256=paired['derived']['scan_sha256'],
-                      security_status=paired['derived']['status'],
-                      producer_report_sha256=hashfile(p/'prune-experiment.json'),
-                      soak_report_sha256=soak_hash,raw_soak_sha256=raw_hash)
         # Do not overwrite an existing tag on the dedicated host.
         existing=cmd(['docker','image','ls','--filter','reference='+tag,'--format','{{.ID}}'])
         require(not existing,'experiment tag already exists')
@@ -144,6 +170,7 @@ def run(a):
         raw=output/'physical-full-scale.raw.json'
         env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
         env['GITHUB_SHA']=SHA
+        report['dataset_execution']='RUNNING'
         with (output/'dataset.log').open('x') as log:
             subprocess.run([sys.executable,'-B',str(candidate/'tests/dataset_stress.py'),
                             '--image',iid,'--storage-format','v2','--require-image-revision',
@@ -153,15 +180,20 @@ def run(a):
                            cwd=candidate,env=env,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=14400)
         report['dataset_evidence']=validate_dataset(load(raw),iid,a.peak_tolerance_mib)
         report['dataset_sha256']=hashfile(raw)
+        report['dataset_execution']='PASS'
         report['complete']=True
     except Exception as exc:
+        if report['dataset_execution']=='RUNNING':report['dataset_execution']='FAIL'
+        if report['evidence_verification']!='PASS':report['evidence_verification']='FAIL'
         report['error']=str(exc);raise
     finally:
         error=None
         if loaded:
             try:subprocess.run(['docker','image','rm',tag],check=True,timeout=120)
             except Exception as exc:error=str(exc);report.update(complete=False,cleanup_error=error)
-        with (output/'physical-full-scale-experiment.json').open('x') as f:json.dump(report,f,indent=2,allow_nan=False)
+        if error and report['dataset_execution']=='PASS':report['dataset_execution']='FAIL'
+        name='physical-evidence-verification.json' if a.verify_only else 'physical-full-scale-experiment.json'
+        with (output/name).open('x') as f:json.dump(report,f,indent=2,allow_nan=False)
         if error:raise RuntimeError(error)
 
 class Tests(unittest.TestCase):
@@ -182,6 +214,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(artifact_index(data([p,q]))[SOAK]['id'],12)
         for rows in ([p],[p,q,p],[p,dict(q,id=11)],[p,dict(q,expired=True)],[p,dict(q,size_in_bytes=0)]):
             with self.assertRaises(ValueError):artifact_index(data(rows))
+    def test_physical_pin(self):
+        p={'image_id':PHYSICAL_IMAGE,'archive_sha256':PHYSICAL_ARCHIVE_SHA256,
+           'retained_archive':{'sha256':PHYSICAL_GZIP_SHA256}}
+        scan={'derived':{'scan_sha256':PHYSICAL_SCAN_SHA256}}
+        reviewed_physical(p,scan)
+        for bad in ({'image_id':IMAGE},{'archive_sha256':'0'*64},{'retained_archive':{'sha256':'0'*64}}):
+            with self.assertRaises(ValueError):reviewed_physical(dict(p,**bad),scan)
+        with self.assertRaises(ValueError):reviewed_physical(p,{'derived':{'scan_sha256':'0'*64}})
     def test_job_gate(self):
         def job(name,step):
             return {'name':name,'status':'completed','conclusion':'success',
@@ -198,7 +238,10 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--candidate',type=pathlib.Path);p.add_argument('--source-sha');p.add_argument('--run-id',type=int)
     p.add_argument('--output',type=pathlib.Path);p.add_argument('--peak-tolerance-mib',type=int,default=0)
-    p.add_argument('--dedicated-disposable-host',action='store_true');p.add_argument('--self-test',action='store_true')
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument('--dedicated-disposable-host',action='store_true')
+    mode.add_argument('--verify-only',action='store_true')
+    p.add_argument('--self-test',action='store_true')
     a=p.parse_args()
     if a.self_test:unittest.main(argv=[sys.argv[0]])
     else:

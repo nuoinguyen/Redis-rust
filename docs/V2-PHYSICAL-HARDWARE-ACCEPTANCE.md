@@ -28,3 +28,7 @@ Closure 52 adds this manual hardware path without modifying or restarting
 Closure 51's experiment workflow. No dedicated hardware run has been executed.
 
 Closure 53: fail closed on any unreviewed source/run, workflow rerun, duplicate/expired artifact, invalid size/ID, or artifact listing change across downloads. Retain exact artifact IDs in the final report. This narrows the trusted workflow boundary; it does not grant release authority or replace external security approval. No changes to the active experiment or frozen candidate.
+
+## Closure 54 — freeze the reviewed physical payload and separate preflight
+
+Pin producer artifact 16475115005, image `sha256:0f86ff3ee5363b1dac15b74f6a555a390cd797eaaa9bba4da350aeeeeef2b627`, uncompressed and compressed archive SHA-256, and derived scan SHA-256 to the reviewed producer payload. The separate `--verify-only` mode replaces `--dedicated-disposable-host` in the command above, requires a new output directory and a successful exact workflow, and does not access Docker. It writes `physical-evidence-verification.json` with evidence verification PASS and dataset execution NOT_RUN; never creates a full-scale acceptance report. Actual hardware mode must still verify the entire lineage. Regression tests reject a different image/archive/scan. This is a deliberately fixed experiment, not a generic release runner. Independent security review remains pending.
