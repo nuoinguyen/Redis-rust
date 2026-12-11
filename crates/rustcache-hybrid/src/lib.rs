@@ -829,11 +829,11 @@ impl<B:Backend> Store<B> {
         None
     }
     pub fn prometheus(&self) -> Result<String> {
-        let info=String::from_utf8(self.info()?)?;
+        let info=String::from_utf8(self.info_snapshot(false)?)?;
         let mut out=String::new();
         for (key,kind,suffix) in [
             ("storage_format_version","gauge",""),("storage_chunk_bytes","gauge",""),("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),("page_cache_configured_bytes","gauge",""),("page_cache_metrics_available","gauge",""),("page_cache_evictions","counter","_total"),
-            ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
+            ("storage_identity_valid","gauge",""),("storage_logical_sample_valid","gauge",""),("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
             ("active_connections","gauge",""),("connection_peak","gauge",""),("connection_limit","gauge",""),("connection_admission_rejections","counter","_total"),("worker_admission_rejections","counter","_total"),
             ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("auth_failures","counter","_total"),("auth_limit_disconnects","counter","_total"),("auth_timeout_disconnects","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
             ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_entry_limit_bytes","gauge",""),("l1_write_allocate","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
@@ -859,10 +859,24 @@ impl<B:Backend> Store<B> {
         Ok(out)
     }
     pub fn info(&self) -> Result<Vec<u8>> {
-        let used=self.db.logical_bytes()?;
-        let physical=self.storage_metadata()?.len();
+        self.info_snapshot(true)
+    }
+    // INFO preserves its strict storage snapshot contract. Monitoring must
+    // remain useful during identity/metadata failure: expose validity and
+    // omit unavailable measurements, never substitute a successful zero.
+    fn info_snapshot(&self,strict:bool) -> Result<Vec<u8>> {
+        let logical=self.db.logical_bytes();
+        let physical=self.storage_metadata().map(|m|m.len());
+        let (used,physical)=if strict{
+            (Some(logical?),Some(physical?))
+        }else{
+            (logical.ok(),physical.ok())
+        };
         let (entries,weight)=self.cache.as_ref().map(|c|(c.entry_count(),c.weighted_size())).unwrap_or((0,0));
-        let mut output=format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\nphysical_file_bytes:{physical}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed));
+        let mut output=format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\n",env!("CARGO_PKG_VERSION"));
+        if let Some(used)=used{output.push_str(&format!("logical_bytes:{used}\r\n"));}
+        if let Some(physical)=physical{output.push_str(&format!("physical_file_bytes:{physical}\r\n"));}
+        output.push_str(&format!("storage_identity_valid:{}\r\nstorage_logical_sample_valid:{}\r\nlogical_quota_bytes:{}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",physical.is_some() as u8,used.is_some() as u8,self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed)));
         output.push_str(&format!("storage_commit_uncertain:{}\r\n",self.uncertain.load(Ordering::Acquire) as u8));
         output.push_str(&format!("storage_shard_failed:{}\r\n",self.shard_failed.load(Ordering::Acquire) as u8));
         let sample=self.storage_space().ok();
@@ -1090,10 +1104,20 @@ fn readiness_contract<B:Backend>(store:&mut Store<B>,path:&std::path::Path)->Res
     let original=path.with_extension("readiness-original");
     std::fs::rename(path,&original)?;
     assert_eq!(store.readiness(),Some("storage_identity_unavailable"));
+    assert!(store.info().is_err());
+    let metrics=store.prometheus()?;
+    assert!(metrics.lines().any(|x|x=="rustcache_storage_identity_valid 0"));
+    assert!(metrics.lines().any(|x|x=="rustcache_storage_logical_sample_valid 1"));
+    assert!(!metrics.lines().any(|x|x.starts_with("rustcache_physical_file_bytes ")));
+    assert!(metrics.lines().any(|x|x.starts_with("rustcache_logical_bytes ")));
+    assert!(metrics.lines().any(|x|x=="rustcache_storage_commit_uncertain 0"));
     std::fs::write(path,b"unrelated")?;
     assert_eq!(store.readiness(),Some("storage_identity_unavailable"));
     std::fs::remove_file(path)?;std::fs::rename(&original,path)?;
     assert_eq!(store.readiness(),None);
+    let metrics=store.prometheus()?;
+    assert!(metrics.lines().any(|x|x=="rustcache_storage_identity_valid 1"));
+    assert!(metrics.lines().any(|x|x.starts_with("rustcache_physical_file_bytes ")));
     store.physical_high_water=1;
     assert_eq!(store.readiness(),Some("physical_high_water"));
     store.physical_high_water=0;
