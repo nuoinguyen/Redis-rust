@@ -27,6 +27,7 @@ jobs:
       - run: python3 -E -B tests/acceptance/test_runtime_local_comparison_review.py
       - run: python3 -E -B tests/acceptance/test_runtime_local_quality.py
       - run: python3 -E -B tests/acceptance/test_runtime_local_stability.py
+      - run: python3 -E -B tests/acceptance/test_runtime_local_session.py
   verified-evidence:
     needs: contract
     runs-on: ubuntu-24.04
@@ -48,6 +49,11 @@ jobs:
             --candidate "$GITHUB_WORKSPACE/frozen" \
             --source-sha d498fa54ae75cb18ae1dd152cbd1865caf769adb \
             --run-id 48685831645 --output "$RUNNER_TEMP/verified-physical" --verify-only
+      - name: Generate pending register from actual pinned physical scan
+        run: |
+          python3 -E -B tests/acceptance/runtime_local_security_register.py \
+            --scan "$RUNNER_TEMP/verified-physical/producer/prune-experiment/derived-rescan.json" \
+            --output "$RUNNER_TEMP/verified-physical/security-register.json"
       - name: Replay the same pinned evidence offline
         run: |
           python3 -E -B tests/acceptance/runtime_prune_full_scale.py \
@@ -72,6 +78,7 @@ jobs:
           name: physical-evidence-only-verification
           path: |
             ${{ runner.temp }}/verified-physical/physical-evidence-verification.json
+            ${{ runner.temp }}/verified-physical/security-register.json
             ${{ runner.temp }}/offline-physical/physical-evidence-verification.json
             ${{ runner.temp }}/retained-physical/physical-evidence-verification.json
           if-no-files-found: error

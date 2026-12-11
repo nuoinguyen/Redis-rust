@@ -109,3 +109,18 @@ python3 -E -B tests/acceptance/runtime_local_security_register.py \
   --output ../physical-security-register.json
 ```
 The exact pinned scan digest, image identity, 12 packages and 26 findings are checked. Each package/advisory is emitted as PENDING_REVIEW, not accepted or dismissed. This is not a fresh scan. Review applicability, package versions, fix state and mitigation separately with an authorized reviewer; no automatic closure of RC-R03.
+
+## Stage 8 — single-command local acceptance session
+
+Run from develop after preparing the clean frozen checkout. Output must be a new directory outside both checkouts. Confirm Docker is local and isolated, with no existing running/stopped containers, identify the actual backing host filesystem, and ensure GitHub read access.
+
+```sh
+python3 -E -B tests/acceptance/runtime_local_session.py \
+  --candidate ../rustcache-frozen \
+  --host-path /actual/docker/backing/filesystem \
+  --output ../local-session-new --confirm-isolated-docker
+```
+
+Default L0 and 65 seconds; after successful baseline, request L2 and 300 seconds with a new output. Optional Linux native comparison requires both `--native-data-root /new/empty/directory --confirm-isolated-local`. It requires existing Redis/Cargo and cached dependencies; no automatic installation. Optional trusted candidate build uses both --build-source and --build-sha. Optional --retained-evidence uses live pinned provenance. Dataset default peak tolerance zero; frozen stability remains fixed at 4 MiB.
+
+The coordinator runs stages sequentially, stops on resource block, failure or operator interrupt, checks requested profile/duration/build coverage, and replays available valid raw evidence. It retains stage logs, session.json, quality.json and the pending security register if the preceding stages succeed. No outer timeout bypasses the child runners' own limits. On abnormal interruption check the Docker/native resources manually; the coordinator is not a daemon or hard-kill recovery mechanism. Exit 0 means REVIEW_REQUIRED report generated for requested stages; exit 2 means BLOCKED_RESOURCE; exit 1 means failed/interrupted. All outputs explicitly deny local and release authorization. Actual local execution is still required. No security approval or CI inheritance. CI contract additionally generates the real pending advisory register from the already downloaded pinned scan, not a fresh audit.

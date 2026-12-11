@@ -13,3 +13,7 @@ Review ID RC-REV-20261211-001; this is implementation tracking, not independent 
 | RC-R07 | PENDING | Independent human review of exact SHA and recorded findings |
 
 No code-change speedup claimed. This record does not close any finding automatically. Current batch synthetic tests and CI results must be checked separately. Master and frozen candidates unchanged.
+
+### Batch 08 integration update
+
+Local dataset, stability and optional native workloads now have a sequential session CLI with stop-on-blocker, independent content replay and durable stage state. Security register generation is included; contract CI generates it from the real pinned scan. RC-R04 remains OPEN until execution on the actual machine and independent review. RC-R03 remains PENDING; the register is not a risk decision. No additional hardware or release authorization.
