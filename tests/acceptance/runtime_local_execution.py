@@ -8,6 +8,7 @@ from runtime_prune_full_scale import (SHA,PHYSICAL_IMAGE,EXPERIMENT_SHA,EXPERIME
     collect_evidence,dataset_python,docker_resources,resource_delta,
     validate_resource_cleanup,report_snapshot,require_assertions,cmd,require)
 from runtime_local_acceptance import GIB,MIB,PROFILES,profile,preflight,validate_raw,integer
+from runtime_local_guard import guarded_run
 
 def daemon_identity():
     require(not os.environ.get('DOCKER_HOST') and not os.environ.get('DOCKER_CONTEXT'),
@@ -188,20 +189,20 @@ def run(a):
             env['GITHUB_SHA']=SHA
             try:
                 with (folder/'dataset.log').open('x') as log:
-                    subprocess.run([*dataset_python(candidate/'tests/dataset_stress.py'),
+                    guard=guarded_run([*dataset_python(candidate/'tests/dataset_stress.py'),
                         '--image',PHYSICAL_IMAGE,'--storage-format','v2','--require-image-revision',
                         '--dataset-mib',str(p['dataset_mib']),'--memory-mib',str(p['memory_mib']),
                         '--clients',str(p['clients']),'--payload-pattern','shake256',
                         '--page-cache-mib',str(p['page_cache_mib']),'--hot-cache-mib',str(p['hot_cache_mib']),
                         '--max-peak-overshoot-mib',str(a.peak_tolerance_mib),'--output',str(raw)],
-                        cwd=candidate,env=env,stdout=log,stderr=subprocess.STDOUT,
-                        timeout=a.timeout_seconds,check=True)
+                        cwd=candidate,env=env,stdout=log,timeout=a.timeout_seconds,
+                        host_path=a.host_path,reserve_bytes=a.reserve_gib*GIB)
                 data,digest=report_snapshot(raw)
                 result=validate_raw(data,level,a.peak_tolerance_mib)
             finally:
                 require(daemon_identity()==identity,'daemon changed; manual inspection required')
                 after=check_inventory(baseline)
-            result.update(raw_sha256=digest,resource_cleanup='PASS',docker_resources_after=after,
+            result.update(raw_sha256=digest,resource_cleanup='PASS',docker_resources_after=after,host_space_guard=guard,
                 peak_bytes=max(data[k]['peak_bytes'] for k in ('initial','before_restart','restart_initial','after_restart')),
                 allocated_file_bytes=data['disk_after_restart']['allocated_file_bytes'],
                 logical_bytes=data['logical_bytes'])

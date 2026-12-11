@@ -8,6 +8,7 @@ from runtime_local_execution import daemon_identity,check_inventory,probe_volume
 from runtime_local_analysis import safe_read,same_value
 from v2_release_gate import mixed_detail
 from evidence import validate_mixed
+from runtime_local_guard import guarded_run
 
 DURATIONS=(65,300,1800)
 VOLUME_FLOOR=5*GIB
@@ -136,9 +137,10 @@ def run(a):
         env['GITHUB_SHA']=SHA
         save()
         with (output/'mixed.log').open('x') as log:
-            subprocess.run([*dataset_python(candidate/'tests/mixed_stress.py'),'--image',PHYSICAL_IMAGE,
+            w['host_space_guard']=guarded_run([*dataset_python(candidate/'tests/mixed_stress.py'),'--image',PHYSICAL_IMAGE,
                 '--storage-format','v2','--seconds',str(a.seconds),'--require-image-revision','--output',str(raw)],
-                cwd=candidate,env=env,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=a.seconds+600)
+                cwd=candidate,env=env,stdout=log,timeout=a.seconds+600,
+                host_path=a.host_path,reserve_bytes=20*GIB)
         data,digest=report_snapshot(raw)
         w.update(metrics=validate_raw(data,a.seconds),raw_sha256=digest)
         w['complete']=True

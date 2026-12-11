@@ -28,10 +28,11 @@ jobs:
       - run: python3 -E -B tests/acceptance/test_runtime_local_quality.py
       - run: python3 -E -B tests/acceptance/test_runtime_local_stability.py
       - run: python3 -E -B tests/acceptance/test_runtime_local_session.py
+      - run: python3 -E -B tests/acceptance/test_runtime_local_guard.py
   verified-evidence:
     needs: contract
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,6 +73,14 @@ jobs:
             --run-id 48685831645 --verify-only \
             --retained-evidence "$RUNNER_TEMP/verified-physical" \
             --output "$RUNNER_TEMP/retained-physical"
+      - name: Execute bounded local session smoke if runner has capacity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -E -B tests/acceptance/runtime_local_ci_smoke.py \
+            --candidate "$GITHUB_WORKSPACE/frozen" \
+            --retained "$RUNNER_TEMP/verified-physical" \
+            --output "$RUNNER_TEMP/local-ci-smoke"
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !cancelled() }}
         with:
@@ -81,4 +90,5 @@ jobs:
             ${{ runner.temp }}/verified-physical/security-register.json
             ${{ runner.temp }}/offline-physical/physical-evidence-verification.json
             ${{ runner.temp }}/retained-physical/physical-evidence-verification.json
+            ${{ runner.temp }}/local-ci-smoke/
           if-no-files-found: error
