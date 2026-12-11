@@ -52,3 +52,16 @@ The frozen dataset runner checks payload equality, recovery, accounting and conf
 ## Closure 58 — dedicated host resource isolation and cleanup evidence
 
 Require zero existing Docker containers (running or stopped) before loading the experiment image. Existing volumes are inventoried, not deleted. Record exact container IDs and volume names before/after the workload, including timeout and keyboard interruption paths where the Python parent can still execute its finally block. Fail the wrapper if the inventory changes or cannot be read; the independent reviewer also revalidates the reported delta. Do not automatically delete any container or volume of uncertain ownership. Inspect and clean remaining test resources manually on the dedicated host. Snapshot equality is not isolation from concurrent Docker users and cannot cover a hard-killed parent, host crash, or resources created and deleted between snapshots. New hardware reports must include cleanup evidence. No actual hardware test has been run; the active experiment and frozen candidate are unchanged.
+
+## Closure 59 — native NVMe acceptance with predeclared performance policy
+
+Reuse the frozen `nvme_matrix.py` and `v2_release_gate.hardware/policy` validators rather than duplicate the benchmark. On a dedicated Linux host (frozen runner requires at least 8 available CPUs, about 32 GiB RAM, direct PCIe NVMe ext4/xfs and sufficient free space), prepare an empty benchmark directory on the NVMe filesystem. The performance policy must be externally agreed before measurement: schema 1, frozen candidate SHA, policy_id, exactly 20 engine/profile/pipeline target rows, each with positive finite min_ops_per_sec, max_p99_ms and max_allocated_to_payload_ratio. Obtain its approved SHA-256 independently; no numeric targets are invented here.
+
+```sh
+python3 -E -B tests/acceptance/runtime_native_acceptance.py \
+  --candidate /path/to/frozen --data-root /mnt/nvme/empty-benchmark \
+  --output /path/to/new/native-evidence --policy /path/to/approved-policy.json \
+  --policy-sha256 APPROVED_SHA256 --dedicated-disposable-host
+```
+
+Report native benchmark validation and target compliance separately. Preserve raw matrix and policy hashes, native and Redis executable digests, storage identity and cleanup checks. No claim of exact audited container executable identity, hardware attestation, or release approval. Actual host execution remains NOT_RUN; no policy thresholds supplied or approved. Closure 58 cleanup contract tests passed. No changes to active image/soak.

@@ -14,3 +14,4 @@ jobs:
           persist-credentials: false
       - run: python3 -E -B tests/acceptance/runtime_prune_full_scale.py --self-test
       - run: python3 -E -B tests/acceptance/runtime_prune_result_review.py --self-test
+      - run: python3 -E -B tests/acceptance/runtime_native_acceptance.py --self-test
