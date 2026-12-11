@@ -37,6 +37,28 @@ def dataset_python(script):
 def cmd(args,*,cwd=None,timeout=120):
     return subprocess.check_output(args,text=True,cwd=cwd,timeout=timeout).strip()
 
+def docker_resources():
+    # Dedicated host only. Do not infer ownership of a container/volume
+    # created by another process, and never automatically remove it.
+    containers=cmd(['docker','ps','-aq','--no-trunc']).splitlines()
+    volumes=cmd(['docker','volume','ls','-q']).splitlines()
+    require(len(containers)==len(set(containers)) and
+            all(re.fullmatch('[0-9a-f]{64}',x) for x in containers),'invalid container inventory')
+    require(len(volumes)==len(set(volumes)) and
+            all(re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]*',x) for x in volumes),'invalid volume inventory')
+    return {'containers':sorted(containers),'volumes':sorted(volumes)}
+
+def resource_delta(before,after):
+    return {kind:{'added':sorted(set(after[kind])-set(before[kind])),
+                  'removed':sorted(set(before[kind])-set(after[kind]))}
+            for kind in ('containers','volumes')}
+
+def validate_resource_cleanup(before,after,delta):
+    require(before['containers']==[],'dedicated host initially had containers')
+    require(delta==resource_delta(before,after),'resource delta mismatch')
+    require(not any(values for row in delta.values() for values in row.values()),
+            'Docker resources changed; manual inspection required')
+
 def check_run(run,source_sha,run_id):
     require(type(run_id) is int and run_id>0 and run['id']==run_id,'run identity mismatch')
     require(source_sha==EXPERIMENT_SHA and run_id==EXPERIMENT_RUN,'unreviewed experiment identity')
@@ -156,7 +178,7 @@ def run(a):
             'mode':'EVIDENCE_ONLY' if a.verify_only else 'FULL_SCALE',
             'evidence_verification':'NOT_RUN','dataset_execution':'NOT_RUN',
             'scope':'full-scale dataset on exact retained physical image; native NVMe and manual security approval separate'}
-    tag=None;loaded=False
+    tag=None;loaded=False;baseline=None
     try:
         if a.verify_only:
             report['scope']='artifact provenance and evidence verification only; no hardware execution'
@@ -174,6 +196,9 @@ def run(a):
         # the frozen dataset runner before it starts writing.
         report['required_volume_free_bytes']=FLOOR
         producer,archive,tag=collect_evidence(output,a.source_sha,a.run_id,report)
+        baseline=docker_resources()
+        report['docker_resources_before']=baseline
+        require(not baseline['containers'],'dedicated Docker host must contain no containers (including stopped)')
         iid=producer['image_id']
         # Do not overwrite an existing tag on the dedicated host.
         existing=cmd(['docker','image','ls','--filter','reference='+tag,'--format','{{.ID}}'])
@@ -197,7 +222,7 @@ def run(a):
         report['dataset_sha256']=hashfile(raw)
         report['dataset_execution']='PASS'
         report['complete']=True
-    except Exception as exc:
+    except BaseException as exc:
         if report['dataset_execution']=='RUNNING':report['dataset_execution']='FAIL'
         if report['evidence_verification']!='PASS':report['evidence_verification']='FAIL'
         report['error']=str(exc);raise
@@ -206,6 +231,16 @@ def run(a):
         if loaded:
             try:subprocess.run(['docker','image','rm',tag],check=True,timeout=120)
             except Exception as exc:error=str(exc);report.update(complete=False,cleanup_error=error)
+        if baseline is not None:
+            try:
+                after=docker_resources()
+                delta=resource_delta(baseline,after)
+                report.update(docker_resources_after=after,docker_resource_delta=delta)
+                validate_resource_cleanup(baseline,after,delta)
+                report['resource_cleanup']='PASS'
+            except Exception as exc:
+                report.update(complete=False,resource_cleanup='FAIL',resource_cleanup_error=str(exc))
+                error=error or str(exc)
         if error and report['dataset_execution']=='PASS':report['dataset_execution']='FAIL'
         name='physical-evidence-verification.json' if a.verify_only else 'physical-full-scale-experiment.json'
         with (output/name).open('x') as f:json.dump(report,f,indent=2,allow_nan=False)
@@ -225,6 +260,20 @@ class Tests(unittest.TestCase):
                                    '--self-test'],capture_output=True,text=True,timeout=15)
             self.assertNotEqual(result.returncode,0)
             self.assertIn('Python assertions disabled',result.stderr)
+    def test_resource_cleanup(self):
+        before={'containers':[],'volumes':['existing']}
+        clean={'containers':[],'volumes':['existing']}
+        validate_resource_cleanup(before,clean,resource_delta(before,clean))
+        for after in ({'containers':['a'*64],'volumes':['existing']},
+                      {'containers':[],'volumes':['existing','leftover']},
+                      {'containers':[],'volumes':[]}):
+            with self.assertRaises(ValueError):
+                validate_resource_cleanup(before,after,resource_delta(before,after))
+        busy={'containers':['b'*64],'volumes':[]}
+        with self.assertRaises(ValueError):
+            validate_resource_cleanup(busy,busy,resource_delta(busy,busy))
+        with self.assertRaises(ValueError):
+            validate_resource_cleanup(before,clean,{'containers':{},'volumes':{}})
     def test_run_identity(self):
         sha=EXPERIMENT_SHA;rid=EXPERIMENT_RUN
         run={'id':rid,'head_sha':sha,'head_branch':BRANCH,'path':WORKFLOW,'head_repository':{'full_name':REPO},

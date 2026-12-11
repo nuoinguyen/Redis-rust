@@ -6,7 +6,7 @@ no dataset writes, no independent attestation of the hardware operator.
 """
 import argparse,json,pathlib,sys,tempfile,unittest
 from runtime_prune_full_scale import (SHA,EXPERIMENT_SHA,EXPERIMENT_RUN,PHYSICAL_IMAGE,
-    MIB,require,cmd,load,hashfile,collect_evidence,validate_dataset,require_assertions)
+    MIB,require,cmd,load,hashfile,collect_evidence,validate_dataset,require_assertions,validate_resource_cleanup)
 
 BINDINGS=('artifact_ids','image_id','archive_sha256','retained_archive_sha256',
           'derived_scan_sha256','security_status','producer_report_sha256',
@@ -21,7 +21,9 @@ def check_wrapper(wrapper,reference):
                      'mode':'FULL_SCALE','complete':True,'release_authorized':False,
                      'dataset_execution':'PASS'}.items():
         check_equal(wrapper[key],value,key)
-    require(not any(k in wrapper for k in ('error','cleanup_error','cleanup_errors')),'hardware execution reported errors')
+    require(not any(k in wrapper for k in ('error','cleanup_error','cleanup_errors','resource_cleanup_error')),'hardware execution reported errors')
+    check_equal(wrapper['resource_cleanup'],'PASS','resource cleanup')
+    validate_resource_cleanup(wrapper['docker_resources_before'],wrapper['docker_resources_after'],wrapper['docker_resource_delta'])
     for key in BINDINGS:check_equal(wrapper[key],reference[key],key)
     require(reference['image_id']==PHYSICAL_IMAGE and reference['evidence_verification']=='PASS','unqualified reference')
 
@@ -76,7 +78,10 @@ class Tests(unittest.TestCase):
             wrapper=dict(ref,candidate_sha=SHA,experiment_source_sha=EXPERIMENT_SHA,
                 experiment_run_id=EXPERIMENT_RUN,status='EXPERIMENT_ONLY',mode='FULL_SCALE',
                 complete=True,release_authorized=False,dataset_execution='PASS',
-                dataset_sha256=hashfile(p),dataset_evidence=result)
+                dataset_sha256=hashfile(p),dataset_evidence=result,resource_cleanup='PASS',
+                docker_resources_before={'containers':[],'volumes':['existing']},
+                docker_resources_after={'containers':[],'volumes':['existing']},
+                docker_resource_delta={'containers':{'added':[],'removed':[]},'volumes':{'added':[],'removed':[]}})
             w.write_text(json.dumps(wrapper))
             validator=lambda raw,iid,tol:result
             x=review_result(root,ref,0,validator)
@@ -85,7 +90,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(x['hardware_execution_attestation'],'NOT_VERIFIED')
             for change in ({'mode':'EVIDENCE_ONLY'},{'dataset_execution':'NOT_RUN'},
                            {'raw_soak_sha256':'wrong'},{'cleanup_errors':[]},
-                           {'dataset_evidence':{}},{'complete':False},{'release_authorized':True},
+                           {'dataset_evidence':{}},{'resource_cleanup':'FAIL'},{'docker_resources_after':{'containers':[],'volumes':['leftover']}},{'complete':False},{'release_authorized':True},
                            {'experiment_run_id':True}):
                 w.write_text(json.dumps(dict(wrapper,**change)))
                 with self.assertRaises(ValueError):review_result(root,ref,0,validator)
