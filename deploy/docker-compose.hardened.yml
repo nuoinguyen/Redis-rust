@@ -14,6 +14,7 @@ services:
     environment:
       RUSTCACHE_PASSWORD_FILE: /run/secrets/rustcache_password
       RUSTCACHE_AUTH_MAX_FAILURES: "5"
+      RUSTCACHE_METRICS_ADDR: "127.0.0.1:8081"
       RUSTCACHE_MODE: hybrid
       RUSTCACHE_HOT_CACHE_MB: "128"
       RUSTCACHE_PAGE_CACHE_MB: "64"
@@ -40,6 +41,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # Readiness is local to the container; no new host port or restart policy.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rustcache", "--healthcheck", "ready", "127.0.0.1:8081"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     stop_grace_period: 30s
 volumes:
   rustcache-data:

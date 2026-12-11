@@ -19,7 +19,18 @@ async fn shutdown_signal() {
 #[cfg(all(target_os="linux",feature="experimental-v2"))]
 mod runtime_probe;
 
+mod healthcheck;
+
 fn main() -> Result<()> {
+    // The probe must not load service configuration, open the database,
+    // read authentication secrets or start the normal server runtime.
+    let mut probe_args=env::args_os().skip(1);
+    if probe_args.next().as_deref()==Some(std::ffi::OsStr::new("--healthcheck")){
+        let kind=probe_args.next().context("healthcheck requires live or ready")?;
+        let addr=probe_args.next().context("healthcheck requires loopback address")?;
+        if probe_args.next().is_some(){bail!("healthcheck accepts exactly two arguments");}
+        return healthcheck::run(kind.to_str().context("invalid healthcheck kind")?,addr.to_str().context("invalid healthcheck address")?);
+    }
     #[cfg(all(target_os="linux",feature="experimental-v2"))]
     {
         let mut args=env::args_os().skip(1);
