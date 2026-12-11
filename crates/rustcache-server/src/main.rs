@@ -93,6 +93,18 @@ async fn app() -> Result<()> {
     bail!("V2 requires an experimental-v2 build")
 }
 
+// Poll a configured background task without consuming its handle on
+// cancellation of this select branch. Disabled services never wake it.
+async fn wait_worker(task:&mut Option<tokio::task::JoinHandle<()>>)->std::result::Result<(),tokio::task::JoinError>{
+    match task{Some(task)=>task.await,None=>std::future::pending().await}
+}
+fn unexpected_worker_exit(name:&str,result:std::result::Result<(),tokio::task::JoinError>)->anyhow::Error{
+    match result{
+        Ok(())=>anyhow::anyhow!("{name} worker exited unexpectedly; restart and verify service"),
+        Err(e)=>anyhow::anyhow!("{name} worker failed: {e}; restart and verify service"),
+    }
+}
+
 async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storage:Store<B>,format:&str)->Result<()>{
     let rustcache_config::Settings{addr,cache_entry_limit,cache_write_allocate,mode,disk_reserve_bytes,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures,..}=settings;
     storage.configure_disk_reserve(disk_reserve_bytes)?;
@@ -111,8 +123,8 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     let (stop,stop_rx)=watch::channel(false);
     let store=Arc::new(storage);
     let request_budget=Arc::new(rustcache_network::RequestBudget::new(store.clone(),active_slots));
-    let (group,group_task)=if group_us>0 {let (g,t)=Group::start(store.clone(),if group_adaptive{Collection::Adaptive}else{Collection::Fixed(Duration::from_micros(group_us))});(Some(g),Some(t))}else{(None,None)};
-    let pressure_task=if store.pressure.enabled(){
+    let (group,mut group_task)=if group_us>0 {let (g,t)=Group::start(store.clone(),if group_adaptive{Collection::Adaptive}else{Collection::Fixed(Duration::from_micros(group_us))});(Some(g),Some(t))}else{(None,None)};
+    let mut pressure_task=if store.pressure.enabled(){
         let store=store.clone();let mut stopping=stop_rx.clone();
         Some(tokio::spawn(async move{
             let mut tick=tokio::time::interval(Duration::from_millis(250));
@@ -144,10 +156,10 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
         }))
     }else{None};
     let work=Arc::new(Semaphore::new(max_work)); let slots=Arc::new(Semaphore::new(max_conn));
-    let metrics_task=if let Some(listener)=monitoring {
+    let mut metrics_task=if let Some(listener)=monitoring {
         Some(tokio::spawn(rustcache_metrics::serve(listener,{let store=store.clone(); Arc::new(move||store.prometheus())},{let store=store.clone();Arc::new(move||store.readiness())},work.clone())))
     } else {None};
-    let cleaner=rustcache_expiration::start_cleaner({let store=store.clone();move |limit|store.cleanup_expired(limit)},work.clone(),Duration::from_millis(cleanup_ms),cleanup_batch);
+    let mut cleaner=Some(rustcache_expiration::start_cleaner({let store=store.clone();move |limit|store.cleanup_expired(limit)},work.clone(),Duration::from_millis(cleanup_ms),cleanup_batch));
     let mut clients=tokio::task::JoinSet::new();
     eprintln!("rustcache listening on {addr} ({mode}, storage={format})");
     let shutdown = shutdown_signal();
@@ -156,6 +168,16 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
         tokio::select! {
             biased;
             _=&mut shutdown=>break Ok(()),
+            // A configured worker is part of the service contract. A
+            // completed handle is consumed exactly once; shutdown must not
+            // poll it again. Prioritize failures over accepting new clients.
+            r=wait_worker(&mut group_task)=>{group_task=None;break Err(unexpected_worker_exit("group commit",r));}
+            r=wait_worker(&mut pressure_task)=>{pressure_task=None;break Err(unexpected_worker_exit("memory pressure",r));}
+            r=wait_worker(&mut metrics_task)=>{metrics_task=None;break Err(unexpected_worker_exit("monitoring",r));}
+            r=wait_worker(&mut cleaner)=>{cleaner=None;break Err(unexpected_worker_exit("TTL cleanup",r));}
+            result=clients.join_next(), if !clients.is_empty()=>{
+                if let Some(Err(e))=result{eprintln!("client task failed: {e}");}
+            }
             result=listener.accept()=>{
                 let (socket,_)=match result{Ok(v)=>v,Err(e)=>break Err(e.into())};
                 if let Ok(slot)=slots.clone().try_acquire_owned(){
@@ -164,7 +186,6 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
                     clients.spawn(async move {let _slot=slot; if let Err(e)=rustcache_network::connection_with_shutdown(socket,store,work,password,frame_timeout,response_timeout,group,budget,auth_max_failures,stopping).await {eprintln!("connection closed: {e}");}});
                 }
             }
-            _=clients.join_next(), if !clients.is_empty()=>{},
         }
     };
     drop(listener);
@@ -172,8 +193,7 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     // admitted commands may finish, but buffered new frames are discarded.
     stop.send_replace(true);
     if let Some(task)=metrics_task {task.abort(); let _=task.await;}
-    cleaner.abort();
-    let _ = cleaner.await;
+    if let Some(task)=cleaner {task.abort();let _=task.await;}
     if timeout(Duration::from_secs(5),async {while clients.join_next().await.is_some() {}}).await.is_err() {clients.abort_all(); while clients.join_next().await.is_some() {}}
     // Closing the last sender drains admitted writes before exiting.
     drop(group);
@@ -185,7 +205,39 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     // Pressure sampling has no shared work permit: stop cooperatively and
     // join after its current blocking sample/invalidation has finished.
     let pressure_result=if let Some(task)=pressure_task {task.await.map_err(anyhow::Error::from)}else{Ok(())};
+    // Preserve the original service failure even if draining also fails.
+    accept_result?;
     group_result?;
-    pressure_result?;
-    accept_result
+    pressure_result
+}
+
+#[cfg(test)]
+mod lifecycle_tests{
+    use super::*;
+    #[tokio::test]
+    async fn configured_worker_exit_is_failure_and_disabled_worker_stays_pending()->Result<()>{
+        let mut disabled=None;
+        assert!(timeout(Duration::from_millis(20),wait_worker(&mut disabled)).await.is_err());
+        let mut normal=Some(tokio::spawn(async{}));
+        let result=wait_worker(&mut normal).await;
+        assert!(result.is_ok());
+        normal=None;
+        assert!(unexpected_worker_exit("group commit",result).to_string().contains("group commit worker exited unexpectedly"));
+        assert!(timeout(Duration::from_millis(20),wait_worker(&mut normal)).await.is_err());
+        let mut failed=Some(tokio::spawn(async{panic!("injected worker panic")}));
+        let result=wait_worker(&mut failed).await;
+        assert!(result.as_ref().err().is_some_and(|e|e.is_panic()));
+        assert!(unexpected_worker_exit("TTL cleanup",result).to_string().contains("TTL cleanup worker failed"));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn cancelled_supervisor_poll_does_not_cancel_worker()->Result<()>{
+        let (tx,rx)=tokio::sync::oneshot::channel();
+        let mut task=Some(tokio::spawn(async{let _=rx.await;}));
+        assert!(timeout(Duration::from_millis(20),wait_worker(&mut task)).await.is_err());
+        assert!(!task.as_ref().unwrap().is_finished());
+        tx.send(()).map_err(|_|anyhow::anyhow!("worker lost"))?;
+        wait_worker(&mut task).await?;
+        Ok(())
+    }
 }

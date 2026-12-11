@@ -115,7 +115,13 @@ async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Reques
                 }
             }
             Ok(Err(e))=>{let msg=format!("ERR group commit failed: {e}");for r in replies {let _=r.send(Reply::Error(msg.clone()));}}
-            _=>{for r in replies {let _=r.send(Reply::Error("ERR group commit outcome unavailable; verify before retry".into()));}}
+            _=>{
+                // A panic/cancel or incompatible result count is a worker
+                // failure, not a normal write rejection. Notify this batch
+                // and stop; dropping the receiver closes queued responses.
+                for r in replies {let _=r.send(Reply::Error("ERR group commit outcome unavailable; verify before retry".into()));}
+                break;
+            }
         }
     }
 }
