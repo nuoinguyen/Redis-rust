@@ -26,6 +26,8 @@ def check_wrapper(wrapper,reference):
     validate_resource_cleanup(wrapper['docker_resources_before'],wrapper['docker_resources_after'],wrapper['docker_resource_delta'])
     for key in BINDINGS:check_equal(wrapper[key],reference[key],key)
     require(reference['image_id']==PHYSICAL_IMAGE and reference['evidence_verification']=='PASS','unqualified reference')
+    for item in (wrapper,reference):
+        require(item['provenance_verification'] in ('LIVE_GITHUB_PASS','LIVE_GITHUB_PINNED_RETAINED_PASS'),'live provenance required')
 
 def review_result(root,reference,tolerance,validator=validate_dataset):
     require_assertions()
@@ -43,7 +45,7 @@ def review_result(root,reference,tolerance,validator=validate_dataset):
             'image_id':PHYSICAL_IMAGE,'hardware_wrapper_sha256':hashfile(wrapper_path),
             'dataset_sha256':raw_hash,'dataset_evidence':dataset,'approved_peak_tolerance_mib':tolerance,
             'verified_ci_bindings':{key:reference[key] for key in BINDINGS},
-            'evidence_verification':'PASS','hardware_execution_attestation':'NOT_VERIFIED',
+            'evidence_verification':'PASS','review_provenance_verification':reference['provenance_verification'],'hardware_execution_attestation':'NOT_VERIFIED',
             'security_approval':'PENDING','nvme_acceptance':'NOT_RUN',
             'release_authorized':False,'complete':True,
             'scope':'independent content validation; hardware origin and reviewer authorization are external'}
@@ -57,10 +59,16 @@ def run(a):
     root=a.result.resolve(strict=True);output=a.output.resolve()
     require(not output.is_relative_to(root) and not output.is_relative_to(candidate),'review output must be separate')
     require(0<=a.peak_tolerance_mib<=4,'invalid approved tolerance')
-    # Do not trust CI artifacts copied by the hardware submitter.
+    retained=None
+    if a.retained_evidence is not None:
+        require(not a.retained_evidence.is_symlink(),'symlink retained evidence root')
+        retained=a.retained_evidence.resolve(strict=True)
+        require(not retained.is_relative_to(root) and not root.is_relative_to(retained),'reviewer evidence must be separate from hardware submission')
+        require(not output.is_relative_to(retained),'review output must be separate from retained evidence')
+    # Retained bytes must pass pinned hashes and live workflow checks.
     with tempfile.TemporaryDirectory(prefix='physical-result-review-') as tmp:
         reference={}
-        collect_evidence(pathlib.Path(tmp),EXPERIMENT_SHA,EXPERIMENT_RUN,reference)
+        collect_evidence(pathlib.Path(tmp),EXPERIMENT_SHA,EXPERIMENT_RUN,reference,retained=retained)
         result=review_result(root,reference,a.peak_tolerance_mib)
     with output.open('x') as f:json.dump(result,f,sort_keys=True,indent=2,allow_nan=False)
     print('Evidence content PASS; hardware origin and security approval remain external.')
@@ -68,7 +76,7 @@ def run(a):
 class Tests(unittest.TestCase):
     def test_review(self):
         ref={k:'value-'+k for k in BINDINGS}
-        ref.update(image_id=PHYSICAL_IMAGE,evidence_verification='PASS',artifact_ids={'producer':1,'soak':2})
+        ref.update(image_id=PHYSICAL_IMAGE,evidence_verification='PASS',artifact_ids={'producer':1,'soak':2},provenance_verification='LIVE_GITHUB_PASS')
         raw={'peak_overshoot_tolerance_bytes':0}
         result={'records':20480}
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,7 +96,7 @@ class Tests(unittest.TestCase):
             self.assertTrue(x['complete'])
             self.assertFalse(x['release_authorized'])
             self.assertEqual(x['hardware_execution_attestation'],'NOT_VERIFIED')
-            for change in ({'mode':'EVIDENCE_ONLY'},{'dataset_execution':'NOT_RUN'},
+            for change in ({'mode':'EVIDENCE_ONLY'},{'dataset_execution':'NOT_RUN'},{'provenance_verification':'NOT_CHECKED_OFFLINE'},
                            {'raw_soak_sha256':'wrong'},{'cleanup_errors':[]},
                            {'dataset_evidence':{}},{'resource_cleanup':'FAIL'},{'docker_resources_after':{'containers':[],'volumes':['leftover']}},{'complete':False},{'release_authorized':True},
                            {'experiment_run_id':True}):
@@ -103,6 +111,7 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--candidate',type=pathlib.Path)
     p.add_argument('--result',type=pathlib.Path)
+    p.add_argument('--retained-evidence',type=pathlib.Path)
     p.add_argument('--output',type=pathlib.Path)
     p.add_argument('--peak-tolerance-mib',type=int,default=0)
     p.add_argument('--self-test',action='store_true')

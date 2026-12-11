@@ -45,6 +45,16 @@ jobs:
             --run-id 48685831645 --verify-only \
             --offline-evidence "$RUNNER_TEMP/verified-physical" \
             --output "$RUNNER_TEMP/offline-physical"
+      - name: Verify retained bundle with live provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -E -B tests/acceptance/runtime_prune_full_scale.py \
+            --candidate "$GITHUB_WORKSPACE/frozen" \
+            --source-sha d498fa54ae75cb18ae1dd152cbd1865caf769adb \
+            --run-id 48685831645 --verify-only \
+            --retained-evidence "$RUNNER_TEMP/verified-physical" \
+            --output "$RUNNER_TEMP/retained-physical"
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !cancelled() }}
         with:
@@ -52,4 +62,5 @@ jobs:
           path: |
             ${{ runner.temp }}/verified-physical/physical-evidence-verification.json
             ${{ runner.temp }}/offline-physical/physical-evidence-verification.json
+            ${{ runner.temp }}/retained-physical/physical-evidence-verification.json
           if-no-files-found: error

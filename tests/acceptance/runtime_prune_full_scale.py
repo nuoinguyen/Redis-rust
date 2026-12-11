@@ -3,7 +3,7 @@
 Download both artifacts from a successful, exact experiment workflow run.
 No production endpoint, no image rebuild, no release authorization.
 """
-import argparse,hashlib,json,os,pathlib,re,subprocess,sys,tempfile,unittest
+import argparse,hashlib,json,os,pathlib,re,shutil,subprocess,sys,tempfile,unittest
 from live_library_observation import SHA,IMAGE,require
 from runtime_prune_soak import qualify,hashfile,load
 
@@ -84,35 +84,37 @@ def check_jobs(jobs):
             found=[s for s in job['steps'] if s['name']==step]
             require(len(found)==1 and found[0]['status']=='completed' and found[0]['conclusion']=='success','unsuccessful step: '+step)
 
-def artifact_index(data):
+def artifact_index(data,*,allow_expired=False):
     require(data['total_count']==len(data['artifacts']),'incomplete artifact listing')
     ids={}
     for name in (PRODUCER,SOAK):
         matched=[x for x in data['artifacts'] if x['name']==name]
         require(len(matched)==1,'missing or duplicate artifact: '+name)
         x=matched[0]
-        require(x['expired'] is False and type(x['id']) is int and x['id']>0 and
+        require(type(x['expired']) is bool and (allow_expired or not x['expired']) and type(x['id']) is int and x['id']>0 and
                 type(x['size_in_bytes']) is int and x['size_in_bytes']>0,'invalid artifact: '+name)
-        ids[name]={'id':x['id'],'size_in_bytes':x['size_in_bytes']}
+        ids[name]={'id':x['id'],'size_in_bytes':x['size_in_bytes'],'expired':x['expired']}
     require(len({v['id'] for v in ids.values()})==len(ids),'duplicate artifact identity')
     return ids
 
-def download(root,source_sha,run_id):
+def live_index(source_sha,run_id,*,allow_expired=False):
     prefix=f'repos/{REPO}/actions/runs/{run_id}'
     run=json.loads(cmd(['gh','api',prefix]));check_run(run,source_sha,run_id)
     job_data=json.loads(cmd(['gh','api',prefix+'/jobs?per_page=100']))
     require(job_data['total_count']==len(job_data['jobs']),'incomplete job listing')
     check_jobs(job_data['jobs'])
     artifacts=json.loads(cmd(['gh','api',prefix+'/artifacts?per_page=100']))
-    index=artifact_index(artifacts)
+    index=artifact_index(artifacts,allow_expired=allow_expired)
     require(index[PRODUCER]['id']==PRODUCER_ARTIFACT_ID and index[SOAK]['id']==SOAK_ARTIFACT_ID,'unreviewed producer or soak artifact')
+    return index
+
+def download(root,source_sha,run_id):
+    index=live_index(source_sha,run_id)
     for name,folder in ((PRODUCER,'producer'),(SOAK,'soak')):
         dest=root/folder;dest.mkdir(mode=0o700)
         cmd(['gh','run','download',str(run_id),'--repo',REPO,'--name',name,'--dir',str(dest)],timeout=600)
     # Reject run or artifact replacement across name-based downloads.
-    check_run(json.loads(cmd(['gh','api',prefix])),source_sha,run_id)
-    current=json.loads(cmd(['gh','api',prefix+'/artifacts?per_page=100']))
-    require(artifact_index(current)==index,'artifact identity changed during download')
+    require(live_index(source_sha,run_id)==index,'artifact identity changed during download')
     return {name:record['id'] for name,record in index.items()}
 
 def reviewed_soak_hashes(wrapper,raw):
@@ -184,10 +186,36 @@ def verify_evidence_files(root,source_sha,run_id,report):
                   evidence_verification='PASS')
     return producer,archive,tag
 
-def collect_evidence(output,source_sha,run_id,report):
-    report['artifact_ids']=download(output,source_sha,run_id)
+def stage_retained(source,destination):
+    check_evidence_paths(source)
+    # Copy only the ten expected files into the private output tree.
+    # All copied bytes, rather than the original mutable paths, are verified.
+    for name in EVIDENCE_FILES:
+        src=source/name;dst=destination/name
+        dst.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        limit=64*1024*1024 if src.suffix=='.gz' else 16*1024*1024
+        with src.open('rb') as f,dst.open('xb') as out:
+            size=0
+            while block:=f.read(1024*1024):
+                size+=len(block)
+                require(size<=limit,'retained file exceeds limit')
+                out.write(block)
+        require(size>0,'empty retained file')
+    check_evidence_paths(destination)
+
+def collect_evidence(output,source_sha,run_id,report,*,retained=None):
+    if retained is None:
+        report['artifact_ids']=download(output,source_sha,run_id)
+        result=verify_evidence_files(output,source_sha,run_id,report)
+        report['provenance_verification']='LIVE_GITHUB_PASS'
+        return result
+    index=live_index(source_sha,run_id,allow_expired=True)
+    stage_retained(retained,output)
     result=verify_evidence_files(output,source_sha,run_id,report)
-    report['provenance_verification']='LIVE_GITHUB_PASS'
+    require(live_index(source_sha,run_id,allow_expired=True)==index,'artifact identity changed during retained verification')
+    report['artifact_ids']={name:record['id'] for name,record in index.items()}
+    report['artifact_expired']={name:record['expired'] for name,record in index.items()}
+    report['provenance_verification']='LIVE_GITHUB_PINNED_RETAINED_PASS'
     return result
 
 def run(a):
@@ -195,6 +223,7 @@ def run(a):
     require(a.source_sha==EXPERIMENT_SHA and a.run_id==EXPERIMENT_RUN,'unreviewed experiment identity')
     require(a.verify_only or a.dedicated_disposable_host,'explicit dedicated disposable host confirmation required')
     require(a.offline_evidence is None or a.verify_only,'offline evidence is verification-only, not hardware authorization')
+    require(not (a.offline_evidence is not None and a.retained_evidence is not None),'choose only one evidence source')
     require(0<=a.peak_tolerance_mib<=4,'invalid peak tolerance')
     require(not a.verify_only or a.peak_tolerance_mib==0,'peak tolerance does not apply to evidence-only mode')
     require(a.verify_only or sys.platform=='linux','Linux host required')
@@ -204,11 +233,14 @@ def run(a):
     from full_scale import DATASET,MEMORY,CLIENTS,PAGE,HOT,FLOOR
     output=a.output.resolve()
     require(not output.is_relative_to(candidate),'evidence must be outside frozen checkout')
-    offline=None
-    if a.offline_evidence is not None:
-        require(not a.offline_evidence.is_symlink(),'symlink evidence root')
-        offline=a.offline_evidence.resolve(strict=True)
-        require(not output.is_relative_to(offline) and not offline.is_relative_to(output),'offline input and output must be separate')
+    offline=None;retained=None
+    for source,kind in ((a.offline_evidence,'offline'),(a.retained_evidence,'retained')):
+        if source is None:continue
+        require(not source.is_symlink(),'symlink evidence root')
+        resolved=source.resolve(strict=True)
+        require(not output.is_relative_to(resolved) and not resolved.is_relative_to(output),'evidence input and output must be separate')
+        if kind=='offline':offline=resolved
+        else:retained=resolved
     output.mkdir(mode=0o700)
     report={'candidate_sha':SHA,'experiment_source_sha':a.source_sha,'experiment_run_id':a.run_id,
             'status':'EXPERIMENT_ONLY','complete':False,'release_authorized':False,
@@ -226,7 +258,7 @@ def run(a):
                 report['provenance_verification']='NOT_CHECKED_OFFLINE'
                 verify_evidence_files(offline,a.source_sha,a.run_id,report)
             else:
-                collect_evidence(output,a.source_sha,a.run_id,report)
+                collect_evidence(output,a.source_sha,a.run_id,report,retained=retained)
             report['complete']=True
             return
         require(not os.environ.get('DOCKER_HOST') and not os.environ.get('DOCKER_CONTEXT'),'explicit remote Docker configuration not supported')
@@ -239,7 +271,7 @@ def run(a):
         # Actual free space in the disposable volume is checked again by
         # the frozen dataset runner before it starts writing.
         report['required_volume_free_bytes']=FLOOR
-        producer,archive,tag=collect_evidence(output,a.source_sha,a.run_id,report)
+        producer,archive,tag=collect_evidence(output,a.source_sha,a.run_id,report,retained=retained)
         baseline=docker_resources()
         report['docker_resources_before']=baseline
         require(not baseline['containers'],'dedicated Docker host must contain no containers (including stopped)')
@@ -335,6 +367,22 @@ class Tests(unittest.TestCase):
         self.assertEqual(artifact_index(data([p,q]))[SOAK]['id'],12)
         for rows in ([p],[p,q,p],[p,dict(q,id=11)],[p,dict(q,expired=True)],[p,dict(q,size_in_bytes=0)]):
             with self.assertRaises(ValueError):artifact_index(data(rows))
+    def test_retained_expired_index(self):
+        p={'name':PRODUCER,'id':PRODUCER_ARTIFACT_ID,'size_in_bytes':100,'expired':True}
+        q={'name':SOAK,'id':SOAK_ARTIFACT_ID,'size_in_bytes':100,'expired':False}
+        rows={'total_count':2,'artifacts':[p,q]}
+        with self.assertRaises(ValueError):artifact_index(rows)
+        self.assertTrue(artifact_index(rows,allow_expired=True)[PRODUCER]['expired'])
+        with self.assertRaises(ValueError):artifact_index({'total_count':1,'artifacts':[p]},allow_expired=True)
+    def test_stage_retained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);src=root/'input';dst=root/'output'
+            for name in EVIDENCE_FILES:
+                p=src/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(name.encode())
+            dst.mkdir()
+            stage_retained(src,dst)
+            for name in EVIDENCE_FILES:self.assertEqual((src/name).read_bytes(),(dst/name).read_bytes())
+            with self.assertRaises(FileExistsError):stage_retained(src,dst)
     def test_offline_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp)
@@ -380,6 +428,7 @@ if __name__=='__main__':
     mode.add_argument('--dedicated-disposable-host',action='store_true')
     mode.add_argument('--verify-only',action='store_true')
     p.add_argument('--offline-evidence',type=pathlib.Path,help='read-only extracted evidence directory; verify-only mode')
+    p.add_argument('--retained-evidence',type=pathlib.Path,help='pinned local bundle with mandatory live workflow and artifact metadata validation')
     p.add_argument('--self-test',action='store_true')
     a=p.parse_args()
     if a.self_test:unittest.main(argv=[sys.argv[0]])
