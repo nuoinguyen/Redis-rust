@@ -40,7 +40,7 @@ jobs:
           mkdir -m 0700 "$dest"
           # Copy only the two expected regular files. Do not grant broad
           # access to the privileged output directory or recursively chown.
-          for name in mixed.json runtime-observation.json; do
+          for name in mixed.json runtime-observation.json advisory-review.json; do
             if sudo test -e "$src/$name"; then
               sudo test -f "$src/$name"
               sudo test ! -L "$src/$name"

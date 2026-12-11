@@ -134,6 +134,7 @@ def run(args):
     image_audit.command(['docker','load','-i',str(archive)],timeout=300)
     image=json.loads(image_audit.command(['docker','image','inspect',IMAGE]))[0]
     require(image['Id']==IMAGE and image['RootFS']['Layers']==summary['archive_identity']['diff_ids'] and image['Config']['Labels']['org.opencontainers.image.revision']==SHA,'loaded image mismatch')
+    from runtime_advisory_review import review
     samples=[];original=runner.accounting
     def observed(cid,native=False):
         result=original(cid,native=native)
@@ -155,7 +156,15 @@ def run(args):
         samples[:]=bind_phases(samples,data)
         report.update(complete=True,operations=data['operations'],verified_records=data['verified_records'],
                       mixed_sha256=hashlib.sha256(raw.read_bytes()).hexdigest(),
-                      observed_paths=sorted({r['path'] for s in samples for r in s['executable_mappings']}))
+                      observed_paths=sorted({r['path'] for s in samples for r in s['executable_mappings']}),samples=samples)
+        try:
+            correlation=review((args.audit/'scan.json').read_bytes(),summary,expected,report,raw.read_bytes())
+            payload=(json.dumps(correlation,sort_keys=True,indent=2,allow_nan=False)+'\n').encode()
+            with (args.output/'advisory-review.json').open('xb') as out:out.write(payload)
+            report['advisory_review_sha256']=hashlib.sha256(payload).hexdigest()
+        except Exception:
+            report['complete']=False
+            raise
     except Exception as exc:
         report['error']=str(exc)
         raise
@@ -175,6 +184,31 @@ class Tests(unittest.TestCase):
                     samples[:3]+[row(1,2),samples[-1]]):
             with self.assertRaises(ValueError):bind_phases(bad,data)
         with self.assertRaises(ValueError):bind_phases(samples,{'periodic_memory':[{}]})
+    def test_advisory_review(self):
+        from runtime_advisory_review import review
+        pkg={'ID':'foo@1','Name':'foo','InstalledFiles':['/usr/lib/foo.so']}
+        vul={'PkgID':'foo@1','PkgName':'foo','InstalledVersion':'1','VulnerabilityID':'CVE-test','Severity':'LOW'}
+        raw={'Metadata':{'ImageID':IMAGE},'Results':[{'Class':'os-pkgs','Packages':[pkg],'Vulnerabilities':[vul]}]}
+        scan=json.dumps(raw).encode()
+        summary={'candidate_sha':SHA,'image_id':IMAGE,'image_archive_sha256':'b'*64,'scan_sha256':hashlib.sha256(scan).hexdigest(),
+                 'findings':1,'os_packages':1,'status':'REVIEW_REQUIRED'}
+        elf={'usr/local/bin/rustcache':'a'*64,'usr/lib/foo.so':'c'*64}
+        data={'complete':True,'sha':SHA,'image_id':IMAGE,'image_revision':SHA,'operations':9,'verified_records':77,'periodic_memory':[{},{}]}
+        mixed=json.dumps(data).encode()
+        paths=['/usr/lib/foo.so','/usr/local/bin/rustcache']
+        obs={'complete':True,'release_authorized':False,'candidate_sha':SHA,'image_id':IMAGE,'archive_sha256':'b'*64,
+             'scan_sha256':summary['scan_sha256'],'mixed_sha256':hashlib.sha256(mixed).hexdigest(),'observation_source_sha':'d'*40,
+             'operations':9,'verified_records':77,'observed_paths':paths,
+             'samples':[{'phase':p,'executable_mappings':[{'path':x,'sha256':elf[x[1:]]} for x in paths]}
+                        for p in ['initial','workload-1','workload-2','before-kill','after-restart']]}
+        result=review(scan,summary,elf,obs,mixed)
+        self.assertEqual(result['counts'],{'PACKAGE_FILE_OBSERVED':1})
+        self.assertEqual(result['findings'][0]['review'],'PENDING')
+        self.assertFalse(result['release_authorized'])
+        with self.assertRaises(ValueError):review(scan,summary,elf,obs,mixed+b' ')
+        with self.assertRaises(ValueError):review(scan,summary,dict(elf,**{'usr/lib/foo.so':'e'*64}),obs,mixed)
+        obs['observed_paths']=['/usr/local/bin/rustcache']
+        with self.assertRaises(ValueError):review(scan,summary,elf,obs,mixed)
     def test_maps(self):
         row='1000-2000 r-xp 00000000 08:01 123 /usr/lib/libc.so.6'
         self.assertEqual(parse_maps(row)[0],[('/usr/lib/libc.so.6',8,1,123)])
