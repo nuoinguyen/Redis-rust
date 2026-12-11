@@ -1,0 +1,3 @@
+# Closure 44 — live library observation
+
+Independent experiment, based on frozen 35d710d4a53c34646289c64409b2dcb59369ce89. No changes to candidate, no new image build. Verify retained audit run 48580141055, image config and layers; sample executable mappings using the actual mixed workload runner at startup, periodically, pre-kill and post-restart. Require container/process identity, mapping device and inode, exact archive ELF hash. Runs with root on isolated GitHub runner solely for proc inspection. This is finite sampling, not exhaustive tracing or proof that any advisory is irrelevant. Release remains unauthorized. No production data or endpoint.

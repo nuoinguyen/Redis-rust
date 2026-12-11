@@ -1,0 +1,39 @@
+name: Frozen V2 live library observation
+on:
+  push:
+    branches: ['experiment/v2-live-library-observation']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 35d710d4a53c34646289c64409b2dcb59369ce89
+          path: frozen
+          persist-credentials: false
+      - name: Validate observer parser
+        run: python3 -B tests/acceptance/live_library_observation.py --self-test
+      - name: Download exact retained audited image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48580141055" > "$RUNNER_TEMP/audit-run.json"
+          python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["head_sha"]=="35d710d4a53c34646289c64409b2dcb59369ce89" and x["path"]==".github/workflows/v2-security.yml" and x["status"]=="completed" and x["head_repository"]["full_name"]==sys.argv[2]' "$RUNNER_TEMP/audit-run.json" "$GITHUB_REPOSITORY"
+          gh run download 48580141055 --repo "$GITHUB_REPOSITORY" --name v2-image-audit-evidence --dir "$RUNNER_TEMP/frozen-audit"
+      - name: Observe live mappings during frozen mixed workload and recovery
+        run: |
+          sudo env OBSERVER_SHA="$GITHUB_SHA" python3 -B tests/acceptance/live_library_observation.py --candidate "$GITHUB_WORKSPACE/frozen" --audit "$RUNNER_TEMP/frozen-audit" --output "$RUNNER_TEMP/live-observation"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frozen-v2-live-library-observation
+          path: ${{ runner.temp }}/live-observation/
+          if-no-files-found: error
