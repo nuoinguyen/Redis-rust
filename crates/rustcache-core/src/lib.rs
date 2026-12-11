@@ -119,7 +119,7 @@ async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Reques
                 for r in replies {let _=r.send(Reply::Error(msg.clone()));}
                 // No later queued write should run after an ambiguous commit.
                 // Ordinary staging errors do not latch uncertainty.
-                if store.commit_outcome_uncertain(){return Err("group commit outcome uncertain; restart and verify");}
+                if let Some(reason)=store.storage_failure_reason(){return Err(reason);}
             }
             _=>{
                 // A panic/cancel or incompatible result count is a worker

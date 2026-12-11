@@ -241,7 +241,7 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     accept_result?;
     group_result?;
     pressure_result?;
-    if store.commit_outcome_uncertain(){bail!("storage commit outcome uncertain at shutdown; verify database before restart");}
+    if let Some(reason)=store.storage_failure_reason(){bail!("{reason} at shutdown; verify database before restart");}
     Ok(())
 }
 

@@ -16,8 +16,19 @@ const TTL_CLEANUP_BYTES:u64=32*1024*1024;
 // shards in ascending order and hold them until the whole operation ends.
 enum ShardGuards<'a>{
     Empty,
-    One{_guard:MutexGuard<'a,()>},
-    Many{_guards:Vec<MutexGuard<'a,()>>},
+    One{_guard:ShardGuard<'a>},
+    Many{_guards:Vec<ShardGuard<'a>>},
+}
+// Publish the failure before releasing the poisoned mutex, even when a
+// callback panics before taking the writer gate. No cache work in Drop.
+struct ShardGuard<'a>{
+    _guard:MutexGuard<'a,()>,
+    failed:&'a AtomicBool,
+}
+impl Drop for ShardGuard<'_>{
+    fn drop(&mut self){
+        if std::thread::panicking(){self.failed.store(true,Ordering::Release);}
+    }
 }
 // Keep the failure latch armed until durable commit AND cache publication
 // have completed. The guard is dropped before the mutex unlocks.
@@ -57,6 +68,7 @@ pub struct Store<B:Backend=Disk> {
     pub frequency: Option<Frequency>,
     metrics: Metrics,
     uncertain: AtomicBool,
+    shard_failed:AtomicBool,
     // Unit-test-only, one-shot injection around the actual backend commit.
     #[cfg(test)]
     commit_fault:std::sync::atomic::AtomicU8,
@@ -90,7 +102,7 @@ impl<B:Backend> Store<B> {
             let meta=std::fs::metadata(path)?;
             (meta.dev(),meta.ino())
         };
-        Ok(Self { db, storage_format, storage_chunk_bytes, page_cache_bytes:page_cache, cache, cache_admission:RwLock::new(()), cache_capacity:hot_cache, cache_entry_limit:hot_cache, cache_write_allocate:true, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), #[cfg(unix)] file_identity, physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), #[cfg(test)] commit_fault:std::sync::atomic::AtomicU8::new(0), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
+        Ok(Self { db, storage_format, storage_chunk_bytes, page_cache_bytes:page_cache, cache, cache_admission:RwLock::new(()), cache_capacity:hot_cache, cache_entry_limit:hot_cache, cache_write_allocate:true, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), #[cfg(unix)] file_identity, physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), shard_failed:AtomicBool::new(false), #[cfg(test)] commit_fault:std::sync::atomic::AtomicU8::new(0), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
     }
     fn storage_metadata(&self)->Result<std::fs::Metadata>{
         let meta=std::fs::metadata(&self.path)?;
@@ -174,17 +186,25 @@ impl<B:Backend> Store<B> {
     fn record_access(&self,key:&[u8]) {
         if let Some(f)=&self.frequency {f.record(self.key_hash(key));}
     }
+    fn lock_shard(&self,id:usize)->Result<ShardGuard<'_>>{
+        let guard=self.locks[id].lock().map_err(|_|{
+            self.shard_failed.store(true,Ordering::Release);
+            anyhow!("shard lock poisoned; restart and verify database")
+        })?;
+        Ok(ShardGuard{_guard:guard,failed:&self.shard_failed})
+    }
     fn lock_mask(&self,ids:u64)->Result<ShardGuards<'_>>{
+        self.ensure_healthy()?;
         if ids==0{return Ok(ShardGuards::Empty);}
         if ids.is_power_of_two(){
             let id=ids.trailing_zeros() as usize;
-            return Ok(ShardGuards::One{_guard:self.locks[id].lock().map_err(|_|anyhow!("shard lock poisoned"))?});
+            return Ok(ShardGuards::One{_guard:self.lock_shard(id)?});
         }
         let mut guards=Vec::with_capacity(ids.count_ones() as usize);
         let mut remaining=ids;
         while remaining!=0{
             let id=remaining.trailing_zeros() as usize;
-            guards.push(self.locks[id].lock().map_err(|_|anyhow!("shard lock poisoned"))?);
+            guards.push(self.lock_shard(id)?);
             remaining&=remaining-1;
         }
         Ok(ShardGuards::Many{_guards:guards})
@@ -240,8 +260,15 @@ impl<B:Backend> Store<B> {
     }
     /// Sticky until reopen; safe to observe during shutdown without a disk read.
     pub fn commit_outcome_uncertain(&self)->bool{self.uncertain.load(Ordering::Acquire)}
+    /// Fatal runtime state is distinct from an ordinary precommit error.
+    /// Neither latch is reset in the live store.
+    pub fn storage_failure_reason(&self)->Option<&'static str>{
+        if self.commit_outcome_uncertain(){Some("storage_commit_uncertain")}
+        else if self.shard_failed.load(Ordering::Acquire){Some("storage_shard_failed")}
+        else{None}
+    }
     fn ensure_healthy(&self)->Result<()> {
-        if self.commit_outcome_uncertain() {bail!("storage commit outcome uncertain; restart and verify database");}
+        if let Some(reason)=self.storage_failure_reason(){bail!("{reason}; restart and verify database");}
         Ok(())
     }
     fn fail_commit(&self) {
@@ -293,7 +320,7 @@ impl<B:Backend> Store<B> {
         self.cache_write_allocate=enabled;
     }
     fn admit_cache(&self,key:&[u8],entry:&Entry)->bool {
-        !self.uncertain.load(Ordering::Acquire) && !self.pressure.under_pressure() && entry.live(now_ms()) &&
+        self.storage_failure_reason().is_none() && !self.pressure.under_pressure() && entry.live(now_ms()) &&
             (key.len().saturating_add(entry.value.len()).saturating_add(128) as u64)<=self.cache_entry_limit
     }
     fn promote(&self,key:&[u8],entry:&Arc<Entry>) {
@@ -463,7 +490,7 @@ impl<B:Backend> Store<B> {
     // shards, even when the eviction policy is enabled. Expired keys are logically
     // absent; physical removal is left to the background cleaner.
     pub fn inspect<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<T>) -> Result<T> {
-        let _guard=self.locks[self.shard(key)].lock().map_err(|_|anyhow!("shard lock poisoned"))?;
+        let _guard=self.lock_shard(self.shard(key))?;
         self.ensure_healthy()?;
         if let Some(entry)=self.cache.as_ref().and_then(|cache|cache.get(key)){
             self.metrics.hits.fetch_add(1,Ordering::Relaxed);
@@ -497,7 +524,7 @@ impl<B:Backend> Store<B> {
     }
     /// TYPE/TTL/PTTL should never allocate a cold value or promote it to L1.
     pub fn inspect_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<T>)->Result<T>{
-        let _guard=self.locks[self.shard(key)].lock().map_err(|_|anyhow!("shard lock poisoned"))?;
+        let _guard=self.lock_shard(self.shard(key))?;
         let meta=self.read_metadata(key)?;
         let now=now_ms();
         let live=meta.filter(|e|e.live(now));
@@ -764,7 +791,7 @@ impl<B:Backend> Store<B> {
     /// Cheap operational readiness, not a full integrity scan or promise
     /// that an arbitrary future write will fit. Never clear the uncertain latch.
     pub fn readiness(&self)->Option<&'static str>{
-        if self.uncertain.load(Ordering::Acquire){return Some("storage_commit_uncertain");}
+        if let Some(reason)=self.storage_failure_reason(){return Some(reason);}
         if self.pressure.under_pressure(){return Some("memory_pressure");}
         let physical=match self.storage_metadata(){Ok(m)=>m.len(),Err(_)=>return Some("storage_identity_unavailable")};
         if self.physical_high_water>0&&physical>=self.physical_high_water{return Some("physical_high_water");}
@@ -776,7 +803,7 @@ impl<B:Backend> Store<B> {
             }
         }
         if self.db.logical_bytes().is_err(){return Some("storage_metadata_unavailable");}
-        if self.uncertain.load(Ordering::Acquire){return Some("storage_commit_uncertain");}
+        if let Some(reason)=self.storage_failure_reason(){return Some(reason);}
         if self.pressure.under_pressure(){return Some("memory_pressure");}
         None
     }
@@ -792,7 +819,7 @@ impl<B:Backend> Store<B> {
             ("l1_hits","counter","_total"),("l1_misses","counter","_total"),("metadata_reads","counter","_total"),("metadata_disk_reads","counter","_total"),("metadata_mutations","counter","_total"),("expiry_only_commits","counter","_total"),("mget_disk_batches","counter","_total"),("mget_disk_keys","counter","_total"),
             ("expired_keys","counter","_total"),("quota_rejections","counter","_total"),
             ("evicted_keys","counter","_total"),("physical_rejections","counter","_total"),
-            ("storage_commit_uncertain","gauge",""),("memory_pressure_enabled","gauge",""),
+            ("storage_commit_uncertain","gauge",""),("storage_shard_failed","gauge",""),("memory_pressure_enabled","gauge",""),
             ("memory_pressure_valid","gauge",""),("memory_pressure_blocked","gauge",""),
             ("memory_sample_bytes","gauge",""),("memory_high_bytes","gauge",""),("memory_low_bytes","gauge",""),
             ("memory_pressure_rejections","counter","_total"),("memory_sample_errors","counter","_total"),
@@ -816,6 +843,7 @@ impl<B:Backend> Store<B> {
         let (entries,weight)=self.cache.as_ref().map(|c|(c.entry_count(),c.weighted_size())).unwrap_or((0,0));
         let mut output=format!("# Server\r\nrustcache_version:{}\r\n# Storage\r\nlogical_bytes:{used}\r\nlogical_quota_bytes:{}\r\nphysical_file_bytes:{physical}\r\nphysical_high_water_bytes:{}\r\n# Cache\r\nl1_entries:{entries}\r\nl1_weighted_bytes:{weight}\r\nl1_hits:{}\r\nl1_misses:{}\r\nexpired_keys:{}\r\nquota_rejections:{}\r\nevicted_keys:{}\r\nphysical_rejections:{}\r\n",env!("CARGO_PKG_VERSION"),self.quota,self.physical_high_water,self.metrics.hits.load(Ordering::Relaxed),self.metrics.misses.load(Ordering::Relaxed),self.metrics.expired.load(Ordering::Relaxed),self.metrics.rejected.load(Ordering::Relaxed),self.metrics.evicted.load(Ordering::Relaxed),self.metrics.physical_rejected.load(Ordering::Relaxed));
         output.push_str(&format!("storage_commit_uncertain:{}\r\n",self.uncertain.load(Ordering::Acquire) as u8));
+        output.push_str(&format!("storage_shard_failed:{}\r\n",self.shard_failed.load(Ordering::Acquire) as u8));
         let sample=self.storage_space().ok();
         output.push_str(&format!("disk_reserve_bytes:{}\r\ndisk_space_valid:{}\r\ndisk_available_bytes:{}\r\ndisk_total_bytes:{}\r\n",self.disk_reserve_bytes,sample.is_some() as u8,sample.map_or(0,|s|s.available_bytes),sample.map_or(0,|s|s.total_bytes)));
         output.push_str(&format!("storage_format_version:{}\r\nstorage_chunk_bytes:{}\r\npage_cache_configured_bytes:{}\r\n",self.storage_format,self.storage_chunk_bytes,self.page_cache_bytes));
@@ -1005,6 +1033,45 @@ fn readiness_contract<B:Backend>(store:&mut Store<B>,path:&std::path::Path)->Res
     store.fail_commit();
     assert_eq!(store.readiness(),Some("storage_commit_uncertain"));
     assert!(store.inspect(b"k",|_,_|Ok(())).is_err());
+    Ok(())
+}
+#[cfg(test)]
+fn shard_failure_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->Result<Store<B>>)->Result<()>{
+    let a=b"panic-key";
+    let other=(0u64..).map(|n|n.to_be_bytes()).find(|k|store.shard(k)!=store.shard(a)).unwrap();
+    store.mset(&[a.as_slice(),b"old".as_slice(),other.as_slice(),b"stable".as_slice()])?;
+    let before=store.db.verify()?;
+    let attempts=store.metrics.commit_attempts.load(Ordering::Relaxed);
+    // Panic under the shard lock, outside the writer gate. No transaction
+    // was started, so report a runtime failure, not ambiguous durability.
+    let panic=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let _:Result<()>=store.apply(a,|_,_|panic!("injected callback panic before commit"));
+    }));
+    assert!(panic.is_err());
+    assert!(store.locks[store.shard(a)].is_poisoned());
+    assert!(!store.commit_outcome_uncertain());
+    assert_eq!(store.storage_failure_reason(),Some("storage_shard_failed"));
+    assert_eq!(store.readiness(),Some("storage_shard_failed"));
+    assert!(store.inspect(&other,|_,_|Ok(())).is_err());
+    assert!(store.inspect_meta(&other,|_,_|Ok(())).is_err());
+    assert!(store.mget(&[other.as_slice()]).is_err());
+    assert!(store.mset(&[other.as_slice(),b"wrong".as_slice()]).is_err());
+    assert!(store.group_set(&[(other.to_vec(),Bytes::from_static(b"wrong"))]).is_err());
+    assert!(store.count_keys(&[other],true).is_err());
+    assert!(store.cleanup_expired(8).is_err());
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),attempts);
+    assert_eq!(store.db.verify()?,before);
+    let info=String::from_utf8(store.info()?)?;
+    assert!(info.lines().any(|x|x=="storage_shard_failed:1"));
+    assert!(info.lines().any(|x|x=="storage_commit_uncertain:0"));
+    assert!(store.prometheus()?.lines().any(|x|x=="rustcache_storage_shard_failed 1"));
+    drop(store);
+    let reopened=reopen()?;
+    assert_eq!(reopened.storage_failure_reason(),None);
+    assert_eq!(reopened.db.verify()?,before);
+    assert_eq!(reopened.inspect(a,|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
+    assert_eq!(reopened.inspect(&other,|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"stable");
+    reopened.mset(&[other.as_slice(),b"recovered".as_slice()])?;
     Ok(())
 }
 #[cfg(test)]
@@ -1221,6 +1288,12 @@ mod v2_integration_tests{
         let reopened=Store::open_v2(path.to_str().unwrap(),8*1024*1024,0,64*1024*1024,0,false)?;
         assert_eq!(reopened.readiness(),None);
         Ok(())
+    }
+    #[test]
+    fn v2_shard_panic_fails_closed_across_shards()->Result<()>{
+        let(_root,path)=create("shard-panic")?;
+        let open=||Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
+        shard_failure_contract(open()?,open)
     }
     #[test]
     fn v2_actual_commit_error_rolls_back_or_persists_and_fails_closed()->Result<()>{
@@ -1693,6 +1766,13 @@ mod integrity_tests {
             Ok(())
         })();
         let _=std::fs::remove_dir_all(root);result
+    }
+    #[test]
+    fn v1_shard_panic_fails_closed_across_shards()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-shard-panic-{}-{}.redb",std::process::id(),now_ms()));
+        let open=||Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
+        let result=(||->Result<()>{shard_failure_contract(open()?,open)})();
+        let _=std::fs::remove_file(path);result
     }
     #[test]
     fn v1_actual_commit_error_rolls_back_or_persists_and_fails_closed()->Result<()>{
