@@ -73,11 +73,11 @@ def boundaries(a,b,same):
 def wire_contract(a,b):
     # Check canonical types as well as values; normalized byte responses
     # alone cannot distinguish +OK from $2/OK or null from an empty bulk.
-    key=b'wire\\x00\\xff'
+    key=b'wire\x00\xff'
     commands=[
         (('PING',),('simple',b'PONG')),
         (('PING',b''),('bulk',b'')),
-        (('ECHO',b'\\x00\\r\\n\\xff'),('bulk',b'\\x00\\r\\n\\xff')),
+        (('ECHO',b'\x00\r\n\xff'),('bulk',b'\x00\r\n\xff')),
         (('GET','wire-missing'),('bulk',None)),
         (('SET',key,b''),('simple',b'OK')),
         (('GET',key),('bulk',b'')),
