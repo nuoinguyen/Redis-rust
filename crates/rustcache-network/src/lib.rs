@@ -7,6 +7,19 @@ use rustcache_core::Group;
 use std::{sync::Arc,time::Duration};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt,AsyncWrite},net::TcpStream,sync::{Semaphore,OwnedSemaphorePermit},time::{timeout,timeout_at,Instant}};
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const RECEIVE_CHUNK:usize=8192;
+const LARGE_RECEIVE_FRAME:usize=64*1024;
+// Called only at a completed-frame boundary, after the response and
+// transient arguments have dropped. A split BytesMut can have tiny visible
+// capacity while retaining a much larger shared backing allocation.
+fn compact_receive_tail(buffer:&mut BytesMut,consumed:usize){
+    if buffer.is_empty(){*buffer=BytesMut::new();}
+    else if consumed>=LARGE_RECEIVE_FRAME && buffer.len()<=RECEIVE_CHUNK{
+        // Copy only the unread tail, not the processed frame. The active
+        // lease remains held until the remaining pipeline is drained.
+        *buffer=BytesMut::from(buffer.as_ref());
+    }
+}
 /// Handle short vectored writes and fallback writers. At most 64 slices per call.
 async fn write_segments<W:AsyncWrite+Unpin>(writer:&mut W,segments:&[Bytes])->io::Result<()> {
     let mut index=0;let mut offset=0;
@@ -92,15 +105,16 @@ pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Sto
     let mut lease:Option<Arc<RequestLease<B>>>=None;
     let mut buffer = BytesMut::new();
     let mut decoder=Decoder::default();
-    let mut input = [0u8; 8192];
+    let mut input = [0u8; RECEIVE_CHUNK];
     let mut authorized = password.is_none();
     let mut auth_failures=0u32;
     let mut frame_started:Option<Instant>=None;
     let mut client_name: Option<Vec<u8>> = None;
     let mut client_info: [Option<Vec<u8>>; 2] = [None,None];
     loop {
-        let args = match decoder.decode_shared(&mut buffer) {
-            Ok(Some(a)) => {frame_started=None;a},
+        let before_decode=buffer.len();
+        let (args,consumed) = match decoder.decode_shared(&mut buffer) {
+            Ok(Some(a)) => {frame_started=None;(a,before_decode-buffer.len())},
             Ok(None) => {
                 if buffer.len() >= MAX_FRAME { bail!("frame limit exceeded"); }
                 let limit = (MAX_FRAME-buffer.len()).min(input.len());
@@ -183,20 +197,58 @@ pub async fn connection<B:Backend+'static>(mut socket: TcpStream, store: Arc<Sto
             }
         }
         if quit { return Ok(()); }
-        if buffer.is_empty() {
-            // split/freeze may leave a small tail of a large backing allocation.
-            // Drop both response slices and the receive tail before admission release.
-            // wire_segments consumes Reply; segments own the remaining payload.
-            drop(segments);
-            buffer=BytesMut::new();
-            lease=None;
-        }
+        // wire_segments consumes Reply; dropping it releases any shared
+        // frame slices before compacting the unread pipeline tail.
+        drop(segments);
+        compact_receive_tail(&mut buffer,consumed);
+        if buffer.is_empty(){lease=None;}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_frame_tail_compaction_preserves_decoder_and_payload(){
+        let payload=vec![42u8;4*1024*1024];
+        let mut buffer=BytesMut::from(format!("*2\r\n$4\r\nECHO\r\n${}\r\n",payload.len()).as_bytes());
+        buffer.extend_from_slice(&payload);
+        buffer.extend_from_slice(b"\r\n*2\r\n$4\r\nECHO\r\n$4\r\n\x00");
+        let mut decoder=Decoder::default();
+        let before=buffer.len();
+        let args=decoder.decode_shared(&mut buffer).unwrap().unwrap();
+        assert_eq!(args[1].as_ref(),payload.as_slice());
+        let consumed=before-buffer.len();
+        let tail=buffer.to_vec();
+        let old_tail=buffer.as_ptr();
+        // Keep an old owner deliberately alive: compaction must detach,
+        // not merely shrink the visible view of the same allocation.
+        compact_receive_tail(&mut buffer,consumed);
+        assert_ne!(buffer.as_ptr(),old_tail);
+        assert_eq!(buffer.as_ref(),tail.as_slice());
+        assert_eq!(args[1].as_ref(),payload.as_slice());
+        drop(args);
+        assert!(decoder.decode_shared(&mut buffer).unwrap().is_none());
+        buffer.extend_from_slice(b"\xff\r\n\r\n*1\r\n$4\r\nPING\r\n");
+        let echo=decoder.decode_shared(&mut buffer).unwrap().unwrap();
+        assert_eq!(echo[1].as_ref(),b"\x00\xff\r\n");
+        drop(echo);
+        let before=buffer.len();
+        let ping=decoder.decode_shared(&mut buffer).unwrap().unwrap();
+        assert_eq!(ping[0].as_ref(),b"PING");drop(ping);
+        compact_receive_tail(&mut buffer,before);
+        assert!(buffer.is_empty());assert_eq!(buffer.capacity(),0);
+    }
+    #[test]
+    fn compaction_skips_small_frames_and_large_tails(){
+        for (consumed,len) in [(LARGE_RECEIVE_FRAME-1,1),(LARGE_RECEIVE_FRAME,RECEIVE_CHUNK+1)]{
+            let mut buffer=BytesMut::from(vec![7u8;len].as_slice());
+            let ptr=buffer.as_ptr();
+            compact_receive_tail(&mut buffer,consumed);
+            assert_eq!(buffer.as_ptr(),ptr);
+            assert_eq!(buffer.len(),len);
+        }
+    }
     #[tokio::test]
     async fn detached_blocking_work_retains_request_slot()->Result<()>{
         use std::time::{SystemTime,UNIX_EPOCH};
