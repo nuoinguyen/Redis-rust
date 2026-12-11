@@ -601,9 +601,15 @@ impl<B:Backend> Store<B> {
     pub fn mset(&self, pairs:&[impl AsRef<[u8]>]) -> Result<()> {
         if pairs.is_empty() || pairs.len()%2!=0 {bail!("invalid key/value pairs");}
         let _guards=self.lock_for_mutation(pairs.chunks_exact(2).map(|p|p[0].as_ref()))?;
-        // Borrow parsed arguments until building the one transaction-owned map.
-        // Duplicate keys retain the last value.
-        let changes=pairs.chunks_exact(2).map(|p|(p[0].as_ref().to_vec(),Some(Entry{value:Bytes::copy_from_slice(p[1].as_ref()),expires_ms:None}))).collect();
+        // Walk backwards and allocate a detached payload only for the final
+        // occurrence of each key. Earlier duplicate values cannot become
+        // visible; do not copy them or retain their request buffer.
+        let mut changes=BTreeMap::new();
+        for p in pairs.chunks_exact(2).rev(){
+            changes.entry(p[0].as_ref().to_vec()).or_insert_with(||Some(Entry{
+                value:Bytes::copy_from_slice(p[1].as_ref()),expires_ms:None,
+            }));
+        }
         self.commit_changes(changes)
     }
     pub fn count_keys(&self, keys:&[impl AsRef<[u8]>], delete:bool) -> Result<i64> {
@@ -721,6 +727,42 @@ impl<B:Backend> Store<B> {
 }
 
 #[cfg(test)]
+fn duplicate_mset_copy_contract<B:Backend>(store:&Store<B>)->Result<()>{
+    use std::cell::Cell;
+    struct Arg<'a>{bytes:&'a [u8],reads:Cell<usize>}
+    impl AsRef<[u8]> for Arg<'_>{
+        fn as_ref(&self)->&[u8]{self.reads.set(self.reads.get()+1);self.bytes}
+    }
+    let large=vec![7u8;4*1024*1024];
+    let raw:[&[u8];8]=[b"dup",large.as_slice(),b"other",b"old",b"dup",b"final",b"other",b""];
+    let pairs=raw.map(|bytes|Arg{bytes,reads:Cell::new(0)});
+    store.apply_meta(b"dup",|_,now|Ok(Change::Put(Entry{
+        value:Bytes::from_static(b"before"),expires_ms:Some(now+60000)
+    },())))?;
+    store.mset(&pairs)?;
+    // Superseded payloads are never even accessed for copying.
+    assert_eq!(pairs[1].reads.get(),0);
+    assert_eq!(pairs[3].reads.get(),0);
+    assert_eq!(pairs[5].reads.get(),1);
+    assert_eq!(pairs[7].reads.get(),1);
+    let rows=store.mget(&[b"dup".as_slice(),b"other".as_slice(),b"dup".as_slice()])?;
+    assert_eq!(rows[0].as_ref().unwrap().as_ref(),b"final");
+    assert_eq!(rows[1].as_ref().unwrap().len(),0);
+    assert_eq!(rows[2],rows[0]);
+    assert!(store.db.read_meta(b"dup")?.unwrap().expires_ms.is_none());
+    let integrity=store.db.verify()?;
+    assert_eq!(integrity.entries,2);
+    assert_eq!(integrity.ttl_entries,0);
+    assert_eq!(integrity.logical_bytes,29);
+    // A final oversized value must still reject the whole MSET. Earlier
+    // duplicates do not change the quota decision or the committed payload.
+    let rejected=[b"other".as_slice(),b"new".as_slice(),b"dup".as_slice(),b"tiny".as_slice(),b"dup".as_slice(),large.as_slice()];
+    assert!(store.mset(&rejected).is_err());
+    assert_eq!(store.db.verify()?,integrity);
+    assert_eq!(store.mget(&[b"dup".as_slice(),b"other".as_slice()])?,vec![Some(Bytes::from_static(b"final")),Some(Bytes::new())]);
+    Ok(())
+}
+#[cfg(test)]
 fn disk_read_fast_path_contract<B:Backend>(store:&mut Store<B>)->Result<()>{
     assert!(store.cache.is_none());
     store.frequency=Some(Frequency::new());
@@ -776,6 +818,12 @@ mod v2_integration_tests{
         let path=root.0.join("data.redb");
         drop(ExperimentalDisk::create(&path,8*1024*1024,60*1024)?);
         Ok((root,path))
+    }
+    #[test]
+    fn v2_duplicate_mset_copies_only_final_payload()->Result<()>{
+        let(_root,path)=create("duplicate-mset-copy")?;
+        let store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,1024*1024,0,false)?;
+        duplicate_mset_copy_contract(&store)
     }
     #[test]
     fn v2_disk_read_fast_path_preserves_snapshot_budget_and_metrics()->Result<()>{
@@ -1116,6 +1164,15 @@ mod integrity_tests {
             assert_eq!(store.metrics.metadata_mutations.load(Ordering::Relaxed),5);
             assert_eq!(store.metrics.misses.load(Ordering::Relaxed),0);
             Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn v1_duplicate_mset_copies_only_final_payload()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-duplicate-mset-copy-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024*1024,1024*1024,0,false)?;
+            duplicate_mset_copy_contract(&store)
         })();
         let _=std::fs::remove_file(path);result
     }

@@ -186,3 +186,8 @@ The shared acceptance client preserves RESP type tags on demand while retaining 
 ### Final integration C — disk-only read fast path
 
 Disk-only GET borrows the owned Entry directly without allocating an Arc. Disk-only MGET bypasses cache partition/position buffers, uses one backend read snapshot, and moves owned Bytes into the response, retaining per-wire-occurrence payload budget and LFU accounting. Single-key MGET uses a stack key array. Both modes reject inconsistent backend result cardinality before publication. Shared V1/V2 regression covers binary keys, empty/missing/expired values, duplicate 4 MiB payloads, exact 8 MiB payload budget, over-budget rejection, metrics, integrity and the uncertain-commit latch. Run `cargo test --locked -p rustcache-hybrid --features experimental-v2 disk_read_fast_path` to exercise both formats. Source-level allocation reduction only; actual RSS/latency/throughput gains require an exact-candidate benchmark.
+
+
+### Final integration C — duplicate MSET payload ownership
+
+MSET builds its transaction-owned map in reverse request order and lazily copies only the final value of each key. Earlier duplicate payloads are not materialized; the final detached Bytes still preserve the existing last-wins, TTL clearing, net quota and atomic commit contracts. Shared V1/V2 regression instruments AsRef accesses to prove superseded payloads are not copied, checks empty values and TTL index cleanup, and verifies rollback of an over-quota final value. Run `cargo test --locked -p rustcache-hybrid --features experimental-v2 duplicate_mset_copies_only_final_payload`. The allocation reduction is specific to duplicate-key MSET; no measured RSS or throughput claim is made.
