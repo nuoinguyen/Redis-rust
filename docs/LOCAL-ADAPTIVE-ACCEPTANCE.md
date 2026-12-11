@@ -221,3 +221,8 @@ Once a completed frame of at least 64 KiB has been dispatched and its reply sent
 ### Final integration C — grouped SET single-entry staging and queue admission
 
 V1 single-entry staging reads the previous row once for quota, expiry and content equality, rather than traversing the generic multi-entry mutation twice. Each request still observes earlier stages in FIFO order, and quota rejection remains non-poisoning. Missing or conflicting expiry index rows poison the writer; rollback preserves all earlier staged state. Group submit reserves channel capacity before detaching payload, so full/closed queues avoid unnecessary copies and return byte permits. Regression covers sequential quota admission, identical updates above lowered quota, index corruption rollback and queue saturation/closure. No storage-format change or measured throughput/RSS claim.
+
+
+### Final integration C — inline shard guards and borrowed hybrid GET
+
+Single-shard operations hold the mutex guard inline instead of allocating a Vec; repeated keys on the same shard use the same fast path. Multi-shard and global eviction acquisitions retain ascending order and RAII release. Hybrid GET now borrows a disk-owned cold entry and only allocates an Arc for an L1 admission attempt. Hot hits and cache-fill policy, TTL, LFU and admission metrics retain their existing behavior. Shared V1/V2 regression covers duplicate shard requests, guard lifetimes, cache payload sharing, oversized reads, missing keys, metrics and the uncertain-commit latch. Run `cargo test --locked -p rustcache-hybrid --features experimental-v2 hybrid_borrowed_read_and_inline_shards`. This removes specific auxiliary allocations; it does not establish measured throughput or lower lock wait time.

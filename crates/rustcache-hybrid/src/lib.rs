@@ -10,6 +10,13 @@ use rustcache_metrics::Metrics;
 use std::{collections::{BTreeMap,BTreeSet,BinaryHeap,hash_map::RandomState},hash::{Hash,Hasher},sync::{Arc,Mutex,MutexGuard,RwLock,atomic::{AtomicBool,Ordering}},time::Instant};
 const SHARDS:usize=64;
 const MAX_RESPONSE:usize=8*1024*1024;
+// Keep a single shard guard inline. Multi-key requests still acquire unique
+// shards in ascending order and hold them until the whole operation ends.
+enum ShardGuards<'a>{
+    Empty,
+    One{_guard:MutexGuard<'a,()>},
+    Many{_guards:Vec<MutexGuard<'a,()>>},
+}
 // Keep the failure latch armed until durable commit AND cache publication
 // have completed. The guard is dropped before the mutex unlocks.
 struct WriterGuard<'a>{
@@ -143,27 +150,30 @@ impl<B:Backend> Store<B> {
     fn record_access(&self,key:&[u8]) {
         if let Some(f)=&self.frequency {f.record(self.key_hash(key));}
     }
-    fn lock_keys<'a>(&'a self, keys: impl IntoIterator<Item=&'a [u8]>) -> Result<Vec<MutexGuard<'a, ()>>> {
-        // 64 shards fit in one bitset: dedup and acquire in increasing order
-        // without a tree allocation per request.
-        let ids=keys.into_iter().fold(0u64,|mask,k|mask|(1u64<<self.shard(k)));
+    fn lock_mask(&self,ids:u64)->Result<ShardGuards<'_>>{
+        if ids==0{return Ok(ShardGuards::Empty);}
+        if ids.is_power_of_two(){
+            let id=ids.trailing_zeros() as usize;
+            return Ok(ShardGuards::One{_guard:self.locks[id].lock().map_err(|_|anyhow!("shard lock poisoned"))?});
+        }
         let mut guards=Vec::with_capacity(ids.count_ones() as usize);
         let mut remaining=ids;
-        while remaining!=0 {
+        while remaining!=0{
             let id=remaining.trailing_zeros() as usize;
             guards.push(self.locks[id].lock().map_err(|_|anyhow!("shard lock poisoned"))?);
             remaining&=remaining-1;
         }
-        Ok(guards)
+        Ok(ShardGuards::Many{_guards:guards})
     }
-    // Optional eviction can affect unrelated keys. Use ordered global shard
-    // acquisition in that mode to keep victim invalidation and publication atomic.
-    fn lock_for_mutation<'a>(&'a self, keys: impl IntoIterator<Item=&'a [u8]>) -> Result<Vec<MutexGuard<'a, ()>>> {
-        if self.eviction {
-            self.locks.iter().map(|lock| lock.lock().map_err(|_| anyhow!("shard lock poisoned"))).collect()
-        } else {
-            self.lock_keys(keys)
-        }
+    fn lock_keys<'a>(&'a self,keys:impl IntoIterator<Item=&'a [u8]>)->Result<ShardGuards<'a>>{
+        // 64 shards fit in one bitset, including repeated/colliding keys.
+        let ids=keys.into_iter().fold(0u64,|mask,k|mask|(1u64<<self.shard(k)));
+        self.lock_mask(ids)
+    }
+    // Eviction can affect unrelated keys. Preserve global shard acquisition
+    // for mutation in eviction mode, regardless of the incoming key count.
+    fn lock_for_mutation<'a>(&'a self,keys:impl IntoIterator<Item=&'a [u8]>)->Result<ShardGuards<'a>>{
+        if self.eviction{self.lock_mask(u64::MAX)}else{self.lock_keys(keys)}
     }
     fn lock_writer(&self)->Result<WriterGuard<'_>> {
         let start=Instant::now();
@@ -252,6 +262,15 @@ impl<B:Backend> Store<B> {
             let _gate=self.cache_admission.read().unwrap_or_else(|e|e.into_inner());
             if self.admit_cache(key,entry) {cache.insert(key.to_vec(),entry.clone());}
             else {self.metrics.l1_admission_skips.fetch_add(1,Ordering::Relaxed);}
+        }
+    }
+    // GET borrows a cold entry directly. Clone its immutable Bytes and
+    // allocate an Arc only when cache admission is actually attempted.
+    fn promote_borrowed(&self,key:&[u8],entry:&Entry){
+        if let Some(cache)=&self.cache{
+            let _gate=self.cache_admission.read().unwrap_or_else(|e|e.into_inner());
+            if self.admit_cache(key,entry){cache.insert(key.to_vec(),Arc::new(entry.clone()));}
+            else{self.metrics.l1_admission_skips.fetch_add(1,Ordering::Relaxed);}
         }
     }
     // Owned cold read: allocate an Arc only if L1 actually accepts it.
@@ -401,19 +420,23 @@ impl<B:Backend> Store<B> {
     // absent; physical removal is left to the background cleaner.
     pub fn inspect<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<T>) -> Result<T> {
         let _guard=self.locks[self.shard(key)].lock().map_err(|_|anyhow!("shard lock poisoned"))?;
-        if self.cache.is_none(){
-            self.ensure_healthy()?;
-            self.metrics.misses.fetch_add(1,Ordering::Relaxed);
-            // A disk-only GET has one owner; no Arc header or atomic
-            // reference count is needed to pass a borrowed Entry to f.
-            let entry=self.db.read_live(key,now_ms())?;
-            if entry.as_ref().is_some_and(|e|e.live(now_ms())){self.record_access(key);}
+        self.ensure_healthy()?;
+        if let Some(entry)=self.cache.as_ref().and_then(|cache|cache.get(key)){
+            self.metrics.hits.fetch_add(1,Ordering::Relaxed);
+            if entry.live(now_ms()){self.record_access(key);}
             let now=now_ms();
-            return f(entry.as_ref().filter(|e|e.live(now)),now);
+            return f(entry.live(now).then_some(entry.as_ref()),now);
         }
-        let entry=self.read(key,Some(now_ms()))?;
+        self.metrics.misses.fetch_add(1,Ordering::Relaxed);
+        // The cold entry is owned by this inspection, even in hybrid mode.
+        // Avoid an Arc for disk-only, oversized or pressure-blocked reads.
+        let entry=self.db.read_live(key,now_ms())?;
+        if let Some(e)=entry.as_ref().filter(|e|e.live(now_ms())){
+            self.record_access(key);
+            self.promote_borrowed(key,e);
+        }
         let now=now_ms();
-        f(entry.as_deref().filter(|e|e.live(now)),now)
+        f(entry.as_ref().filter(|e|e.live(now)),now)
     }
     /// Caller holds the key shard (and all shards when required by eviction).
     /// Raw metadata includes expired rows so mutation cleanup can distinguish
@@ -774,6 +797,50 @@ fn duplicate_mset_copy_contract<B:Backend>(store:&Store<B>)->Result<()>{
     Ok(())
 }
 #[cfg(test)]
+fn hybrid_borrowed_read_and_inline_shards_contract<B:Backend>(store:&mut Store<B>)->Result<()>{
+    store.configure_cache_entry_limit(1024);
+    store.configure_cache_write_allocate(false);
+    store.frequency=Some(Frequency::new());
+    let big=vec![42;4096];
+    store.mset(&[b"small".as_slice(),b"abc".as_slice(),b"large".as_slice(),big.as_slice()])?;
+    let cache=store.cache.as_ref().unwrap();
+    let before=store.metrics.l1_admission_skips.load(Ordering::Relaxed);
+    let hits=store.metrics.hits.load(Ordering::Relaxed);
+    let misses=store.metrics.misses.load(Ordering::Relaxed);
+    let value=store.inspect(b"small",|e,_|Ok(e.unwrap().value.clone()))?;
+    assert_eq!(value.as_ref(),b"abc");
+    assert_eq!(cache.get(b"small".as_slice()).unwrap().value.as_ptr(),value.as_ptr());
+    assert_eq!(store.inspect(b"small",|e,_|Ok(e.unwrap().value.as_ptr()))?,value.as_ptr());
+    assert_eq!(store.inspect(b"large",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),big.as_slice());
+    assert!(!cache.contains_key(b"large".as_slice()));
+    assert!(store.inspect(b"missing",|e,_|Ok(e.is_none()))?);
+    assert_eq!(store.metrics.hits.load(Ordering::Relaxed),hits+1);
+    assert_eq!(store.metrics.misses.load(Ordering::Relaxed),misses+3);
+    assert_eq!(store.metrics.l1_admission_skips.load(Ordering::Relaxed),before+1);
+    assert_eq!(store.frequency.as_ref().unwrap().estimate(store.key_hash(b"small")),2);
+    let id=store.shard(b"small");
+    let other=(id+1)%SHARDS;
+    {
+        let empty=store.lock_mask(0)?;assert!(matches!(&empty,ShardGuards::Empty));
+        let guard=store.lock_keys([b"small".as_slice(),b"small".as_slice()])?;
+        assert!(matches!(&guard,ShardGuards::One{..}));
+        assert!(store.locks[id].try_lock().is_err());
+        assert!(store.locks[other].try_lock().is_ok());
+    }
+    assert!(store.locks[id].try_lock().is_ok());
+    {
+        let guard=store.lock_mask((1u64<<id)|(1u64<<other))?;
+        assert!(matches!(&guard,ShardGuards::Many{..}));
+        assert!(store.locks[id].try_lock().is_err()&&store.locks[other].try_lock().is_err());
+    }
+    assert!(store.locks[id].try_lock().is_ok()&&store.locks[other].try_lock().is_ok());
+    assert_eq!(store.db.verify()?.entries,2);
+    store.fail_commit();
+    assert!(store.inspect(b"small",|_,_|Ok(())).is_err());
+    assert!(!cache.contains_key(b"small".as_slice()));
+    Ok(())
+}
+#[cfg(test)]
 fn disk_read_fast_path_contract<B:Backend>(store:&mut Store<B>)->Result<()>{
     assert!(store.cache.is_none());
     store.frequency=Some(Frequency::new());
@@ -835,6 +902,12 @@ mod v2_integration_tests{
         let(_root,path)=create("duplicate-mset-copy")?;
         let store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,1024*1024,0,false)?;
         duplicate_mset_copy_contract(&store)
+    }
+    #[test]
+    fn v2_hybrid_borrowed_read_and_inline_shards()->Result<()>{
+        let(_root,path)=create("borrowed-read-inline-shards")?;
+        let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
+        hybrid_borrowed_read_and_inline_shards_contract(&mut store)
     }
     #[test]
     fn v2_disk_read_fast_path_preserves_snapshot_budget_and_metrics()->Result<()>{
@@ -1211,6 +1284,15 @@ mod integrity_tests {
         let result=(||->Result<()>{
             let store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024*1024,1024*1024,0,false)?;
             duplicate_mset_copy_contract(&store)
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn v1_hybrid_borrowed_read_and_inline_shards()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-borrowed-read-inline-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024*1024,16*1024*1024,0,false)?;
+            hybrid_borrowed_read_and_inline_shards_contract(&mut store)
         })();
         let _=std::fs::remove_file(path);result
     }
