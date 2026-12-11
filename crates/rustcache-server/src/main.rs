@@ -95,7 +95,7 @@ async fn app() -> Result<()> {
 
 // Poll a configured background task without consuming its handle on
 // cancellation of this select branch. Disabled services never wake it.
-async fn wait_worker(task:&mut Option<tokio::task::JoinHandle<()>>)->std::result::Result<(),tokio::task::JoinError>{
+async fn wait_worker<T>(task:&mut Option<tokio::task::JoinHandle<T>>)->std::result::Result<T,tokio::task::JoinError>{
     match task{Some(task)=>task.await,None=>std::future::pending().await}
 }
 fn unexpected_worker_exit(name:&str,result:std::result::Result<(),tokio::task::JoinError>)->anyhow::Error{
@@ -124,6 +124,10 @@ impl<B:Backend> Drop for ConnectionLease<B>{
         // Update before permit field drops and another connection can enter.
         self.store.note_connection_release();
     }
+}
+
+fn group_worker_result(result:std::result::Result<std::result::Result<(),&'static str>,tokio::task::JoinError>)->Result<()>{
+    result.map_err(anyhow::Error::from)?.map_err(|reason|anyhow::anyhow!("{reason}"))
 }
 
 async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storage:Store<B>,format:&str)->Result<()>{
@@ -193,7 +197,13 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
             // A configured worker is part of the service contract. A
             // completed handle is consumed exactly once; shutdown must not
             // poll it again. Prioritize failures over accepting new clients.
-            r=wait_worker(&mut group_task)=>{group_task=None;break Err(unexpected_worker_exit("group commit",r));}
+            r=wait_worker(&mut group_task)=>{
+                group_task=None;
+                break Err(match group_worker_result(r){
+                    Ok(())=>unexpected_worker_exit("group commit",Ok(())),
+                    Err(e)=>e.context("group commit worker failed"),
+                });
+            }
             r=wait_worker(&mut pressure_task)=>{pressure_task=None;break Err(unexpected_worker_exit("memory pressure",r));}
             r=wait_worker(&mut metrics_task)=>{metrics_task=None;break Err(unexpected_worker_exit("monitoring",r));}
             r=wait_worker(&mut cleaner)=>{cleaner=None;break Err(unexpected_worker_exit("TTL cleanup",r));}
@@ -219,7 +229,7 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     if timeout(Duration::from_secs(5),async {while clients.join_next().await.is_some() {}}).await.is_err() {clients.abort_all(); while clients.join_next().await.is_some() {}}
     // Closing the last sender drains admitted writes before exiting.
     drop(group);
-    let group_result=if let Some(task)=group_task {task.await.map_err(anyhow::Error::from)}else{Ok(())};
+    let group_result=if let Some(task)=group_task {group_worker_result(task.await)}else{Ok(())};
     // Dropping an async waiter cannot cancel started spawn_blocking work.
     // Wait for every command/cleaner/metrics permit after producers stop.
     // No arbitrary timeout can safely promise those writes have finished.
@@ -230,7 +240,9 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     // Preserve the original service failure even if draining also fails.
     accept_result?;
     group_result?;
-    pressure_result
+    pressure_result?;
+    if store.commit_outcome_uncertain(){bail!("storage commit outcome uncertain at shutdown; verify database before restart");}
+    Ok(())
 }
 
 #[cfg(test)]
@@ -238,7 +250,7 @@ mod lifecycle_tests{
     use super::*;
     #[tokio::test]
     async fn configured_worker_exit_is_failure_and_disabled_worker_stays_pending()->Result<()>{
-        let mut disabled=None;
+        let mut disabled:Option<tokio::task::JoinHandle<()>>=None;
         assert!(timeout(Duration::from_millis(20),wait_worker(&mut disabled)).await.is_err());
         let mut normal=Some(tokio::spawn(async{}));
         let result=wait_worker(&mut normal).await;
@@ -273,6 +285,16 @@ mod lifecycle_tests{
             Ok(())
         }.await;
         let _=std::fs::remove_file(path);result
+    }
+    #[tokio::test]
+    async fn group_drain_preserves_worker_failure_instead_of_clean_exit()->Result<()>{
+        let clean=tokio::spawn(async{Ok(())});
+        group_worker_result(clean.await)?;
+        let failed=tokio::spawn(async{Err("injected group worker failure")});
+        assert!(group_worker_result(failed.await).unwrap_err().to_string().contains("injected group worker failure"));
+        let panicked=tokio::spawn(async{panic!("injected group panic");#[allow(unreachable_code)] Ok(())});
+        assert!(group_worker_result(panicked.await).is_err());
+        Ok(())
     }
     #[tokio::test]
     async fn cancelled_supervisor_poll_does_not_cancel_worker()->Result<()>{

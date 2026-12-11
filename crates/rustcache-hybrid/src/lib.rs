@@ -57,6 +57,9 @@ pub struct Store<B:Backend=Disk> {
     pub frequency: Option<Frequency>,
     metrics: Metrics,
     uncertain: AtomicBool,
+    // Unit-test-only, one-shot injection around the actual backend commit.
+    #[cfg(test)]
+    commit_fault:std::sync::atomic::AtomicU8,
     writer_gate: Mutex<()>,
     eviction_cursor: Mutex<Option<Vec<u8>>>,
     pub pressure: Pressure,
@@ -87,7 +90,7 @@ impl<B:Backend> Store<B> {
             let meta=std::fs::metadata(path)?;
             (meta.dev(),meta.ino())
         };
-        Ok(Self { db, storage_format, storage_chunk_bytes, page_cache_bytes:page_cache, cache, cache_admission:RwLock::new(()), cache_capacity:hot_cache, cache_entry_limit:hot_cache, cache_write_allocate:true, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), #[cfg(unix)] file_identity, physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
+        Ok(Self { db, storage_format, storage_chunk_bytes, page_cache_bytes:page_cache, cache, cache_admission:RwLock::new(()), cache_capacity:hot_cache, cache_entry_limit:hot_cache, cache_write_allocate:true, locks: (0..SHARDS).map(|_| Mutex::new(())).collect(), hasher: RandomState::new(), quota, path: std::path::PathBuf::from(path), #[cfg(unix)] file_identity, physical_high_water, disk_reserve_bytes:0, eviction, frequency: None, metrics: Metrics::default(), uncertain: AtomicBool::new(false), #[cfg(test)] commit_fault:std::sync::atomic::AtomicU8::new(0), writer_gate: Mutex::new(()), eviction_cursor: Mutex::new(None), pressure: Pressure::default() })
     }
     fn storage_metadata(&self)->Result<std::fs::Metadata>{
         let meta=std::fs::metadata(&self.path)?;
@@ -213,7 +216,14 @@ impl<B:Backend> Store<B> {
     fn commit_measured(&self,tx:B::Tx)->Result<()> {
         self.metrics.commit_attempts.fetch_add(1,Ordering::Relaxed);
         let start=Instant::now();
+        #[cfg(not(test))]
         let result=tx.commit();
+        #[cfg(test)]
+        let result=match self.commit_fault.swap(0,Ordering::AcqRel){
+            1=>{drop(tx);Err(anyhow!("injected commit error before durable commit"))}
+            2=>tx.commit().and_then(|()|Err(anyhow!("injected error after durable commit"))),
+            _=>tx.commit(),
+        };
         let ns=start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.metrics.commit_ns.fetch_add(ns,Ordering::Relaxed);
         self.metrics.commit_max_ns.fetch_max(ns,Ordering::Relaxed);
@@ -224,8 +234,10 @@ impl<B:Backend> Store<B> {
         }
         Ok(())
     }
+    /// Sticky until reopen; safe to observe during shutdown without a disk read.
+    pub fn commit_outcome_uncertain(&self)->bool{self.uncertain.load(Ordering::Acquire)}
     fn ensure_healthy(&self)->Result<()> {
-        if self.uncertain.load(Ordering::Acquire) {bail!("storage commit outcome uncertain; restart and verify database");}
+        if self.commit_outcome_uncertain() {bail!("storage commit outcome uncertain; restart and verify database");}
         Ok(())
     }
     fn fail_commit(&self) {
@@ -979,6 +991,61 @@ fn readiness_contract<B:Backend>(store:&mut Store<B>,path:&std::path::Path)->Res
     Ok(())
 }
 #[cfg(test)]
+fn actual_commit_error_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->Result<Store<B>>,operation:u8,fault:u8)->Result<()>{
+    // Warm the old values in L1, and seed a real expired record for cleanup.
+    let expiry=now_ms()+600000;
+    store.apply(b"a",|_,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"old-a"),expires_ms:Some(expiry)},())))?;
+    store.mset(&[b"b".as_slice(),b"old-b".as_slice()])?;
+    store.apply(b"expired",|_,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"expired-value"),expires_ms:Some(1)},())))?;
+    assert_eq!(store.inspect(b"a",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old-a");
+    assert_eq!(store.inspect(b"b",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old-b");
+    let cache=store.cache.as_ref().unwrap();
+    assert!(cache.contains_key(b"a".as_slice())&&cache.contains_key(b"b".as_slice()));
+    let before=store.db.verify()?;
+    let attempts=store.metrics.commit_attempts.load(Ordering::Relaxed);
+    let errors=store.metrics.commit_errors.load(Ordering::Relaxed);
+    store.commit_fault.store(fault,Ordering::Release);
+    let result=match operation{
+        0=>store.mset(&[b"a".as_slice(),b"new-a".as_slice(),b"b".as_slice(),b"new-b".as_slice()]),
+        1=>store.group_set(&[(b"a".to_vec(),Bytes::from_static(b"new-a")),(b"b".to_vec(),Bytes::from_static(b"new-b"))]).map(|_|()),
+        2=>store.apply_meta(b"a",|_,_|Ok(Change::SetExpiry(None,()))),
+        3=>store.cleanup_expired(8).map(|_|()),
+        _=>unreachable!(),
+    };
+    assert!(result.unwrap_err().to_string().contains("injected"),"operation={operation} fault={fault}");
+    assert!(store.commit_outcome_uncertain());
+    assert_eq!(store.readiness(),Some("storage_commit_uncertain"));
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),attempts+1);
+    assert_eq!(store.metrics.commit_errors.load(Ordering::Relaxed),errors+1);
+    assert_eq!(store.metrics.precommit_errors.load(Ordering::Relaxed),0);
+    assert!(!cache.contains_key(b"a".as_slice())&&!cache.contains_key(b"b".as_slice()));
+    assert!(store.inspect(b"a",|_,_|Ok(())).is_err());
+    assert!(store.inspect_meta(b"a",|_,_|Ok(())).is_err());
+    assert!(store.mget(&[b"a",b"b"]).is_err());
+    assert!(store.count_keys(&[b"a"],true).is_err());
+    assert!(store.mset(&[b"a".as_slice(),b"wrong".as_slice()]).is_err());
+    assert!(store.group_set(&[(b"a".to_vec(),Bytes::from_static(b"wrong"))]).is_err());
+    assert!(store.cleanup_expired(8).is_err());
+    let durable=store.db.verify()?;
+    if fault==1{assert_eq!(durable,before);}
+    drop(store);
+    let reopened=reopen()?;
+    assert!(!reopened.commit_outcome_uncertain());
+    assert_eq!(reopened.db.verify()?,durable);
+    let committed=fault==2;
+    let pair_changed=committed&&operation<=1;
+    let expected_a=if pair_changed{b"new-a"}else{b"old-a"};
+    let expected_b=if pair_changed{b"new-b"}else{b"old-b"};
+    assert_eq!(reopened.inspect(b"a",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),expected_a);
+    assert_eq!(reopened.inspect(b"b",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),expected_b);
+    assert_eq!(reopened.db.read_meta(b"a")?.unwrap().expires_ms,if committed&&operation<=2{None}else{Some(expiry)});
+    assert_eq!(reopened.db.read_meta(b"expired")?.is_none(),committed&&operation==3);
+    reopened.mset(&[b"recovered".as_slice(),b"yes".as_slice()])?;
+    assert_eq!(reopened.inspect(b"recovered",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"yes");
+    assert_eq!(reopened.db.verify()?.entries,durable.entries+1);
+    Ok(())
+}
+#[cfg(test)]
 fn duplicate_mset_copy_contract<B:Backend>(store:&Store<B>)->Result<()>{
     use std::cell::Cell;
     struct Arg<'a>{bytes:&'a [u8],reads:Cell<usize>}
@@ -1136,6 +1203,17 @@ mod v2_integration_tests{
         drop(store);
         let reopened=Store::open_v2(path.to_str().unwrap(),8*1024*1024,0,64*1024*1024,0,false)?;
         assert_eq!(reopened.readiness(),None);
+        Ok(())
+    }
+    #[test]
+    fn v2_actual_commit_error_rolls_back_or_persists_and_fails_closed()->Result<()>{
+        for operation in 0..4{
+            for fault in 1..=2{
+                let(_root,path)=create(&format!("commit-error-{operation}-{fault}"))?;
+                let open=||Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
+                actual_commit_error_contract(open()?,open,operation,fault)?;
+            }
+        }
         Ok(())
     }
     #[test]
@@ -1592,6 +1670,22 @@ mod integrity_tests {
             drop(store);
             let reopened=Store::open(path.to_str().unwrap(),8*1024*1024,0,64*1024*1024,0,false)?;
             assert_eq!(reopened.readiness(),None);
+            Ok(())
+        })();
+        let _=std::fs::remove_dir_all(root);result
+    }
+    #[test]
+    fn v1_actual_commit_error_rolls_back_or_persists_and_fails_closed()->Result<()>{
+        let root=std::env::temp_dir().join(format!("rustcache-commit-error-{}-{}",std::process::id(),now_ms()));
+        std::fs::create_dir(&root)?;
+        let result=(||->Result<()>{
+            for operation in 0..4{
+                for fault in 1..=2{
+                    let path=root.join(format!("{operation}-{fault}.redb"));
+                    let open=||Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
+                    actual_commit_error_contract(open()?,open,operation,fault)?;
+                }
+            }
             Ok(())
         })();
         let _=std::fs::remove_dir_all(root);result

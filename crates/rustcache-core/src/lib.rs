@@ -33,7 +33,7 @@ impl<B:Backend> Clone for Group<B>{
     fn clone(&self)->Self{Self{tx:self.tx.clone(),budget:self.budget.clone(),store:self.store.clone()}}
 }
 impl<B:Backend+'static> Group<B> {
-    pub fn start(store:Arc<Store<B>>,collection:Collection)->(Self,tokio::task::JoinHandle<()>) {
+    pub fn start(store:Arc<Store<B>>,collection:Collection)->(Self,tokio::task::JoinHandle<Result<(),&'static str>>) {
         let (tx,rx)=mpsc::channel(QUEUE);
         let task=tokio::spawn(run(store.clone(),rx,collection));
         (Self{tx,budget:Arc::new(Semaphore::new(ADMITTED_BYTES)),store},task)
@@ -89,7 +89,7 @@ async fn collect(first:Request,rx:&mut mpsc::Receiver<Request>,pending:&mut Opti
     }
     group
 }
-async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Request>,collection:Collection) {
+async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Request>,collection:Collection)->Result<(),&'static str> {
     let mut pending:Option<Request>=None;
     loop {
         let first=match pending.take(){Some(r)=>r,None=>match rx.recv().await{Some(r)=>r,None=>break}};
@@ -114,16 +114,23 @@ async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Reques
                     let _=reply.send(if accepted {Reply::Simple("OK".into())} else {Reply::Error("ERR logical disk quota exceeded".into())});
                 }
             }
-            Ok(Err(e))=>{let msg=format!("ERR group commit failed: {e}");for r in replies {let _=r.send(Reply::Error(msg.clone()));}}
+            Ok(Err(e))=>{
+                let msg=format!("ERR group commit failed: {e}");
+                for r in replies {let _=r.send(Reply::Error(msg.clone()));}
+                // No later queued write should run after an ambiguous commit.
+                // Ordinary staging errors do not latch uncertainty.
+                if store.commit_outcome_uncertain(){return Err("group commit outcome uncertain; restart and verify");}
+            }
             _=>{
                 // A panic/cancel or incompatible result count is a worker
                 // failure, not a normal write rejection. Notify this batch
                 // and stop; dropping the receiver closes queued responses.
                 for r in replies {let _=r.send(Reply::Error("ERR group commit outcome unavailable; verify before retry".into()));}
-                break;
+                return Err("group commit worker failed or returned invalid result count");
             }
         }
     }
+    Ok(())
 }
 #[cfg(test)]
 mod tests{
