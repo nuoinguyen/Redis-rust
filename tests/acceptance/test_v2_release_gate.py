@@ -225,6 +225,38 @@ class GateTests(unittest.TestCase):
         backup_steps([job])
         job['steps'][0]['conclusion']='skipped'
         with self.assertRaises(ValueError):backup_steps([job])
+    def test_closure_checklist_never_inherits_approval(self):
+        from v2_closure_checklist import evaluate,FUNCTIONAL,SECURITY,PHYSICAL,EXTERNAL,MANUAL
+        from collect_v2_evidence import first_attempt
+        self.assertTrue(first_attempt({'run_attempt':1}))
+        for x in ({},{'run_attempt':2},{'run_attempt':True},{'run_attempt':'1'}):
+            self.assertFalse(first_attempt(x))
+        r={'candidate_sha':'a'*40,'release_authorized':False,
+           'gates':{k:{'status':'PASS'} for k in FUNCTIONAL+SECURITY+PHYSICAL},
+           'external_gates':dict.fromkeys(EXTERNAL+MANUAL,'PASS'),'collection_errors':[]}
+        out=evaluate(r)
+        self.assertEqual(out['status'],'TECHNICAL_CONTENT_READY_FOR_REVIEW')
+        self.assertFalse(out['release_authorized'])
+        self.assertEqual(out['groups']['manual']['gates'],dict.fromkeys(MANUAL,'PENDING'))
+        self.assertTrue(out['technical_content_ready_for_review'])
+        del r['gates']['nvme']
+        self.assertEqual(evaluate(r)['status'],'BLOCKED_OR_INCOMPLETE')
+        r['gates']['nvme']={'status':'PASS'}
+        r['external_gates']['ci_provenance']='BLOCKED_ATTEMPT'
+        self.assertFalse(evaluate(r)['technical_content_ready_for_review'])
+        r['external_gates']['ci_provenance']='PASS'
+        r['gates']['image_scan_content']={'status':'REVIEW_REQUIRED'}
+        self.assertFalse(evaluate(r)['technical_content_ready_for_review'])
+        r['gates']['image_scan_content']={'status':'PASS'}
+        r['collection_errors']=[{'error':'artifact missing'}]
+        self.assertFalse(evaluate(r)['technical_content_ready_for_review'])
+        r['collection_errors']=[]
+        r['gates']['candidate_input_identity']={'status':'FAIL'}
+        self.assertEqual(evaluate(r)['status'],'CONTENT_FAILURE')
+        r['gates']['candidate_input_identity']={'status':'UNKNOWN_STATUS'}
+        with self.assertRaises(ValueError):evaluate(r)
+        r['release_authorized']=True
+        with self.assertRaises(ValueError):evaluate(r)
     def test_native_executable_identity_binds_all_cases(self):
         candidate='a'*64;redis='b'*64
         def row(engine,h):

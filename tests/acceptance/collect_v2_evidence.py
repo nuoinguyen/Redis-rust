@@ -3,6 +3,7 @@ import argparse,hashlib,json,os,pathlib,subprocess,re,tempfile
 from v2_release_gate import consolidate,require,equal
 from image_audit import command
 from audited_soak import bind_report
+from v2_closure_checklist import evaluate
 DEVELOPMENT=('v2-runtime-evidence','v2-hardened-runtime-evidence',
              'v2-dataset-stress-evidence','v2-ambiguous-ack-evidence','v2-mixed-stress-evidence')
 STEPS=('V2 offline backup and restore','V2 isolated filesystem ENOSPC recovery',
@@ -20,6 +21,11 @@ def select_ci(runs,repo,sha):
         run_identity(r,repo,sha,'.github/workflows/ci.yml')
         matches.append(r)
     return max(matches,key=lambda r:r['id'],default=None)
+def first_attempt(run):
+    # Named artifacts can survive a rerun. Until artifact-to-attempt binding
+    # is available, never mix files and step evidence across attempts.
+    return type(run.get('run_attempt')) is int and run['run_attempt']==1
+
 def backup_steps(jobs):
     test=[j for j in jobs if j['name']=='test']
     require(len(test)==1,'missing or duplicate functional job')
@@ -103,28 +109,45 @@ def run(repo,sha,security_run,output):
     require(re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo) is not None,'repository')
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None and security_run>0,'candidate identity')
     equal(command(['git','rev-parse','HEAD']),sha,'checkout SHA')
+    equal(command(['git','status','--porcelain','--untracked-files=all']),'','clean candidate checkout')
+    lock_hash=hashlib.sha256(pathlib.Path('Cargo.lock').read_bytes()).hexdigest()
+    recipe_hash=hashlib.sha256(pathlib.Path('deploy/Dockerfile.v2').read_bytes()).hexdigest()
     output.mkdir(mode=0o700)
     issues=[];sources={'security_run_id':security_run,'functional_run_id':None}
     development=output/'development';dependency=output/'dependency';image=output/'image';soak=output/'soak'
     sec=api(repo,f'runs/{security_run}')
     run_identity(sec,repo,sha,'.github/workflows/v2-security.yml')
+    equal(sec['id'],security_run,'security run ID')
+    require(sec['event'] in ('push','workflow_dispatch'),'unsupported security event')
+    require(first_attempt(sec),'security rerun artifact lineage not supported; dispatch a fresh run')
+    sources['security_run_attempt']=sec['run_attempt']
     # Security workflow is still running because this collector is its last job.
     for name,dest in [('v2-rustsec-evidence',dependency),('v2-image-audit-evidence',image),('v2-soak-evidence',soak)]:
         download(repo,security_run,name,dest,issues)
     ci=select_ci(api(repo,f'workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=100')['workflow_runs'],repo,sha)
-    provenance='NOT_RUN';backup='NOT_RUN'
+    provenance='NOT_RUN';backup='NOT_RUN';crash='NOT_RUN'
     if ci is not None:
         sources['functional_run_id']=ci['id']
-        if ci['status']!='completed':provenance='PENDING'
+        sources['functional_run_attempt']=ci.get('run_attempt')
+        if not first_attempt(ci):provenance='BLOCKED_ATTEMPT'
+        elif ci['status']!='completed':provenance='PENDING'
         elif ci['conclusion']!='success':provenance='FAIL'
         else:
             provenance='PASS'
             for name in DEVELOPMENT:download(repo,ci['id'],name,development,issues)
             try:
-                backup_steps(api(repo,f'runs/{ci["id"]}/jobs?per_page=100')['jobs'])
+                functional_jobs=api(repo,f'runs/{ci["id"]}/attempts/1/jobs?per_page=100')['jobs']
+                backup_steps(functional_jobs)
+                successful_job(functional_jobs,'test',STEPS)
                 backup='PASS'
             except (ValueError,KeyError,TypeError,subprocess.SubprocessError) as e:
                 backup='FAIL';issues.append({'run_id':ci['id'],'error':str(e)})
+            try:
+                successful_job(api(repo,f'runs/{ci["id"]}/attempts/1/jobs?per_page=100')['jobs'],
+                    'test',('Controlled V2 transaction crash boundary evidence',))
+                crash='PASS'
+            except (ValueError,KeyError,TypeError,subprocess.SubprocessError) as e:
+                crash='FAIL';issues.append({'run_id':ci['id'],'error':str(e)})
     # Validate source run binding separately from image content.
     soak_path=soak/'v2-soak-results.json'
     report=consolidate(sha,development,soak=soak_path,dependency=dependency,image=image)
@@ -175,12 +198,34 @@ def run(repo,sha,security_run,output):
         inventory={'status':'FAIL','error':str(e)}
     report['gates']['runtime_inventory_provenance']=inventory
     if inventory['status']!='PASS':report['technical_content_complete']=False
+    # Independently bind both reports to actual checked-out runtime inputs.
+    inputs={'status':'NOT_RUN'};security_jobs={'status':'NOT_RUN'}
+    try:
+        dep=json.loads((dependency/'summary.json').read_bytes())
+        img=json.loads((image/'summary.json').read_bytes())
+        equal(dep['lock_sha256'],lock_hash,'candidate RustSec lockfile')
+        equal(img['lock_sha256'],lock_hash,'candidate image lockfile')
+        equal(img['dockerfile_sha256'],recipe_hash,'candidate image recipe')
+        inputs={'status':'PASS','lock_sha256':lock_hash,'dockerfile_sha256':recipe_hash}
+    except (OSError,ValueError,KeyError,TypeError) as e:inputs={'status':'FAIL','error':str(e)}
+    try:
+        jobs=api(repo,f'runs/{security_run}/attempts/1/jobs?per_page=100')['jobs']
+        successful_job(jobs,'rustsec',('Audit exact candidate lockfile',))
+        successful_job(jobs,'image',('Build, harden and scan actual V2 candidate',))
+        security_jobs={'status':'PASS'}
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as e:
+        security_jobs={'status':'FAIL','error':str(e)}
+    report['gates']['candidate_input_identity']=inputs
+    report['gates']['security_job_provenance']=security_jobs
+    report['technical_content_complete']=all(g['status']=='PASS' for g in report['gates'].values())
     report['sources']=sources
     report['collection_errors']=issues
     report['external_gates']['ci_provenance']=provenance
     report['external_gates']['backup_enospc_ci_steps']=backup
+    report['external_gates']['controlled_v2_crash_ci_steps']=crash
     # Never promote a content check or an incomplete collection to release approval.
     report['release_authorized']=False
+    report['closure_checklist']=evaluate(report)
     with (output/'unified-acceptance.json').open('x') as out:
         json.dump(report,out,indent=2,allow_nan=False);out.write('\n')
     print(json.dumps(report,indent=2))
