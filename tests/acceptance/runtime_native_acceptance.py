@@ -32,6 +32,53 @@ def validate_targets(raw,expected_digest):
     require(found==expected,'incomplete policy matrix')
     return x
 
+def review_native(root,raw_policy,expected_digest,hardware_validator,policy_validator):
+    require_assertions()
+    policy=validate_targets(raw_policy,expected_digest)
+    require(root.is_dir() and not root.is_symlink(),'invalid native evidence root')
+    require((root/'matrix').is_dir() and not (root/'matrix').is_symlink(),'invalid matrix directory')
+    wrapper_path=root/'native-acceptance.json'
+    matrix_path=root/'matrix'/'v2-nvme-matrix.json'
+    supplied_policy=root/'approved-policy.json'
+    for p in (wrapper_path,matrix_path,supplied_policy):
+        require(p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=16*1024*1024,'invalid native evidence file')
+    require(supplied_policy.read_bytes()==raw_policy,'submitted policy differs from independently approved policy')
+    wrapper=load(wrapper_path);data=load(matrix_path)
+    def same(key,value):
+        require(type(wrapper[key]) is type(value) and wrapper[key]==value,'native wrapper mismatch: '+key)
+    for key,value in {'candidate_sha':SHA,'status':'EXPERIMENT_ONLY','complete':True,'release_authorized':False,
+                      'native_nvme':'PASS','performance_targets':'PASS','policy_sha256':expected_digest,
+                      'policy_id':policy['policy_id'],'data_root_remaining_entries':[]}.items():same(key,value)
+    require(not any(k in wrapper for k in ('error','cleanup_error','cleanup_errors')),'native wrapper reports errors')
+    same('matrix_sha256',hashfile(matrix_path))
+    rows=hardware_validator(data,SHA)
+    same('base_cases',len(rows));same('tuning_cases',len(data['tuning_cases']))
+    same('native_binary_sha256',data['binary_sha256']);same('redis_sha256',data['host']['redis_sha256'])
+    same('storage_before',data['storage']);same('storage_after',data['storage'])
+    policy_validator(policy,rows,SHA)
+    return {'candidate_sha':SHA,'native_wrapper_sha256':hashfile(wrapper_path),'matrix_sha256':hashfile(matrix_path),
+            'policy_sha256':expected_digest,'policy_id':policy['policy_id'],
+            'native_binary_sha256':data['binary_sha256'],'redis_sha256':data['host']['redis_sha256'],
+            'base_cases':len(rows),'tuning_cases':len(data['tuning_cases']),
+            'native_evidence_verification':'PASS','performance_targets':'PASS',
+            'hardware_execution_attestation':'NOT_VERIFIED','complete':True,'release_authorized':False,
+            'scope':'native content validation only; not hardware attestation or audited container binary equivalence'}
+
+def run_review(a):
+    candidate=a.candidate.resolve(strict=True)
+    require(cmd(['git','rev-parse','HEAD'],cwd=candidate)==SHA and
+            not cmd(['git','status','--porcelain','--untracked-files=all'],cwd=candidate),'frozen checkout not clean')
+    require(not a.review_result.is_symlink(),'symlink evidence root')
+    root=a.review_result.resolve(strict=True);output=a.output.resolve()
+    require(not output.is_relative_to(root) and not output.is_relative_to(candidate),'review output must be separate')
+    approved=a.policy.resolve(strict=True)
+    require(not approved.is_relative_to(root),'approved policy must be independent of submitted evidence')
+    sys.path[:0]=[str(candidate/'tests'),str(candidate/'tests/acceptance')]
+    from v2_release_gate import hardware,policy
+    result=review_native(root,approved.read_bytes(),a.policy_sha256,hardware,policy)
+    with output.open('x') as f:json.dump(result,f,indent=2,allow_nan=False)
+    print('Native evidence content PASS; hardware origin and release approval remain external.')
+
 def run(a):
     require_assertions()
     require(sys.platform=='linux' and a.dedicated_disposable_host,'dedicated Linux host required')
@@ -105,6 +152,42 @@ class Tests(unittest.TestCase):
     def check(self,x):
         raw=json.dumps(x).encode()
         return validate_targets(raw,hashlib.sha256(raw).hexdigest())
+    def test_native_review(self):
+        raw=json.dumps(self.fixture()).encode();h=hashlib.sha256(raw).hexdigest()
+        rows=[{'case':i} for i in range(20)]
+        data={'cases':rows,'tuning_cases':[{}]*6,'binary_sha256':'a'*64,
+              'host':{'redis_sha256':'b'*64},'storage':{'namespace':'nvme0n1'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);(root/'matrix').mkdir()
+            path=root/'matrix'/'v2-nvme-matrix.json';path.write_text(json.dumps(data))
+            (root/'approved-policy.json').write_bytes(raw)
+            w=root/'native-acceptance.json'
+            wrapper={'candidate_sha':SHA,'status':'EXPERIMENT_ONLY','complete':True,'release_authorized':False,
+                     'native_nvme':'PASS','performance_targets':'PASS','policy_sha256':h,'policy_id':'synthetic-test',
+                     'data_root_remaining_entries':[],'matrix_sha256':hashfile(path),'base_cases':20,'tuning_cases':6,
+                     'native_binary_sha256':'a'*64,'redis_sha256':'b'*64,
+                     'storage_before':data['storage'],'storage_after':data['storage']}
+            w.write_text(json.dumps(wrapper))
+            # Inject synthetic validators only for wrapper tests. The CLI
+            # always imports the frozen real matrix and policy validators.
+            hv=lambda value,sha:value['cases']
+            pv=lambda policy,cases,sha:None
+            result=review_native(root,raw,h,hv,pv)
+            self.assertTrue(result['complete']);self.assertFalse(result['release_authorized'])
+            self.assertEqual(result['hardware_execution_attestation'],'NOT_VERIFIED')
+            for change in ({'complete':False},{'release_authorized':True},{'base_cases':19},
+                           {'data_root_remaining_entries':['leftover']},{'storage_after':{}},
+                           {'performance_targets':'FAIL'},{'cleanup_error':'failed'},{'matrix_sha256':'0'*64}):
+                w.write_text(json.dumps(dict(wrapper,**change)))
+                with self.assertRaises(ValueError):review_native(root,raw,h,hv,pv)
+            w.write_text(json.dumps(wrapper))
+            def failed_policy(*args):raise ValueError('target failed')
+            with self.assertRaises(ValueError):review_native(root,raw,h,hv,failed_policy)
+            (root/'approved-policy.json').write_bytes(raw+b' ')
+            with self.assertRaises(ValueError):review_native(root,raw,h,hv,pv)
+            (root/'approved-policy.json').write_bytes(raw)
+            path.write_text(json.dumps(data)+' ')
+            with self.assertRaises(ValueError):review_native(root,raw,h,hv,pv)
     def test_policy(self):
         self.assertEqual(len(self.check(self.fixture())['targets']),20)
         for change in ('missing','duplicate','boolean','negative','wrong_sha','nan','wrong_pipeline'):
@@ -123,9 +206,15 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('candidate','data-root','output','policy'):p.add_argument('--'+name,type=pathlib.Path)
     p.add_argument('--policy-sha256')
-    p.add_argument('--dedicated-disposable-host',action='store_true')
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument('--dedicated-disposable-host',action='store_true')
+    mode.add_argument('--review-result',type=pathlib.Path)
     p.add_argument('--self-test',action='store_true')
     a=p.parse_args()
     if a.self_test:unittest.main(argv=[sys.argv[0]])
-    elif None in (a.candidate,a.data_root,a.output,a.policy,a.policy_sha256):p.error('candidate, data root, output, policy and approved policy SHA-256 required')
+    elif None in (a.candidate,a.output,a.policy,a.policy_sha256):p.error('candidate, output, policy and approved policy SHA-256 required')
+    elif a.review_result is not None:
+        if a.data_root is not None:p.error('data root is not used in review mode')
+        run_review(a)
+    elif not a.dedicated_disposable_host or a.data_root is None:p.error('dedicated host and data root required for benchmark execution')
     else:run(a)

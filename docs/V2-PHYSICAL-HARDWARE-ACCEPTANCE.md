@@ -77,3 +77,14 @@ Closure 60 online evidence replay passed (run 48691011560, both contract and ver
 ## Closure 62 — retained bundle hardware path with live provenance
 
 Closure 61 online and offline evidence verification passed (run 48691311977). Use `--retained-evidence /path/to/extracted/bundle` with either `--verify-only` or `--dedicated-disposable-host` to avoid re-downloading artifact payloads. The runner stages only the ten expected files in the new output directory, verifies all pinned bytes, checks the exact successful workflow/jobs and both pinned artifact IDs before and after staging. Expired artifact metadata is allowed; missing/deleted metadata, reruns, changed identity or unavailable GitHub remain blockers. Report `LIVE_GITHUB_PINNED_RETAINED_PASS`, not offline approval. The independent reviewer supports the same option, using an independently retained bundle separate from the hardware submission. Fully offline mode still cannot execute hardware tests. CI exercises retained mode without executing Docker. Unit tests cover expired metadata, missing artifacts and exclusive staging. No hardware execution or release approval is claimed.
+
+## Closure 63 — independent native result review
+
+Closure 62 all three evidence paths passed (run 48691701448). Native NVMe result review now uses the existing `runtime_native_acceptance.py` with `--review-result /path/to/native-evidence` instead of `--data-root` and `--dedicated-disposable-host`. Supply the frozen checkout, a separately retained approved policy, its independently approved SHA-256, and a new JSON output path. The reviewer replays the frozen native matrix and target validators, compares raw matrix hash, policy bytes, executable digests, case counts, storage identity, and cleanup evidence. Reject altered results and failed target checks. This validates content, not the hardware operator or source of the report. Native workload remains NOT_RUN; no new policy targets, storage changes, or image rebuild. Unit tests use synthetic wrapper fixtures, not actual benchmark results.
+
+```sh
+python3 -E -B tests/acceptance/runtime_native_acceptance.py \
+  --candidate /path/to/frozen --review-result /path/to/native-evidence \
+  --policy /path/to/independent/approved-policy.json \
+  --policy-sha256 APPROVED_SHA256 --output /path/to/native-review.json
+```
