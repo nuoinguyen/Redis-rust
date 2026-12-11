@@ -8,8 +8,9 @@ use std::{sync::Arc,time::Duration};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::Semaphore,time::timeout};
 
 const LIMIT:usize=4096;
+const HTTP_SLOTS:usize=4;
 const IO_TIMEOUT:Duration=Duration::from_secs(2);
-async fn respond(mut socket:TcpStream,store:Snapshot,ready:Readiness,work:Arc<Semaphore>)->anyhow::Result<()> {
+async fn respond(mut socket:TcpStream,store:Snapshot,ready:Readiness,work:Arc<Semaphore>,sample:Arc<Semaphore>)->anyhow::Result<()> {
     let mut buf=Vec::with_capacity(1024);
     let mut chunk=[0u8;1024];
     let complete=timeout(IO_TIMEOUT,async {
@@ -28,10 +29,10 @@ async fn respond(mut socket:TcpStream,store:Snapshot,ready:Readiness,work:Arc<Se
     } else if matches!(first,b"GET /livez HTTP/1.1\r"|b"GET /livez HTTP/1.0\r") {
         ("200 OK","alive\n".into())
     } else if matches!(first,b"GET /readyz HTTP/1.1\r"|b"GET /readyz HTTP/1.0\r") {
-        if let Ok(permit)=work.try_acquire_owned(){
-            // A timed-out blocking task still owns its work permit until it
-            // exits. The HTTP listener can serve another probe meanwhile.
-            match timeout(IO_TIMEOUT,tokio::task::spawn_blocking(move||{let _permit=permit;ready()})).await{
+        if let (Ok(sample_permit),Ok(permit))=(sample.try_acquire_owned(),work.try_acquire_owned()){
+            // Keep both permits until the actual blocking call returns,
+            // even if the HTTP task times out or is cancelled.
+            match timeout(IO_TIMEOUT,tokio::task::spawn_blocking(move||{let _sample=sample_permit;let _permit=permit;ready()})).await{
                 Ok(Ok(None))=>("200 OK","ready\n".into()),
                 Ok(Ok(Some(reason)))=>("503 Service Unavailable",format!("{reason}\n")),
                 _=>("503 Service Unavailable","readiness_unavailable\n".into()),
@@ -39,8 +40,8 @@ async fn respond(mut socket:TcpStream,store:Snapshot,ready:Readiness,work:Arc<Se
         }else{("503 Service Unavailable","server busy\n".into())}
     } else if first!=b"GET /metrics HTTP/1.1\r" && first!=b"GET /metrics HTTP/1.0\r" {
         ("404 Not Found","not found\n".to_owned())
-    } else if let Ok(permit)=work.try_acquire_owned() {
-        match timeout(IO_TIMEOUT,tokio::task::spawn_blocking(move||{let _permit=permit;store()})).await {
+    } else if let (Ok(sample_permit),Ok(permit))=(sample.try_acquire_owned(),work.try_acquire_owned()) {
+        match timeout(IO_TIMEOUT,tokio::task::spawn_blocking(move||{let _sample=sample_permit;let _permit=permit;store()})).await {
             Ok(Ok(Ok(body)))=>("200 OK",body),
             _=>("503 Service Unavailable","metrics unavailable\n".into()),
         }
@@ -49,12 +50,34 @@ async fn respond(mut socket:TcpStream,store:Snapshot,ready:Readiness,work:Arc<Se
     timeout(IO_TIMEOUT,socket.write_all(response.as_bytes())).await??;
     Ok(())
 }
-// Loopback-only, one request in flight, bounded HTTP parsing.
+// The caller binds loopback. Separate bounded HTTP admission from storage
+// sampling: a slow scrape must not serialize all health probes, and repeated
+// scrapes must never fill the command worker pool with detached sampling jobs.
 pub async fn serve(listener:TcpListener,store:Snapshot,ready:Readiness,work:Arc<Semaphore>) {
+    let slots=Arc::new(Semaphore::new(HTTP_SLOTS));
+    let sample=Arc::new(Semaphore::new(1));
+    let mut clients=tokio::task::JoinSet::new();
     loop {
-        match listener.accept().await {
-            Ok((socket,_))=>{let _=respond(socket,store.clone(),ready.clone(),work.clone()).await;},
-            Err(e)=>{eprintln!("metrics accept failed: {e}");break;}
+        tokio::select!{
+            biased;
+            result=clients.join_next(),if !clients.is_empty()=>{
+                if let Some(Err(e))=result{eprintln!("monitoring connection failed: {e}");}
+            }
+            result=listener.accept()=>match result{
+                Ok((socket,_))=>{
+                    // Reject excess sockets without allocating another
+                    // task. JoinSet owns every admitted HTTP task and
+                    // aborts them when the service future is dropped.
+                    if let Ok(slot)=slots.clone().try_acquire_owned(){
+                        let(store,ready,work,sample)=(store.clone(),ready.clone(),work.clone(),sample.clone());
+                        clients.spawn(async move{
+                            let _slot=slot;
+                            let _=respond(socket,store,ready,work,sample).await;
+                        });
+                    }
+                }
+                Err(e)=>{eprintln!("metrics accept failed: {e}");break;}
+            }
         }
     }
 }
@@ -92,6 +115,48 @@ mod tests{
         assert!(request(addr,"/livez").await?.starts_with("HTTP/1.1 200"));
         drop(permit);state.store(true,Ordering::Release);
         assert!(request(addr,"/readyz").await?.starts_with("HTTP/1.1 200"));
+        task.abort();let _=task.await;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn slow_scrape_does_not_serialize_liveness_or_consume_worker_pool()->anyhow::Result<()>{
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let work=Arc::new(Semaphore::new(3));
+        let listener=TcpListener::bind("127.0.0.1:0").await?;
+        let addr=listener.local_addr()?;
+        let (release_tx,release_rx)=std::sync::mpsc::channel();
+        let release_rx=std::sync::Mutex::new(release_rx);
+        let calls=Arc::new(AtomicUsize::new(0));
+        let snapshot:Snapshot={let calls=calls.clone();Arc::new(move||{
+            calls.fetch_add(1,Ordering::SeqCst);
+            release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10))?;
+            Ok("sample 1\n".into())
+        })};
+        let task=tokio::spawn(serve(listener,snapshot,Arc::new(||None),work.clone()));
+        let slow=tokio::spawn(request(addr,"/metrics"));
+        timeout(Duration::from_secs(3),async{
+            while calls.load(Ordering::SeqCst)==0{tokio::task::yield_now().await;}
+        }).await?;
+        // The first scrape is still blocked. Liveness must not wait for
+        // its two-second timeout or consume a command worker.
+        assert!(timeout(Duration::from_secs(1),request(addr,"/livez")).await??.starts_with("HTTP/1.1 200"));
+        assert!(request(addr,"/readyz").await?.starts_with("HTTP/1.1 503"));
+        for _ in 0..4{assert!(request(addr,"/metrics").await?.starts_with("HTTP/1.1 503"));}
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        assert_eq!(work.available_permits(),2);
+        assert!(slow.await??.starts_with("HTTP/1.1 503"));
+        // A timed-out scrape must still own the single sampling slot.
+        assert!(request(addr,"/metrics").await?.starts_with("HTTP/1.1 503"));
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        release_tx.send(())?;
+        let permits=timeout(Duration::from_secs(2),work.acquire_many(3)).await??;
+        drop(permits);
+        timeout(Duration::from_secs(2),async{
+            loop{
+                if request(addr,"/readyz").await?.starts_with("HTTP/1.1 200"){return Ok::<(),anyhow::Error>(());}
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await??;
         task.abort();let _=task.await;
         Ok(())
     }
