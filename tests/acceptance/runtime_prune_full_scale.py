@@ -12,6 +12,9 @@ WORKFLOW='.github/workflows/v2-live-library-observation.yml'
 BRANCH='experiment/v2-live-library-observation'
 PRODUCER='frozen-v2-live-library-observation'
 SOAK='physical-v2-experimental-soak'
+# Only the reviewed producer/consumer implementation is accepted here.
+EXPERIMENT_SHA='d498fa54ae75cb18ae1dd152cbd1865caf769adb'
+EXPERIMENT_RUN=48685831645
 MIB=1024*1024
 
 def cmd(args,*,cwd=None,timeout=120):
@@ -19,7 +22,8 @@ def cmd(args,*,cwd=None,timeout=120):
 
 def check_run(run,source_sha,run_id):
     require(type(run_id) is int and run_id>0 and run['id']==run_id,'run identity mismatch')
-    require(re.fullmatch('[0-9a-f]{40}',source_sha) is not None,'invalid experiment source SHA')
+    require(source_sha==EXPERIMENT_SHA and run_id==EXPERIMENT_RUN,'unreviewed experiment identity')
+    require(type(run['run_attempt']) is int and run['run_attempt']==1,'rerun not qualified: artifacts do not bind attempt')
     require(run['head_sha']==source_sha and run['head_branch']==BRANCH and run['path']==WORKFLOW,'workflow source mismatch')
     require(run['head_repository']['full_name']==REPO and run['repository']['full_name']==REPO,'repository mismatch')
     require(run['status']=='completed' and run['conclusion']=='success' and run['event']=='push','experiment workflow not successful')
@@ -38,6 +42,19 @@ def check_jobs(jobs):
             found=[s for s in job['steps'] if s['name']==step]
             require(len(found)==1 and found[0]['status']=='completed' and found[0]['conclusion']=='success','unsuccessful step: '+step)
 
+def artifact_index(data):
+    require(data['total_count']==len(data['artifacts']),'incomplete artifact listing')
+    ids={}
+    for name in (PRODUCER,SOAK):
+        matched=[x for x in data['artifacts'] if x['name']==name]
+        require(len(matched)==1,'missing or duplicate artifact: '+name)
+        x=matched[0]
+        require(x['expired'] is False and type(x['id']) is int and x['id']>0 and
+                type(x['size_in_bytes']) is int and x['size_in_bytes']>0,'invalid artifact: '+name)
+        ids[name]={'id':x['id'],'size_in_bytes':x['size_in_bytes']}
+    require(len({v['id'] for v in ids.values()})==len(ids),'duplicate artifact identity')
+    return ids
+
 def download(root,source_sha,run_id):
     prefix=f'repos/{REPO}/actions/runs/{run_id}'
     run=json.loads(cmd(['gh','api',prefix]));check_run(run,source_sha,run_id)
@@ -45,15 +62,15 @@ def download(root,source_sha,run_id):
     require(job_data['total_count']==len(job_data['jobs']),'incomplete job listing')
     check_jobs(job_data['jobs'])
     artifacts=json.loads(cmd(['gh','api',prefix+'/artifacts?per_page=100']))
-    require(artifacts['total_count']==len(artifacts['artifacts']),'incomplete artifact listing')
-    ids={}
+    index=artifact_index(artifacts)
     for name,folder in ((PRODUCER,'producer'),(SOAK,'soak')):
-        matches=[x for x in artifacts['artifacts'] if x['name']==name]
-        require(len(matches)==1 and matches[0]['expired'] is False and matches[0]['size_in_bytes']>0,'missing current artifact: '+name)
-        ids[name]=matches[0]['id']
         dest=root/folder;dest.mkdir(mode=0o700)
         cmd(['gh','run','download',str(run_id),'--repo',REPO,'--name',name,'--dir',str(dest)],timeout=600)
-    return ids
+    # Reject run or artifact replacement across name-based downloads.
+    check_run(json.loads(cmd(['gh','api',prefix])),source_sha,run_id)
+    current=json.loads(cmd(['gh','api',prefix+'/artifacts?per_page=100']))
+    require(artifact_index(current)==index,'artifact identity changed during download')
+    return {name:record['id'] for name,record in index.items()}
 
 def verify_soak(root,producer,producer_path,paired,source_sha,run_id):
     from audited_soak import bind_report
@@ -80,6 +97,7 @@ def validate_dataset(value,image_id,tolerance):
     return validate_report(value,SHA,tolerance*MIB,'v2')
 
 def run(a):
+    require(a.source_sha==EXPERIMENT_SHA and a.run_id==EXPERIMENT_RUN,'unreviewed experiment identity')
     require(a.dedicated_disposable_host,'explicit dedicated disposable host confirmation required')
     require(0<=a.peak_tolerance_mib<=4,'invalid peak tolerance')
     require(sys.platform=='linux','Linux host required')
@@ -148,13 +166,22 @@ def run(a):
 
 class Tests(unittest.TestCase):
     def test_run_identity(self):
-        sha='a'*40
-        run={'id':1,'head_sha':sha,'head_branch':BRANCH,'path':WORKFLOW,'head_repository':{'full_name':REPO},
-             'repository':{'full_name':REPO},'status':'completed','conclusion':'success','event':'push'}
-        check_run(run,sha,1)
+        sha=EXPERIMENT_SHA;rid=EXPERIMENT_RUN
+        run={'id':rid,'head_sha':sha,'head_branch':BRANCH,'path':WORKFLOW,'head_repository':{'full_name':REPO},
+             'repository':{'full_name':REPO},'status':'completed','conclusion':'success','event':'push','run_attempt':1}
+        check_run(run,sha,rid)
         for change in ({'id':2},{'head_sha':'b'*40},{'head_branch':'master'},{'path':'other'},
-                       {'conclusion':'failure'},{'status':'in_progress'},{'repository':{'full_name':'other/repo'}}):
-            with self.assertRaises(ValueError):check_run(dict(run,**change),sha,1)
+                       {'conclusion':'failure'},{'status':'in_progress'},{'repository':{'full_name':'other/repo'}},
+                       {'run_attempt':2},{'run_attempt':True}):
+            with self.assertRaises(ValueError):check_run(dict(run,**change),sha,rid)
+        with self.assertRaises(ValueError):check_run(dict(run,head_sha='b'*40),'b'*40,rid)
+    def test_artifact_index(self):
+        p={'name':PRODUCER,'id':11,'size_in_bytes':100,'expired':False}
+        q={'name':SOAK,'id':12,'size_in_bytes':100,'expired':False}
+        def data(rows):return {'total_count':len(rows),'artifacts':rows}
+        self.assertEqual(artifact_index(data([p,q]))[SOAK]['id'],12)
+        for rows in ([p],[p,q,p],[p,dict(q,id=11)],[p,dict(q,expired=True)],[p,dict(q,size_in_bytes=0)]):
+            with self.assertRaises(ValueError):artifact_index(data(rows))
     def test_job_gate(self):
         def job(name,step):
             return {'name':name,'status':'completed','conclusion':'success',
