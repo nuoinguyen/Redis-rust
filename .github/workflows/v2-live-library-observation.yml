@@ -50,6 +50,8 @@ jobs:
             fi
           done
           test -s "$dest/runtime-observation.json"
+      - name: Generate conservative package removal plan
+        run: python3 -B tests/acceptance/runtime_prune_plan.py --candidate "$GITHUB_WORKSPACE/frozen" --audit "$RUNNER_TEMP/frozen-audit" --review "$RUNNER_TEMP/live-observation-export" --output "$RUNNER_TEMP/live-observation-export/package-removal-plan.json"
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !cancelled() }}
         with:

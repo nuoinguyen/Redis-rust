@@ -9,3 +9,7 @@ Run 48680215317: observer step succeeded, mixed workload 104265 operations in 65
 ## Closure 46 — live observation to package advisory correlation
 
 Closure 45 actual retained-image workload and evidence export succeeded (run 48680594470, artifact 16471561721). Add deterministic per-file and per-advisory correlation against scanner InstalledFiles and exact package IDs, validate scan and workload digests, phase coverage, observed ELF hashes and scan counts. Keep unmapped files explicit and all findings PENDING even if no file from that package appeared in sampled mappings. Publish advisory-review.json and bind its SHA-256 in the runtime observation report. No CVE suppression, package removal or candidate change.
+
+## Closure 47 — package-removal feasibility plan
+
+Closure 46 full observation and functional CI passed (48680992091, 48680991970); artifact 16472224005 confirms 17 observed-package and 23 unobserved-package findings, all PENDING. Limit the next experiment to libgomp1 and libstdc++6; keep gcc-14-base (required by protected libgcc-s1), libc6 and OpenSSL pending separate analysis. New planner validates final filesystem layers, exact package status identities, retained package dependency references, complete scanner/MD5 file ownership lists, SHA-256 of payloads, aliases and safe parent paths. Produces a review-only removal manifest and estimated payload delta, not a modified image or scan result. No package metadata is removed, no CVE is suppressed. Frozen candidate unchanged.
