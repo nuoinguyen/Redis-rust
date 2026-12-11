@@ -730,6 +730,25 @@ impl<B:Backend> Store<B> {
         self.metrics.group_queue_wait_ns.fetch_add(wait_ns,Ordering::Relaxed);
         self.metrics.group_queue_wait_max_ns.fetch_max(max_ns,Ordering::Relaxed);
     }
+    /// Cheap operational readiness, not a full integrity scan or promise
+    /// that an arbitrary future write will fit. Never clear the uncertain latch.
+    pub fn readiness(&self)->Option<&'static str>{
+        if self.uncertain.load(Ordering::Acquire){return Some("storage_commit_uncertain");}
+        if self.pressure.under_pressure(){return Some("memory_pressure");}
+        let physical=match self.storage_metadata(){Ok(m)=>m.len(),Err(_)=>return Some("storage_identity_unavailable")};
+        if self.physical_high_water>0&&physical>=self.physical_high_water{return Some("physical_high_water");}
+        if self.disk_reserve_bytes>0{
+            match self.storage_space(){
+                Ok(space) if space.admits(self.disk_reserve_bytes,0)=>{},
+                Ok(_)=>return Some("disk_reserve"),
+                Err(_)=>return Some("disk_space_unavailable"),
+            }
+        }
+        if self.db.logical_bytes().is_err(){return Some("storage_metadata_unavailable");}
+        if self.uncertain.load(Ordering::Acquire){return Some("storage_commit_uncertain");}
+        if self.pressure.under_pressure(){return Some("memory_pressure");}
+        None
+    }
     pub fn prometheus(&self) -> Result<String> {
         let info=String::from_utf8(self.info()?)?;
         let mut out=String::new();
@@ -919,6 +938,36 @@ fn bounded_ttl_cleanup_contract<B:Backend>(store:&Store<B>)->Result<()>{
     assert_eq!(store.db.verify()?,after);
     Ok(())
 }
+#[cfg(all(test,unix))]
+fn readiness_contract<B:Backend>(store:&mut Store<B>,path:&std::path::Path)->Result<()>{
+    assert_eq!(store.readiness(),None);
+    store.mset(&[b"k".as_slice(),b"v".as_slice()])?;
+    let original=path.with_extension("readiness-original");
+    std::fs::rename(path,&original)?;
+    assert_eq!(store.readiness(),Some("storage_identity_unavailable"));
+    std::fs::write(path,b"unrelated")?;
+    assert_eq!(store.readiness(),Some("storage_identity_unavailable"));
+    std::fs::remove_file(path)?;std::fs::rename(&original,path)?;
+    assert_eq!(store.readiness(),None);
+    store.physical_high_water=1;
+    assert_eq!(store.readiness(),Some("physical_high_water"));
+    store.physical_high_water=0;
+    store.configure_disk_reserve(u64::MAX)?;
+    assert_eq!(store.readiness(),Some("disk_reserve"));
+    store.configure_disk_reserve(0)?;
+    let sample=path.with_extension("pressure");
+    std::fs::write(&sample,b"100")?;
+    store.pressure=Pressure::new(Some(sample.clone()),100,80)?;
+    store.sample_pressure()?;
+    assert_eq!(store.readiness(),Some("memory_pressure"));
+    std::fs::write(&sample,b"80")?;store.sample_pressure()?;
+    assert_eq!(store.readiness(),None);
+    std::fs::remove_file(sample)?;
+    store.fail_commit();
+    assert_eq!(store.readiness(),Some("storage_commit_uncertain"));
+    assert!(store.inspect(b"k",|_,_|Ok(())).is_err());
+    Ok(())
+}
 #[cfg(test)]
 fn duplicate_mset_copy_contract<B:Backend>(store:&Store<B>)->Result<()>{
     use std::cell::Cell;
@@ -1067,6 +1116,17 @@ mod v2_integration_tests{
         let(_root,path)=create("borrowed-read-inline-shards")?;
         let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
         hybrid_borrowed_read_and_inline_shards_contract(&mut store)
+    }
+    #[cfg(unix)]
+    #[test]
+    fn v2_operational_readiness()->Result<()>{
+        let(_root,path)=create("operational-readiness")?;
+        let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,64*1024*1024,0,false)?;
+        readiness_contract(&mut store,&path)?;
+        drop(store);
+        let reopened=Store::open_v2(path.to_str().unwrap(),8*1024*1024,0,64*1024*1024,0,false)?;
+        assert_eq!(reopened.readiness(),None);
+        Ok(())
     }
     #[test]
     fn v2_online_ttl_cleanup_has_logical_byte_budget()->Result<()>{
@@ -1509,6 +1569,22 @@ mod integrity_tests {
             hybrid_borrowed_read_and_inline_shards_contract(&mut store)
         })();
         let _=std::fs::remove_file(path);result
+    }
+    #[cfg(unix)]
+    #[test]
+    fn v1_operational_readiness()->Result<()>{
+        let root=std::env::temp_dir().join(format!("rustcache-readiness-{}-{}",std::process::id(),now_ms()));
+        std::fs::create_dir(&root)?;
+        let result=(||->Result<()>{
+            let path=root.join("db.redb");
+            let mut store=Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,64*1024*1024,0,false)?;
+            readiness_contract(&mut store,&path)?;
+            drop(store);
+            let reopened=Store::open(path.to_str().unwrap(),8*1024*1024,0,64*1024*1024,0,false)?;
+            assert_eq!(reopened.readiness(),None);
+            Ok(())
+        })();
+        let _=std::fs::remove_dir_all(root);result
     }
     #[test]
     fn v1_online_ttl_cleanup_has_logical_byte_budget()->Result<()>{

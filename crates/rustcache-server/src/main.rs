@@ -135,7 +135,7 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     let listener=TcpListener::bind(addr).await?;
     let metrics_task=if let Some(addr)=metrics_addr {
         let listener=TcpListener::bind(addr).await.context("bind metrics")?;
-        Some(tokio::spawn(rustcache_metrics::serve(listener,{let store=store.clone(); Arc::new(move||store.prometheus())},work.clone())))
+        Some(tokio::spawn(rustcache_metrics::serve(listener,{let store=store.clone(); Arc::new(move||store.prometheus())},{let store=store.clone();Arc::new(move||store.readiness())},work.clone())))
     } else {None};
     let cleaner=rustcache_expiration::start_cleaner({let store=store.clone();move |limit|store.cleanup_expired(limit)},work.clone(),Duration::from_millis(cleanup_ms),cleanup_batch);
     let mut clients=tokio::task::JoinSet::new();
