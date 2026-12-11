@@ -1,0 +1,47 @@
+name: V2 audited runtime footprint experiment
+on:
+  push:
+    branches: ['experiment/v2-runtime-footprint-89752f59']
+    paths:
+      - '.github/workflows/v2-runtime-footprint.yml'
+      - 'tests/acceptance/runtime_footprint.py'
+      - 'tests/acceptance/test_runtime_footprint.py'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  footprint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BASE_SHA: '89752f59c3bf602fb11e54d528321cd54b531c2e'
+      AUDIT_RUN: '48571896249'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify experiment base and source audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor "$BASE_SHA" HEAD
+          git diff --exit-code "$BASE_SHA" -- Cargo.toml Cargo.lock crates deploy
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$AUDIT_RUN" > "$RUNNER_TEMP/source-run.json"
+          python3 -B -c 'import json,os; x=json.load(open(os.environ["RUNNER_TEMP"]+"/source-run.json")); assert x["head_sha"]==os.environ["BASE_SHA"] and x["path"]==".github/workflows/v2-security.yml" and x["head_repository"]["full_name"]==os.environ["GITHUB_REPOSITORY"]'
+      - run: python3 -B tests/acceptance/test_runtime_footprint.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: v2-image-audit-evidence
+          path: ${{ runner.temp }}/audited-image
+          github-token: ${{ github.token }}
+          run-id: '48571896249'
+      - name: Inspect and simulate without mutation
+        run: |
+          python3 -B tests/acceptance/runtime_footprint.py --sha "$BASE_SHA" --audit "$RUNNER_TEMP/audited-image" --output "$RUNNER_TEMP/footprint"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-runtime-footprint-evidence
+          path: ${{ runner.temp }}/footprint/
+          if-no-files-found: error
