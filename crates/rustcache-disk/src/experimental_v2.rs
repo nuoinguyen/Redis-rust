@@ -619,6 +619,8 @@ impl ExperimentalDisk{
                 candidates.push((expiry,raw[8..].to_vec()));
             }
             count=candidates.len();
+            let mut scratch=None;
+            let mut index_key=Vec::new();
             for (expiry,id) in candidates{
                 let (actual,len)={
                     let row=h.get(id.as_slice())?.ok_or_else(||anyhow::anyhow!("orphan expiry index"))?;
@@ -626,14 +628,16 @@ impl ExperimentalDisk{
                 };
                 ensure!(actual==expiry,"stale expiry index");
                 let count=parts(len,self.chunk);
-                let mut key=(count!=0).then(||PartKey::new(&id));
-                for j in 0..count{
-                    let p=key.as_mut().expect("chunk key initialized").at(j);
-                    let removed=d.remove(p)?.ok_or_else(||anyhow::anyhow!("missing expired chunk"))?;
-                    ensure!(removed.value().len()==(len-j*self.chunk).min(self.chunk),"invalid expired chunk length");
+                if count!=0{
+                    let key=PartKey::prepare(&mut scratch,&id);
+                    for j in 0..count{
+                        let removed=d.remove(key.at(j))?.ok_or_else(||anyhow::anyhow!("missing expired chunk"))?;
+                        ensure!(removed.value().len()==(len-j*self.chunk).min(self.chunk),"invalid expired chunk length");
+                    }
                 }
                 ensure!(h.remove(id.as_slice())?.is_some(),"missing expired header");
-                ensure!(t.remove(ttl(&id,expiry).as_slice())?.is_some(),"missing expiry index");
+                index_key.clear();index_key.extend_from_slice(&expiry.to_be_bytes());index_key.extend_from_slice(&id);
+                ensure!(t.remove(index_key.as_slice())?.is_some(),"missing expiry index");
                 used=used.checked_sub(charge(&id,len)).ok_or_else(||anyhow::anyhow!("quota underflow"))?;
             }
             if count!=0{m.insert(USED,used)?;}
@@ -814,26 +818,28 @@ impl Transaction for ExperimentalTransaction{
             let mut used=before;
             let mut deleted=Vec::new();
             let mut dirty=false;
+            let mut scratch=None;
+            let mut index=Vec::new();
             for(ts,id)in candidates{
                 ensure!(*ts!=0&&id.len()<=4096,"invalid expiry candidate");
                 let current=h.get(id.as_slice())?.map(|v|header(v.value())).transpose()?;
-                let index=ttl(id,*ts);
+                index.clear();index.extend_from_slice(&ts.to_be_bytes());index.extend_from_slice(id);
                 match current{
                     Some((actual,len)) if actual==*ts=>{
                         if *ts>now{continue;}
                         // The current write snapshot still matches the
                         // candidate. Validate quota and index before deleting.
                         used=used.checked_sub(charge(id,len)).ok_or_else(||anyhow::anyhow!("quota underflow"))?;
-                        ensure!(t.get(index.as_slice())?.is_some(),"missing expiry index");
+                        ensure!(t.remove(index.as_slice())?.is_some(),"missing expiry index");
                         let count=parts(len,self.chunk);
-                        let mut key=(count!=0).then(||PartKey::new(id));
-                        for j in 0..count{
-                            let p=key.as_mut().expect("chunk key initialized").at(j);
-                            let removed=d.remove(p)?.ok_or_else(||anyhow::anyhow!("missing expired chunk"))?;
-                            ensure!(removed.value().len()==(len-j*self.chunk).min(self.chunk),"invalid expired chunk length");
+                        if count!=0{
+                            let key=PartKey::prepare(&mut scratch,id);
+                            for j in 0..count{
+                                let removed=d.remove(key.at(j))?.ok_or_else(||anyhow::anyhow!("missing expired chunk"))?;
+                                ensure!(removed.value().len()==(len-j*self.chunk).min(self.chunk),"invalid expired chunk length");
+                            }
                         }
                         ensure!(h.remove(id.as_slice())?.is_some(),"missing expired header");
-                        ensure!(t.remove(index.as_slice())?.is_some(),"missing expiry index");
                         deleted.push(id.clone());dirty=true;
                     }
                     _=>{
@@ -856,6 +862,43 @@ impl Transaction for ExperimentalTransaction{
 mod tests{
 use super::*;
 
+#[test]
+fn ttl_cleanup_reuses_scratch_across_binary_keys_and_rolls_back()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-ttl-scratch-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    for chunk in [60*1024,120*1024,240*1024]{
+        let path=root.0.join(format!("{chunk}.redb"));
+        let disk=ExperimentalDisk::create(&path,8*1024*1024,chunk)?;
+        let long=vec![255;4096];let binary=b"\x00\xff";
+        let changes=Changes::from([
+            (Vec::new(),Some(value(chunk+1,1,100))),
+            (long.clone(),Some(value(chunk*2+7,2,100))),
+            (binary.to_vec(),Some(value(INLINE,3,100))),
+            (b"renewed".to_vec(),Some(value(chunk+1,4,300))),
+        ]);
+        assert!(disk.apply(16*1024*1024,&changes)?);
+        let before=disk.verify()?;
+        let candidates=disk.expiry_candidates(100,4)?;
+        assert_eq!(candidates.len(),3);
+        let tx=disk.begin()?;
+        {let mut t=tx.tx.open_table(TTL)?;t.remove(ttl(&long,100).as_slice())?;}
+        assert!(Transaction::prune_expired(&tx,1,&candidates,100).is_err());
+        assert!(tx.commit().is_err());assert_eq!(disk.verify()?,before);
+        let tx=disk.begin()?;
+        let (deleted,dirty)=Transaction::prune_expired(&tx,1,&candidates,100)?;
+        assert_eq!(deleted,vec![Vec::new(),binary.to_vec(),long.clone()]);assert!(dirty);
+        tx.abort()?;assert_eq!(disk.verify()?,before);
+        assert_eq!(disk.prune_expired(100,4)?,3);
+        let after=disk.verify()?;
+        assert_eq!(after.entries,1);assert_eq!(after.ttl_entries,1);
+        assert_eq!(after.logical_bytes,charge(b"renewed",chunk+1));
+        drop(disk);
+        let disk=ExperimentalDisk::open(&path,8*1024*1024)?;
+        assert_eq!(disk.verify()?,after);
+        assert_eq!(disk.read_many(&[b"renewed"],100,MAX)?[0].as_deref(),changes.get(b"renewed".as_slice()).unwrap().as_ref());
+    }
+    Ok(())
+}
 #[test]
 fn online_prune_single_pass_preserves_renewals_and_rolls_back_corruption()->Result<()>{
     let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-online-prune-{}-{}",std::process::id(),rustcache_expiration::now_ms())));

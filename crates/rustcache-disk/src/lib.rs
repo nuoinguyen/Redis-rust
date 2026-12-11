@@ -405,27 +405,40 @@ impl Transaction for DiskTransaction {
     fn stage_entry(&self,quota:u64,key:&[u8],entry:&Entry)->Result<Stage>{
         self.checked(||mutate_borrowed(quota,&self.tx,[(key,Some(entry))]))
     }
-    fn prune_expired(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
+    fn prune_expired(&self,_quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
         self.checked(||{
-        let mut changes=BTreeMap::new();let mut dirty=false;
-        {
-            let table=self.tx.open_table(TABLE)?;
+            anyhow::ensure!(candidates.len()<=4096,"expiry batch too large");
+            if candidates.is_empty(){return Ok((Vec::new(),false));}
+            let mut table=self.tx.open_table(TABLE)?;
             let mut index=self.tx.open_table(EXPIRY)?;
-            for (candidate,key) in candidates {
-                let expiry=table.get(key.as_slice())?.map(|v|Entry::expiry(v.value())).transpose()?.flatten();
-                if expiry==Some(*candidate) && *candidate<=now {
-                    changes.insert(key.clone(),None);
-                } else if expiry!=Some(*candidate) {
-                    let stale=expiry_key(*candidate,key);
-                    dirty|=index.remove(stale.as_slice())?.is_some();
+            let mut meta=self.tx.open_table(META)?;
+            let before=meta.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
+            let mut used=before;
+            let mut deleted=Vec::new();
+            let mut dirty=false;
+            let mut index_key=Vec::new();
+            for (candidate,key) in candidates{
+                anyhow::ensure!(*candidate!=0&&key.len()<=4096,"invalid expiry candidate");
+                let current=table.get(key.as_slice())?.map(|v|Entry::expiry(v.value())).transpose()?.flatten();
+                index_key.clear();
+                index_key.extend_from_slice(&candidate.to_be_bytes());
+                index_key.extend_from_slice(key);
+                if current==Some(*candidate){
+                    if *candidate>now{continue;}
+                    anyhow::ensure!(index.remove(index_key.as_slice())?.is_some(),"missing expiry index");
+                    let old=table.remove(key.as_slice())?.ok_or_else(||anyhow!("missing expired entry"))?;
+                    let charge=(key.len()+old.value().len()) as u64;
+                    used=used.checked_sub(charge).ok_or_else(||anyhow!("quota underflow"))?;
+                    deleted.push(key.clone());dirty=true;
+                }else{
+                    // A renewed/deleted key or duplicate candidate can only
+                    // remove its stale index, never the replacement entry.
+                    dirty|=index.remove(index_key.as_slice())?.is_some();
                 }
             }
-        }
-        if !changes.is_empty(){
-            if mutate(quota,&self.tx,&changes)?!=Stage::Applied{bail!("unexpected quota rejection during TTL cleanup");}
-            dirty=true;
-        }
-        Ok((changes.into_keys().collect(),dirty))
+            if used!=before{meta.insert(USED,used)?;}
+            deleted.sort_unstable();
+            Ok((deleted,dirty))
         })
     }
     fn commit(self)->Result<()>{self.ensure_usable()?;self.tx.commit()?;Ok(())}
@@ -629,6 +642,62 @@ mod tests {
             assert_eq!(tx.stage(1024,&clear)?,Stage::Applied);tx.commit()?;
             assert_eq!(db.verify()?.ttl_entries,0);
             assert_eq!(db.verify()?.logical_bytes,15);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn single_pass_ttl_cleanup_validates_index_and_rolls_back()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-v1-prune-single-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let db=Disk::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024)?;
+            let long=vec![255;4096];
+            let make=|len:usize,expiry:u64|->Result<Entry>{
+                let mut raw=expiry.to_be_bytes().to_vec();raw.resize(8+len,42);Entry::decode(&raw)
+            };
+            let changes=BTreeMap::from([
+                (b"a".to_vec(),Some(make(0,100)?)),
+                (long.clone(),Some(make(1024*1024,100)?)),
+                (b"renewed".to_vec(),Some(make(7,300)?)),
+                (b"persistent".to_vec(),Some(make(9,0)?)),
+            ]);
+            let tx=db.begin()?;assert_eq!(tx.stage(8*1024*1024,&changes)?,Stage::Applied);tx.commit()?;
+            let before=db.verify()?;
+            let tx=db.db.begin_write()?;
+            {let mut i=tx.open_table(EXPIRY)?;i.insert(expiry_key(100,b"renewed").as_slice(),0u8)?;}
+            tx.commit()?;
+            let candidates=vec![(100,b"renewed".to_vec()),(100,long.clone()),(100,b"a".to_vec()),(100,long.clone()),(300,b"renewed".to_vec()),(100,b"persistent".to_vec())];
+            let tx=db.begin()?;
+            let (deleted,dirty)=tx.prune_expired(1,&candidates,100)?;
+            assert_eq!(deleted,vec![b"a".to_vec(),long.clone()]);assert!(dirty);tx.commit()?;
+            let remaining=db.verify()?;
+            assert_eq!(remaining.entries,2);assert_eq!(remaining.ttl_entries,1);
+            assert_eq!(remaining.logical_bytes,before.logical_bytes-(8+1+8+long.len()+1024*1024) as u64);
+            assert_eq!(db.read(b"renewed")?.unwrap().expires_ms,Some(300));
+            assert_eq!(db.read(b"persistent")?.unwrap().expires_ms,None);
+            let tx=db.begin()?;
+            assert_eq!(tx.prune_expired(1,&candidates,100)?,(Vec::new(),false));tx.commit()?;
+            let tx=db.begin()?;
+            let expired=BTreeMap::from([(b"x".to_vec(),Some(make(3,200)?)),(b"y".to_vec(),Some(make(4,200)?))]);
+            assert_eq!(tx.stage(8*1024*1024,&expired)?,Stage::Applied);tx.commit()?;
+            let seeded=db.verify()?;
+            for mode in 0..2{
+                let tx=db.begin()?;
+                assert_eq!(tx.stage(8*1024*1024,&BTreeMap::from([(b"prior".to_vec(),Some(make(1,0)?))]))?,Stage::Applied);
+                if mode==0{let mut i=tx.tx.open_table(EXPIRY)?;i.remove(expiry_key(200,b"y").as_slice())?;}
+                else{let mut m=tx.tx.open_table(META)?;m.insert(USED,12u64)?;}
+                assert!(tx.prune_expired(1,&[(200,b"x".to_vec()),(200,b"y".to_vec())],200).is_err());
+                assert!(tx.commit().is_err());
+                assert_eq!(db.verify()?,seeded);assert!(db.read(b"prior")?.is_none());
+                assert!(db.read(b"x")?.is_some()&&db.read(b"y")?.is_some());
+            }
+            for invalid in [vec![(0,b"x".to_vec())],vec![(200,vec![0;4097])],vec![(200,b"x".to_vec());4097]]{
+                let tx=db.begin()?;assert!(tx.prune_expired(1,&invalid,200).is_err());assert!(tx.commit().is_err());
+            }
+            let tx=db.begin()?;assert_eq!(tx.prune_expired(1,&[(200,b"x".to_vec()),(200,b"y".to_vec())],200)?.0.len(),2);tx.commit()?;
+            drop(db);
+            let db=Disk::open(path.to_str().unwrap(),8*1024*1024)?;
+            assert_eq!(db.verify()?,remaining);
             Ok(())
         })();
         let _=std::fs::remove_file(path);result
