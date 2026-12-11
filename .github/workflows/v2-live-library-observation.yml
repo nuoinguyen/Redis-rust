@@ -67,10 +67,37 @@ jobs:
       - name: Validate physical layer filter
         run: python3 -B tests/acceptance/runtime_prune_physical.py
       - name: Construct and regress physically filtered runtime without rebuilding Rust
-        run: python3 -B tests/acceptance/runtime_prune_experiment.py --candidate "$GITHUB_WORKSPACE/frozen" --audit "$RUNNER_TEMP/frozen-audit" --review "$RUNNER_TEMP/live-observation-export" --output "$RUNNER_TEMP/live-observation-export/prune-experiment" --scanner "$RUNNER_TEMP/rc-trivy/trivy" --physical
+        run: python3 -B tests/acceptance/runtime_prune_experiment.py --candidate "$GITHUB_WORKSPACE/frozen" --audit "$RUNNER_TEMP/frozen-audit" --review "$RUNNER_TEMP/live-observation-export" --output "$RUNNER_TEMP/live-observation-export/prune-experiment" --scanner "$RUNNER_TEMP/rc-trivy/trivy" --physical --retain
+      - name: Validate experimental soak identity gate
+        run: python3 -B tests/acceptance/runtime_prune_soak.py --self-test
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !cancelled() }}
         with:
           name: frozen-v2-live-library-observation
           path: ${{ runner.temp }}/live-observation-export/
+          if-no-files-found: error
+  physical-soak:
+    needs: observe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 35d710d4a53c34646289c64409b2dcb59369ce89
+          path: frozen
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-v2-live-library-observation
+          path: ${{ runner.temp }}/physical-producer
+      - name: Run exact retained physical image soak
+        run: python3 -B tests/acceptance/runtime_prune_soak.py --candidate "$GITHUB_WORKSPACE/frozen" --artifact "$RUNNER_TEMP/physical-producer/prune-experiment" --output "$RUNNER_TEMP/physical-soak" --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() }}
+        with:
+          name: physical-v2-experimental-soak
+          path: ${{ runner.temp }}/physical-soak/
           if-no-files-found: error

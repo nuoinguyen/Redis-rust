@@ -67,6 +67,7 @@ def command(args,timeout=300):
 def run(a):
     sys.path[:0]=[str(a.candidate/'tests'),str(a.candidate/'tests/acceptance')]
     import audited_soak
+    import image_audit
     from v2_release_gate import hardened,dataset,mixed
     summary,archive=audited_soak.qualify(SHA,RUN,a.audit)
     scan=(a.audit/'scan.json').read_bytes()
@@ -78,6 +79,11 @@ def run(a):
     removal=plan(json.loads(scan),summary,rows,json.loads(reviewraw))
     removal['review_sha256']=hashlib.sha256(reviewraw).hexdigest()
     require(removal==json.loads((a.review/'package-removal-plan.json').read_bytes()),'plan reconstruction mismatch')
+    require(not a.retain or (a.physical and a.scanner is not None),'retention requires physical paired scan')
+    if a.retain:
+        import re
+        require(re.fullmatch('[0-9a-f]{40}',os.environ.get('GITHUB_SHA','')) is not None,'missing experiment source SHA')
+        require(int(os.environ.get('GITHUB_RUN_ID','0'))>0,'missing experiment run')
     a.output.mkdir(mode=0o700)
     report={'candidate_sha':SHA,'parent_image_id':IMAGE,'audit_run_id':RUN,'complete':False,'release_authorized':False,
             'status':'EXPERIMENT_ONLY','source_scan_sha256':summary['scan_sha256'],
@@ -130,6 +136,10 @@ def run(a):
                 paired=rescan(a.scanner,archive,derived,summary,iid,layers,a.output,physical=a.physical)
                 require(paired['complete'] is True,'paired scan incomplete')
                 report['paired_rescan_sha256']=hashlib.sha256((a.output/'paired-rescan.json').read_bytes()).hexdigest()
+            if a.retain:
+                report.update(experiment_source_sha=os.environ['GITHUB_SHA'],
+                              experiment_run_id=int(os.environ['GITHUB_RUN_ID']),diff_ids=layers)
+                report['retained_archive']=image_audit.retain_archive(derived,a.output/'physical-image.tar.gz',report['archive_sha256'])
             report['complete']=True
     except Exception as exc:
         report['error']=str(exc);raise
@@ -156,6 +166,7 @@ if __name__=='__main__':
     for name in ('candidate','audit','review','output'):p.add_argument('--'+name,type=pathlib.Path)
     p.add_argument('--scanner',type=pathlib.Path)
     p.add_argument('--physical',action='store_true')
+    p.add_argument('--retain',action='store_true')
     p.add_argument('--self-test',action='store_true');a=p.parse_args()
     if a.self_test:unittest.main(argv=[sys.argv[0]])
     else:run(a)
