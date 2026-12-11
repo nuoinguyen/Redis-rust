@@ -495,7 +495,7 @@ impl Transaction for DiskTransaction {
     fn stage_entry(&self,quota:u64,key:&[u8],entry:&Entry)->Result<Stage>{
         self.checked(||mutate_one(quota,&self.tx,key,entry))
     }
-    fn prune_expired(&self,_quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
+    fn prune_expired_bounded(&self,_quota:u64,candidates:&[ExpiryCandidate],now:u64,max_deleted_bytes:u64)->Result<(Vec<Vec<u8>>,bool)>{
         self.checked(||{
             anyhow::ensure!(candidates.len()<=4096,"expiry batch too large");
             if candidates.is_empty(){return Ok((Vec::new(),false));}
@@ -506,19 +506,23 @@ impl Transaction for DiskTransaction {
             let mut used=before;
             let mut deleted=Vec::new();
             let mut dirty=false;
+            let mut remaining=max_deleted_bytes;
             let mut index_key=Vec::new();
             for (candidate,key) in candidates{
                 anyhow::ensure!(*candidate!=0&&key.len()<=4096,"invalid expiry candidate");
-                let current=table.get(key.as_slice())?.map(|v|metadata(key,v.value()).map(|m|m.expires_ms)).transpose()?.flatten();
+                let current=table.get(key.as_slice())?.map(|v|metadata(key,v.value())).transpose()?;
                 index_key.clear();
                 index_key.extend_from_slice(&candidate.to_be_bytes());
                 index_key.extend_from_slice(key);
-                if current==Some(*candidate){
+                if let Some(current)=current.filter(|m|m.expires_ms==Some(*candidate)){
                     if *candidate>now{continue;}
+                    let charge=current.logical_bytes;
+                    if !deleted.is_empty()&&charge>remaining{break;}
+                    remaining=remaining.saturating_sub(charge);
+                    used=used.checked_sub(charge).ok_or_else(||anyhow!("quota underflow"))?;
                     anyhow::ensure!(index.remove(index_key.as_slice())?.is_some(),"missing expiry index");
                     let old=table.remove(key.as_slice())?.ok_or_else(||anyhow!("missing expired entry"))?;
-                    let charge=(key.len()+old.value().len()) as u64;
-                    used=used.checked_sub(charge).ok_or_else(||anyhow!("quota underflow"))?;
+                    anyhow::ensure!((key.len()+old.value().len()) as u64==charge,"expired entry size changed");
                     deleted.push(key.clone());dirty=true;
                 }else{
                     // A renewed/deleted key or duplicate candidate can only

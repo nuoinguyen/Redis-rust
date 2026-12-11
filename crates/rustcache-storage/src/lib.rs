@@ -78,7 +78,15 @@ pub trait Transaction:Sized {
     }
     /// Stage removal of expired entries and stale expiry-index rows.
     /// Return deleted keys and whether anything changed.
-    fn prune_expired(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>;
+    fn prune_expired(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
+        self.prune_expired_bounded(quota,candidates,now,u64::MAX)
+    }
+    /// Limit logical bytes of expired entries removed in one transaction.
+    /// Stop before the next matching live-storage row would exceed the
+    /// budget, except allow one oversized first row to guarantee progress.
+    /// Stale index removal is bounded by candidate count, not payload bytes.
+    /// Deferred candidates remain indexed for the next cleanup pass.
+    fn prune_expired_bounded(&self,quota:u64,candidates:&[ExpiryCandidate],now:u64,max_deleted_bytes:u64)->Result<(Vec<Vec<u8>>,bool)>;
     fn commit(self)->Result<()>;
 }
 /// Backend capabilities. Read helpers use a single consistent snapshot.

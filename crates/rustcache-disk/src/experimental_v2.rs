@@ -820,7 +820,7 @@ impl Transaction for ExperimentalTransaction{
             Ok((last,count))
         })
     }
-    fn prune_expired(&self,_quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
+    fn prune_expired_bounded(&self,_quota:u64,candidates:&[ExpiryCandidate],now:u64,max_deleted_bytes:u64)->Result<(Vec<Vec<u8>>,bool)>{
         self.checked(||{
             ensure!(candidates.len()<=4096,"expiry batch too large");
             if candidates.is_empty(){return Ok((Vec::new(),false));}
@@ -832,6 +832,7 @@ impl Transaction for ExperimentalTransaction{
             let mut used=before;
             let mut deleted=Vec::new();
             let mut dirty=false;
+            let mut remaining=max_deleted_bytes;
             let mut scratch=None;
             let mut index=Vec::new();
             for(ts,id)in candidates{
@@ -843,7 +844,10 @@ impl Transaction for ExperimentalTransaction{
                         if *ts>now{continue;}
                         // The current write snapshot still matches the
                         // candidate. Validate quota and index before deleting.
-                        used=used.checked_sub(charge(id,len)).ok_or_else(||anyhow::anyhow!("quota underflow"))?;
+                        let logical=charge(id,len);
+                        if !deleted.is_empty()&&logical>remaining{break;}
+                        remaining=remaining.saturating_sub(logical);
+                        used=used.checked_sub(logical).ok_or_else(||anyhow::anyhow!("quota underflow"))?;
                         ensure!(t.remove(index.as_slice())?.is_some(),"missing expiry index");
                         let count=parts(len,self.chunk);
                         if count!=0{

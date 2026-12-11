@@ -10,6 +10,8 @@ use rustcache_metrics::Metrics;
 use std::{collections::{BTreeMap,BTreeSet,BinaryHeap,hash_map::RandomState},hash::{Hash,Hasher},sync::{Arc,Mutex,MutexGuard,RwLock,atomic::{AtomicBool,Ordering}},time::Instant};
 const SHARDS:usize=64;
 const MAX_RESPONSE:usize=8*1024*1024;
+// Bound logical deletion work, not redb's physical I/O or allocator RSS.
+const TTL_CLEANUP_BYTES:u64=32*1024*1024;
 // Keep a single shard guard inline. Multi-key requests still acquire unique
 // shards in ascending order and hold them until the whole operation ends.
 enum ShardGuards<'a>{
@@ -692,7 +694,7 @@ impl<B:Backend> Store<B> {
         let _writer=self.lock_writer()?;
         self.ensure_healthy()?;
         let tx=self.precommit(self.db.begin())?;
-        let (deleted,dirty)=self.precommit(tx.prune_expired(self.quota,&keys,now))?;
+        let (deleted,dirty)=self.precommit(tx.prune_expired_bounded(self.quota,&keys,now,TTL_CLEANUP_BYTES))?;
         if !dirty {return Ok(0);}
         self.commit_measured(tx)?;
         if let Some(cache)=&self.cache {
@@ -874,6 +876,49 @@ fn precommit_failure_contract<B:Backend>(store:&Store<B>)->Result<()>{
     Ok(())
 }
 #[cfg(test)]
+fn bounded_ttl_cleanup_contract<B:Backend>(store:&Store<B>)->Result<()>{
+    let value=Bytes::from(vec![42;4*1024*1024]);
+    let entry=Entry{value:value.clone(),expires_ms:Some(1)};
+    // Seed nine maximum-sized expired entries in independent transactions.
+    for i in 0..9{
+        let key=format!("expired:{i}");
+        let tx=store.db.begin()?;
+        assert_eq!(tx.stage_entry(store.quota,key.as_bytes(),&entry)?,Stage::Applied);
+        tx.commit()?;
+    }
+    store.mset(&[b"live".as_slice(),b"keep".as_slice()])?;
+    let before=store.db.verify()?;
+    let commits=store.metrics.commit_attempts.load(Ordering::Relaxed);
+    assert_eq!(before.ttl_entries,9);
+    assert_eq!(store.cleanup_expired(4096)?,7);
+    let middle=store.db.verify()?;
+    assert_eq!(middle.ttl_entries,2);
+    assert_eq!(middle.entries,3);
+    assert!(before.logical_bytes-middle.logical_bytes<=TTL_CLEANUP_BYTES);
+    assert_eq!(store.db.expiry_candidates(now_ms(),4096)?,vec![(1,b"expired:7".to_vec()),(1,b"expired:8".to_vec())]);
+    assert_eq!(store.cleanup_expired(4096)?,2);
+    let after=store.db.verify()?;
+    assert_eq!(after.ttl_entries,0);assert_eq!(after.entries,1);
+    assert_eq!(store.metrics.expired.load(Ordering::Relaxed),9);
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits+2);
+    assert_eq!(store.cleanup_expired(4096)?,0);
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits+2);
+    assert_eq!(store.inspect(b"live",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"keep");
+    // A caller with a tiny budget still makes progress on one row.
+    for k in [b"a",b"b"]{
+        let tx=store.db.begin()?;
+        assert_eq!(tx.stage_entry(store.quota,k,&Entry{value:Bytes::from_static(b"x"),expires_ms:Some(1)})?,Stage::Applied);tx.commit()?;
+    }
+    let keys=store.db.expiry_candidates(1,2)?;
+    let tx=store.db.begin()?;
+    assert_eq!(tx.prune_expired_bounded(store.quota,&keys,1,1)?,(vec![b"a".to_vec()],true));
+    tx.commit()?;
+    assert_eq!(store.db.expiry_candidates(1,2)?,vec![(1,b"b".to_vec())]);
+    assert_eq!(store.cleanup_expired(4096)?,1);
+    assert_eq!(store.db.verify()?,after);
+    Ok(())
+}
+#[cfg(test)]
 fn duplicate_mset_copy_contract<B:Backend>(store:&Store<B>)->Result<()>{
     use std::cell::Cell;
     struct Arg<'a>{bytes:&'a [u8],reads:Cell<usize>}
@@ -1021,6 +1066,16 @@ mod v2_integration_tests{
         let(_root,path)=create("borrowed-read-inline-shards")?;
         let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
         hybrid_borrowed_read_and_inline_shards_contract(&mut store)
+    }
+    #[test]
+    fn v2_online_ttl_cleanup_has_logical_byte_budget()->Result<()>{
+        let(_root,path)=create("bounded-ttl-cleanup")?;
+        let store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,64*1024*1024,0,false)?;
+        bounded_ttl_cleanup_contract(&store)?;
+        let before=store.db.verify()?;drop(store);
+        let reopened=Store::open_v2(path.to_str().unwrap(),8*1024*1024,0,64*1024*1024,0,false)?;
+        assert_eq!(reopened.db.verify()?,before);
+        Ok(())
     }
     #[test]
     fn v2_precommit_failure_is_distinct_from_quota_and_commit()->Result<()>{
@@ -1451,6 +1506,19 @@ mod integrity_tests {
         let result=(||->Result<()>{
             let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024*1024,16*1024*1024,0,false)?;
             hybrid_borrowed_read_and_inline_shards_contract(&mut store)
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn v1_online_ttl_cleanup_has_logical_byte_budget()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-bounded-ttl-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let store=Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,64*1024*1024,0,false)?;
+            bounded_ttl_cleanup_contract(&store)?;
+            let before=store.db.verify()?;drop(store);
+            let reopened=Store::open(path.to_str().unwrap(),8*1024*1024,0,64*1024*1024,0,false)?;
+            assert_eq!(reopened.db.verify()?,before);
+            Ok(())
         })();
         let _=std::fs::remove_file(path);result
     }
