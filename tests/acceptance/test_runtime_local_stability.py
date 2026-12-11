@@ -43,6 +43,17 @@ class Tests(unittest.TestCase):
                 raw_sha256=hashlib.sha256(raw).hexdigest(),duration_seconds=65,metrics=validate_raw(x,65))
             file=root/'local-stability.json';file.write_text(json.dumps(w))
             self.assertEqual(review(root)['status'],'RAW_CONTENT_VALIDATED')
+            self.assertEqual(review(root)['host_space_guard']['status'],'NOT_RECORDED')
+            w['host_guard_reserve_bytes']=20*GIB;file.write_text(json.dumps(w))
+            with self.assertRaises(ValueError):review(root)
+            w['host_space_guard']=dict(status='OBSERVED_ABOVE_RESERVE',reserve_bytes=20*GIB,
+                minimum_observed_free_bytes=20*GIB+1,samples=3,interval_seconds=2,
+                hardware_attestation='NOT_VERIFIED')
+            file.write_text(json.dumps(w))
+            self.assertEqual(review(root)['host_space_guard'],w['host_space_guard'])
+            w['host_space_guard']['reserve_bytes']=21*GIB;file.write_text(json.dumps(w))
+            with self.assertRaises(ValueError):review(root)
+            w['host_space_guard']['reserve_bytes']=20*GIB
             w['docker_resources_after']['volumes'].append('leftover');file.write_text(json.dumps(w))
             with self.assertRaises(ValueError):review(root)
     def test_register(self):

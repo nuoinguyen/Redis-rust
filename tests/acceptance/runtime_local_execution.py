@@ -134,7 +134,7 @@ def run(a):
             'experiment_source_sha':EXPERIMENT_SHA,'experiment_run_id':EXPERIMENT_RUN,
             'status':'INCOMPLETE','profiles':[],'evidence_verification':'NOT_RUN',
             'resource_cleanup':'NOT_RUN','image_retention':'verified image retained for reuse',
-            'peak_tolerance_mib':a.peak_tolerance_mib}
+            'peak_tolerance_mib':a.peak_tolerance_mib,'host_guard_reserve_bytes':a.reserve_gib*GIB}
     def save(rows=None):
         if rows is not None:report['profiles']=rows
         tmp=output/'local-acceptance.tmp'

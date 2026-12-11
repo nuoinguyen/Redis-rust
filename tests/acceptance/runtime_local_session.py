@@ -5,7 +5,7 @@ No paid infrastructure, automatic deployment, or removal of unknown resources.
 """
 import argparse,json,os,pathlib,subprocess,sys
 from runtime_prune_full_scale import SHA,PHYSICAL_IMAGE,cmd,require,require_assertions,report_snapshot
-from runtime_local_acceptance import PROFILES,exact
+from runtime_local_acceptance import PROFILES,GIB,exact
 from runtime_local_analysis import analyze
 from runtime_local_stability import DURATIONS,review as review_stability
 from runtime_local_comparison_review import review as review_native
@@ -129,6 +129,9 @@ def run(a,launch=child):
             code=launch('runtime_local_execution.py',args,output/'dataset.log')
             require(code in (0,2),'dataset subprocess failed: '+str(code))
             result=analyze(dataset)
+            exact(result['host_guard_reserve_bytes'],20*GIB,'session dataset host reserve')
+            require(all(r['host_space_guard']['status']=='OBSERVED_ABOVE_RESERVE' for r in result['results']),
+                    'missing dataset host guard observation')
             return dict(status=classify_dataset(result,code,a.max_level),exit_code=code,
                 wrapper_sha256=result['wrapper_sha256'],completed_profiles=[r['level'] for r in result['results']])
         if name=='stability':
@@ -138,6 +141,8 @@ def run(a,launch=child):
                 '--retained-evidence',evidence,'--seconds',a.seconds],output/'stability.log')
             require(code==0,'stability subprocess failed: '+str(code))
             result=review_stability(stability)
+            exact(result['host_guard_reserve_bytes'],20*GIB,'session stability host reserve')
+            exact(result['host_space_guard']['status'],'OBSERVED_ABOVE_RESERVE','stability host guard')
             exact(result['metrics']['duration_seconds'],a.seconds,'requested stability duration')
             return dict(status='PASS_CONTENT',exit_code=code,wrapper_sha256=result['wrapper_sha256'])
         if name=='native':

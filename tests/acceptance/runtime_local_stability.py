@@ -8,7 +8,7 @@ from runtime_local_execution import daemon_identity,check_inventory,probe_volume
 from runtime_local_analysis import safe_read,same_value
 from v2_release_gate import mixed_detail
 from evidence import validate_mixed
-from runtime_local_guard import guarded_run
+from runtime_local_guard import guarded_run,validate_host_guard
 
 DURATIONS=(65,300,1800)
 VOLUME_FLOOR=5*GIB
@@ -75,10 +75,16 @@ def review(root):
     exact(w['raw_sha256'],digest,'raw digest')
     result=validate_raw(raw,w['duration_seconds'])
     same_value(w['metrics'],result,'reconstructed stability metrics')
+    if 'host_guard_reserve_bytes' in w:
+        exact(w['host_guard_reserve_bytes'],20*GIB,'stability host reserve')
+        require('host_space_guard' in w,'missing host guard observation')
+    guard=(validate_host_guard(w['host_space_guard'],20*GIB) if 'host_space_guard' in w
+           else {'status':'NOT_RECORDED'})
     return dict(scope='LOCAL_STABILITY_CONTENT_ONLY',status='RAW_CONTENT_VALIDATED',
         wrapper_sha256=h,raw_sha256=digest,candidate_sha=SHA,image_id=PHYSICAL_IMAGE,
         provenance='RECORDED_NOT_RECHECKED',hardware_attestation='NOT_VERIFIED',
-        release_authorized=False,metrics=result)
+        release_authorized=False,metrics=result,host_space_guard=guard,
+        host_guard_reserve_bytes=w.get('host_guard_reserve_bytes'))
 
 def run(a):
     require_assertions()
@@ -99,6 +105,7 @@ def run(a):
     w=dict(schema=1,scope='LOCAL_STABILITY_ONLY',candidate_sha=SHA,image_id=PHYSICAL_IMAGE,
         experiment_source_sha=EXPERIMENT_SHA,experiment_run_id=EXPERIMENT_RUN,duration_seconds=a.seconds,
         release_authorized=False,complete=False,resource_cleanup='NOT_RUN',evidence_verification='NOT_RUN',
+        host_guard_reserve_bytes=20*GIB,
         image_retention='verified image retained for reuse')
     def save():
         tmp=output/'local-stability.tmp'

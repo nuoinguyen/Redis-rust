@@ -13,6 +13,24 @@ def observe(path,device,reserve):
     require(free>=reserve,'host free space fell below reserved minimum')
     return free
 
+def validate_host_guard(value,reserve_bytes=None):
+    """Validate recorded observations, never attest actual disk capacity."""
+    require(type(value) is dict and set(value)=={'status','reserve_bytes',
+        'minimum_observed_free_bytes','samples','interval_seconds','hardware_attestation'},
+        'invalid host guard fields')
+    require(value['status']=='OBSERVED_ABOVE_RESERVE' and
+        value['hardware_attestation']=='NOT_VERIFIED','invalid host guard status')
+    reserve=value['reserve_bytes'];minimum=value['minimum_observed_free_bytes']
+    require(type(reserve) is int and 20*1024**3<=reserve<=1024*1024**3,
+        'invalid recorded host reserve')
+    require(reserve_bytes is None or reserve==reserve_bytes,'host reserve mismatch')
+    require(type(minimum) is int and minimum>=reserve,'recorded host reserve breach')
+    require(type(value['samples']) is int and value['samples']>=3,'insufficient host guard samples')
+    interval=value['interval_seconds']
+    require(type(interval) in (int,float) and math.isfinite(interval) and 0<interval<=5,
+        'invalid recorded host guard interval')
+    return dict(value)
+
 def guarded_run(argv,*,cwd,env,stdout,timeout,host_path,reserve_bytes,
                 interval=2,grace=120):
     require(type(reserve_bytes) is int and reserve_bytes>0,'invalid host reserve')

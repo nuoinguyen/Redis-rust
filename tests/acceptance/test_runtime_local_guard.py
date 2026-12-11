@@ -1,6 +1,6 @@
 import os,pathlib,subprocess,sys,tempfile,unittest
 from unittest.mock import patch
-from runtime_local_guard import guarded_run,observe
+from runtime_local_guard import guarded_run,observe,validate_host_guard
 
 class Tests(unittest.TestCase):
     def test_real_child(self):
@@ -29,6 +29,19 @@ class Tests(unittest.TestCase):
                     guarded_run([sys.executable,'-E','-c','raise SystemExit(7)'],
                         cwd=root,env=os.environ.copy(),stdout=log,timeout=10,
                         host_path=root,reserve_bytes=1,interval=.05)
+    def test_recorded_guard_validation(self):
+        reserve=20*1024**3
+        valid=dict(status='OBSERVED_ABOVE_RESERVE',reserve_bytes=reserve,
+            minimum_observed_free_bytes=reserve+1,samples=3,interval_seconds=2,
+            hardware_attestation='NOT_VERIFIED')
+        self.assertEqual(validate_host_guard(valid,reserve),valid)
+        for change in ({'minimum_observed_free_bytes':reserve-1},{'reserve_bytes':1},
+                       {'samples':2},{'samples':True},{'interval_seconds':True},
+                       {'interval_seconds':float('nan')},{'hardware_attestation':'PASS'},
+                       {'status':'PASS'},{'unexpected':1}):
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                validate_host_guard(dict(valid,**change),reserve)
+        with self.assertRaises(ValueError):validate_host_guard(valid,reserve+1)
     def test_observe(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp)

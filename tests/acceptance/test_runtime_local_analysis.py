@@ -57,6 +57,23 @@ class Tests(unittest.TestCase):
             p.write_text(json.dumps(w))
             raw=root/'L0'/'dataset.raw.json';raw.write_bytes(raw.read_bytes()+b' ')
             with self.assertRaises(ValueError):analyze(root)
+    def test_guard_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)/'run';w=write(root,['L0'])
+            self.assertEqual(analyze(root)['results'][0]['host_space_guard']['status'],'NOT_RECORDED')
+            p=root/'local-acceptance.json';reserve=20*1024**3
+            w['host_guard_reserve_bytes']=reserve
+            p.write_text(json.dumps(w))
+            with self.assertRaises(ValueError):analyze(root)
+            guard=dict(status='OBSERVED_ABOVE_RESERVE',reserve_bytes=reserve,
+                minimum_observed_free_bytes=reserve+1,samples=3,interval_seconds=2,
+                hardware_attestation='NOT_VERIFIED')
+            w['profiles'][0]['result']['host_space_guard']=guard
+            p.write_text(json.dumps(w))
+            self.assertEqual(analyze(root)['results'][0]['host_space_guard'],guard)
+            guard['minimum_observed_free_bytes']=reserve-1
+            p.write_text(json.dumps(w))
+            with self.assertRaises(ValueError):analyze(root)
     def test_repeat(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp)/'run';write(root,['L0'])

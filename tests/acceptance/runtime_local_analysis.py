@@ -8,6 +8,7 @@ import argparse,json,math,pathlib
 from runtime_prune_full_scale import (SHA,PHYSICAL_IMAGE,EXPERIMENT_SHA,EXPERIMENT_RUN,
     report_snapshot,require_assertions,require,resource_delta,validate_resource_cleanup)
 from runtime_local_acceptance import PROFILES,MIB,profile,exact,integer,validate_raw
+from runtime_local_guard import validate_host_guard
 
 def finite(value,name):
     require(type(value) in (int,float) and math.isfinite(value) and value>=0,'invalid '+name)
@@ -104,6 +105,10 @@ def analyze(root):
     exact(platform['native_performance_claim'],False,'native performance claim')
     for k in ('NCPU','MemTotal'):integer(docker[k],k,1)
     environment={'platform':platform,'docker':docker,'peak_tolerance_mib':tolerance}
+    reserve=wrapper.get('host_guard_reserve_bytes')
+    if 'host_guard_reserve_bytes' in wrapper:
+        integer(reserve,'host guard reserve',20*1024**3)
+        require(reserve<=1024*1024**3,'invalid host guard reserve')
     results=[]
     for r in rows:
         if r['status']!='PASS':continue
@@ -120,6 +125,10 @@ def analyze(root):
         row=metrics(raw,level,tolerance)
         for k in ('peak_bytes','allocated_file_bytes','logical_bytes'):
             exact(reported[k],row[k],k)
+        if reserve is not None or 'host_space_guard' in reported:
+            require('host_space_guard' in reported,'missing host guard observation')
+            row['host_space_guard']=validate_host_guard(reported['host_space_guard'],reserve)
+        else:row['host_space_guard']={'status':'NOT_RECORDED'}
         row['raw_sha256']=digest;results.append(row)
     trends=[]
     for left,right in zip(results,results[1:]):
@@ -135,6 +144,7 @@ def analyze(root):
         wrapper_sha256=wrapper_hash,candidate_sha=SHA,image_id=PHYSICAL_IMAGE,
         provenance='RECORDED_NOT_RECHECKED',hardware_attestation='NOT_VERIFIED',
         performance_policy='NOT_EVALUATED',environment=environment,
+        host_guard_reserve_bytes=reserve,
         results=results,trends=trends,
         unexecuted_profiles=[{'level':r['level'],'status':r['status']} for r in rows if r['status']!='PASS'],
         caveats=['Observations are diagnostic, not approved thresholds or causal bottleneck findings.',
