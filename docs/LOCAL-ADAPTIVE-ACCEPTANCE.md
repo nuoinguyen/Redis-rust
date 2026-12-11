@@ -44,3 +44,18 @@ python3 -E -B tests/acceptance/runtime_local_analysis.py \
 Analysis is read-only with respect to evidence. It revalidates each completed raw report, checks its hash against the wrapper, reconstructs the wrapper metrics and checks both per-case and final Docker inventories. Only a valid completed prefix followed by a resource skip can contribute partial-run trends; failed or unfinished wrappers are not eligible. It records P50/P95/P99/max, write/read records per second (each record carries one MiB), cgroup peak/cap, dataset/cap and allocated/apparent/logical ratios. The 90% memory observation is diagnostic, not a new acceptance threshold. Fixed-cap and changed-configuration trends are distinguished. It does not claim physical disk write amplification or a causal bottleneck.
 
 For a separate same-image repeat add `--reference ../previous-run`. Identical wrapper/raw digests, changed recorded environment or disjoint profiles are rejected. Matching metadata is not proof of identical hardware; repeat comparison is not a comparison of different code candidates. No production authorization or new performance policy. Historical live provenance is checked as recorded, not independently contacted by this read-only analyzer. Redis-vs-RustCache and genuine candidate A/B performance measurement are separate remaining work; do not label same-image repeat as either.
+
+## Stage 4 — native local Redis comparison (Linux only)
+
+The Batch 03 contract CI exposed a shared-object test-fixture issue: mutating a case inventory also mutated the before/after inventory. Use independent copies to exercise actual cleanup mismatch detection. No production validator weakened.
+
+Reuse the frozen native matrix workload and V2 row validator, but not the official NVMe host gate. Requires an isolated Linux host or Linux VM with /proc, existing Redis and Rust tooling/cached Cargo dependencies, at least 4 available CPUs, 4 GiB available memory and 20 GiB reserve plus build/data space. No dependency installation or paid infrastructure is initiated; Cargo builds offline. Use a new empty data directory outside checkout/output.
+
+```sh
+mkdir -m 700 ../local-native-data
+python3 -E -B tests/acceptance/runtime_local_comparison.py \
+  --candidate ../rustcache-frozen --data-root ../local-native-data \
+  --output ../local-native-comparison-new --confirm-isolated-local
+```
+
+12 cases per repeat: Redis AOF always, V2 disk, V2 hybrid; hot80 and uniform; pipeline 1 and 16; 2 clients, 256 keys, 4 KiB values, 1024 operations. Default 1 repeat, optional 3 with rotating engine order. Validate exact executable SHA before and after restart, deterministic workload/recovery and per-case raw hashes. Record median/min/max throughput, P99, process HWM and allocation ratios against Redis. Native processes are not subject to a common cgroup cap; do not infer equal memory pressure or power-loss equivalence. No direct NVMe claim or exact container image identity. No code-change speedup claim. Build and cases use the existing Linux process-group supervisor. Failed cases preserve remaining files for manual inspection; do not prune unknown files. Real execution remains required; unit tests validate planning and aggregation only.

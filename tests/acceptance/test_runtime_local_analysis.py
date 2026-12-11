@@ -9,7 +9,7 @@ def write(root,levels,partial=False):
         experiment_source_sha=EXPERIMENT_SHA,experiment_run_id=EXPERIMENT_RUN,image_id=PHYSICAL_IMAGE,
         evidence_verification='PASS',provenance_verification='LIVE_GITHUB_PASS',resource_cleanup='PASS',
         status='PARTIAL_OR_BLOCKED' if partial else 'PASS_REQUESTED_PROFILES',peak_tolerance_mib=0,
-        docker_resources_before=inv,docker_resources_after=inv,
+        docker_resources_before=copy.deepcopy(inv),docker_resources_after=copy.deepcopy(inv),
         platform={'host':'x86_64','daemon':'amd64','image':'amd64','architecture_mismatch':False,'native_performance_claim':False},
         initial_preflight={'docker':{'NCPU':4,'MemTotal':4*1024*MIB}},profiles=[])
     for level in levels:
@@ -18,7 +18,7 @@ def write(root,levels,partial=False):
         x=fixture(level);folder=root/level;folder.mkdir()
         raw=json.dumps(x).encode();(folder/'dataset.raw.json').write_bytes(raw)
         row=validate_raw(x,level,0);m=metrics(x,level,0)
-        row.update(raw_sha256=hashlib.sha256(raw).hexdigest(),resource_cleanup='PASS',docker_resources_after=inv,
+        row.update(raw_sha256=hashlib.sha256(raw).hexdigest(),resource_cleanup='PASS',docker_resources_after=copy.deepcopy(inv),
                    **{k:m[k] for k in ('peak_bytes','allocated_file_bytes','logical_bytes')})
         wrapper['profiles'].append({'level':level,'status':'PASS','result':row})
     (root/'local-acceptance.json').write_text(json.dumps(wrapper))

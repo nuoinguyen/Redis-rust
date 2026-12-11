@@ -23,6 +23,7 @@ jobs:
       - run: python3 -E -B tests/acceptance/test_runtime_local_acceptance.py
       - run: python3 -E -B tests/acceptance/test_runtime_local_execution.py
       - run: python3 -E -B tests/acceptance/test_runtime_local_analysis.py
+      - run: python3 -E -B tests/acceptance/test_runtime_local_comparison.py
   verified-evidence:
     needs: contract
     runs-on: ubuntu-24.04
