@@ -28,6 +28,9 @@ jobs:
         run: cargo test --locked -p rustcache-server --features experimental-v2 runtime_probe::tests
       - name: Controlled transaction crash boundary evidence
         run: cargo test --locked -p rustcache-disk --test crash_boundary -- --nocapture
+      - name: Controlled V2 transaction crash boundary evidence
+        timeout-minutes: 5
+        run: cargo test --locked -p rustcache-disk --features experimental-v2 --test crash_boundary_v2 -- --nocapture
       - run: cargo build --locked
       - name: Offline backup and restore regression
         timeout-minutes: 5
