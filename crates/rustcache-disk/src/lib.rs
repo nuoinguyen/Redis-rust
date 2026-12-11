@@ -605,9 +605,9 @@ mod tests {
             let disk=Disk::open(name,8*1024*1024)?;
             let seeds=[std::collections::hash_map::RandomState::new(),std::collections::hash_map::RandomState::new()];
             let a=vec![0,255,1];let b=vec![0,255,2];
-            let payload=bytes::Bytes::from(vec![42;1024*1024]);
-            let original=Entry{value:payload.clone(),expires_ms:Some(1000)};
-            let stable=Entry{value:bytes::Bytes::from_static(b""),expires_ms:None};
+            let original=Entry{value:vec![42;1024*1024].into(),expires_ms:Some(1000)};
+            let payload=original.value.clone();
+            let stable=Entry{value:Vec::new().into(),expires_ms:None};
             let seed=Mutations::from([(a.clone(),Some(original.clone())),(b.clone(),Some(stable.clone()))]);
             let tx=disk.begin()?;assert_eq!(tx.stage(8*1024*1024,&seed)?,Stage::Applied);tx.commit()?;
             let before=verify_content(&disk.db,Some(&seeds))?;
@@ -615,7 +615,7 @@ mod tests {
             assert_eq!(verify_content(&disk.db,Some(&seeds))?,before);
             for mode in 0..3{
                 let changes=match mode{
-                    0=>Mutations::from([(a.clone(),Some(Entry{value:bytes::Bytes::from(vec![43;payload.len()]),expires_ms:Some(1000)}))]),
+                    0=>Mutations::from([(a.clone(),Some(Entry{value:vec![43;payload.len()].into(),expires_ms:Some(1000)}))]),
                     1=>Mutations::from([(a.clone(),Some(Entry{value:payload.clone(),expires_ms:Some(2000)}))]),
                     _=>Mutations::from([(a.clone(),None),(vec![0,255,3],Some(original.clone()))]),
                 };

@@ -9,6 +9,28 @@ import argparse, contextlib, fcntl, hashlib, json, os, pathlib, re, shutil, stat
 CHUNK=1024*1024
 def require(ok,msg):
     if not ok:raise ValueError(msg)
+def unique_object(pairs):
+    result={}
+    for key,value in pairs:
+        require(key not in result,'duplicate manifest field: '+key)
+        result[key]=value
+    return result
+def digest_valid(value):
+    return isinstance(value,str) and re.fullmatch('[0-9a-f]{64}',value) is not None
+def validate_manifest(m,sha,storage_format):
+    require(isinstance(m,dict),'invalid manifest object')
+    require(type(m.get('schema')) is int and m['schema']==1 and m.get('complete') is True and m.get('candidate_sha')==sha,'invalid backup identity')
+    require(m.get('storage_format','v1')==storage_format,'backup storage format mismatch')
+    require(type(m.get('backup_bytes')) is int and m['backup_bytes']>0,'invalid backup length')
+    for field in ('binary_sha256','backup_sha256'):
+        require(digest_valid(m.get(field)),'invalid '+field)
+    source=m.get('source_copy')
+    require(isinstance(source,dict) and type(source.get('bytes')) is int and source['bytes']>0 and digest_valid(source.get('sha256')),'invalid source copy identity')
+    values=m.get('integrity')
+    require(isinstance(values,dict) and set(values)=={'entries','ttl_entries','logical_bytes'},'invalid integrity fields')
+    require(all(type(v) is int and v>=0 for v in values.values()),'invalid integrity values')
+    require(values['ttl_entries']<=values['entries'],'invalid integrity counts')
+    require(type(m.get('page_cache_mib')) is int and 1<=m['page_cache_mib']<=512,'invalid recorded maintenance cache')
 def sync_dir(path):
     fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
     try:os.fsync(fd)
@@ -30,6 +52,7 @@ def hash_file(path):
         before=identity(os.fstat(src.fileno()))
         while block:=src.read(CHUNK):h.update(block)
         require(identity(os.fstat(src.fileno()))==before,'file changed during hashing')
+        require(identity(os.stat(path,follow_symlinks=False))==before,'file path changed during hashing')
     return h.hexdigest()
 def copy_file(source,dest,lock=False):
     h=hashlib.sha256();count=0
@@ -73,16 +96,20 @@ def backup(binary,source,directory,page,sha,storage_format='v1'):
     binary=binary.resolve(strict=True);source=source.absolute();directory=directory.absolute()
     # Exclusive new directory. Manifest written last, incomplete backups
     # cannot be accepted. Never delete a pre-existing directory.
+    checker_digest=hash_file(binary)
     directory.mkdir(mode=0o700)
     try:
         dest=directory/'database.redb'
         copied=copy_file(source,dest,True)
         require(hash_file(dest)==copied['sha256'],'backup copy checksum mismatch')
+        require(hash_file(binary)==checker_digest,'checker binary changed before verification')
         summary=verify(binary,dest,page,storage_format)
+        require(hash_file(binary)==checker_digest,'checker binary changed during verification')
         manifest={'schema':1,'storage_format':storage_format,'candidate_sha':sha,'complete':True,'scope':'operator-stopped offline backup',
                   'source_copy':copied,'backup_bytes':dest.stat().st_size,'backup_sha256':hash_file(dest),
-                  'binary_sha256':hash_file(binary),'integrity':summary,'page_cache_mib':page,
+                  'binary_sha256':checker_digest,'integrity':summary,'page_cache_mib':page,
                   'created_unix_seconds':int(time.time())}
+        validate_manifest(manifest,sha,storage_format)
         write_manifest(directory/'manifest.json',manifest)
         sync_dir(directory);sync_dir(directory.parent)
         return manifest
@@ -96,11 +123,9 @@ def restore(binary,directory,dest,sha,page,storage_format='v1'):
     with source_file(directory/'manifest.json') as src:
         raw=src.read(65537)
     require(len(raw)<=65536,'manifest too large')
-    m=json.loads(raw)
-    require(type(m['schema']) is int and m['schema']==1 and m['complete'] is True and m['candidate_sha']==sha,'invalid backup identity')
-    require(m.get('storage_format','v1')==storage_format,'backup storage format mismatch')
+    m=json.loads(raw,object_pairs_hook=unique_object)
+    validate_manifest(m,sha,storage_format)
     require(m['binary_sha256']==hash_file(binary),'checker binary differs from backup')
-    require(type(m['backup_bytes']) is int and m['backup_bytes']>0,'invalid backup length')
     # Private temporary directory on the destination filesystem. Hard-link
     # publication is atomic and refuses replacement even if destination
     # appeared during verification. No production path is opened for writes.
@@ -108,11 +133,19 @@ def restore(binary,directory,dest,sha,page,storage_format='v1'):
         staged=pathlib.Path(tmp)/'database.redb'
         copied=copy_file(directory/'database.redb',staged)
         require(copied['bytes']==m['backup_bytes'] and copied['sha256']==m['backup_sha256'],'backup checksum mismatch')
+        require(m['binary_sha256']==hash_file(binary),'checker binary changed before verification')
         summary=verify(binary,staged,page,storage_format)
+        require(m['binary_sha256']==hash_file(binary),'checker binary changed during verification')
         require(summary==m['integrity'],'restored integrity summary differs')
         digest=hash_file(staged)
         os.link(staged,dest,follow_symlinks=False)
-        sync_dir(dest.parent)
+        try:
+            sync_dir(dest.parent)
+        except OSError as e:
+            # The link is visible but durability is unknown. Never delete a
+            # published destination on an ambiguous fsync failure or retry
+            # over it. Require operator inspection before activation.
+            raise RuntimeError('restore published but directory durability uncertain; verify destination before activation') from e
     return {'candidate_sha':sha,'storage_format':storage_format,'complete':True,'backup_sha256':m['backup_sha256'],
             'restored_sha256':digest,'integrity':summary,'scope':'offline restore to new path; no automatic activation'}
 def main():

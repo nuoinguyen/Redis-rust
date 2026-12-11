@@ -1,10 +1,55 @@
-import fcntl,os,pathlib,sys,tempfile,time,unittest
+import fcntl,json,os,pathlib,sys,tempfile,time,unittest
+from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from support import BIN,Client,start,init_v2
 from offline_backup import backup,restore,hash_file
 SHA='a'*40
 FMT=os.getenv('RUSTCACHE_TEST_FORMAT','v1')
 class BackupTests(unittest.TestCase):
+    def test_manifest_and_checker_identity_fail_before_publication(self):
+        # Exercise the real copy/hash/publication path with a controlled
+        # checker, without pretending the fixture is a valid redb database.
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);source=root/'source';checker=root/'checker';archive=root/'backup'
+            source.write_bytes(b'fixture data');checker.write_bytes(b'checker version one')
+            summary={'entries':1,'ttl_entries':0,'logical_bytes':12}
+            with patch('offline_backup.verify',return_value=summary):
+                m=backup(checker,source,archive,8,SHA,FMT)
+            manifest=archive/'manifest.json'
+            invalid=[dict(m,backup_bytes=True),dict(m,backup_sha256='bad'),
+                     dict(m,source_copy={'bytes':True,'sha256':m['backup_sha256']}),
+                     dict(m,integrity=dict(summary,entries=True)),
+                     dict(m,integrity=dict(summary,ttl_entries=2)),
+                     dict(m,page_cache_mib=True)]
+            with patch('offline_backup.verify') as verify:
+                for i,record in enumerate(invalid):
+                    manifest.write_text(json.dumps(record))
+                    target=root/f'invalid-{i}'
+                    with self.assertRaises(ValueError):restore(checker,archive,target,SHA,8,FMT)
+                    self.assertFalse(target.exists())
+                manifest.write_text(json.dumps(m)[:-1]+',"complete":true}')
+                with self.assertRaisesRegex(ValueError,'duplicate manifest field'):
+                    restore(checker,archive,root/'duplicate',SHA,8,FMT)
+                verify.assert_not_called()
+            manifest.write_text(json.dumps(m))
+            def changed_checker(*args):
+                checker.write_bytes(b'checker version two')
+                return summary
+            with patch('offline_backup.verify',side_effect=changed_checker):
+                with self.assertRaisesRegex(ValueError,'checker binary changed during verification'):
+                    restore(checker,archive,root/'changed',SHA,8,FMT)
+                self.assertFalse((root/'changed').exists())
+                checker.write_bytes(b'checker version one')
+                with self.assertRaisesRegex(ValueError,'checker binary changed during verification'):
+                    backup(checker,source,root/'bad-backup',8,SHA,FMT)
+                self.assertFalse((root/'bad-backup').exists())
+            checker.write_bytes(b'checker version one')
+            with patch('offline_backup.verify',return_value=summary),patch('offline_backup.sync_dir',side_effect=OSError('injected fsync failure')):
+                with self.assertRaisesRegex(RuntimeError,'directory durability uncertain'):
+                    restore(checker,archive,root/'published',SHA,8,FMT)
+            self.assertEqual((root/'published').read_bytes(),source.read_bytes())
+            with self.assertRaisesRegex(ValueError,'destination already exists'):
+                restore(checker,archive,root/'published',SHA,8,FMT)
     def test_real_binary_backup_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp);source=root/'source.redb';target=root/'restored.redb';archive=root/'backup'
