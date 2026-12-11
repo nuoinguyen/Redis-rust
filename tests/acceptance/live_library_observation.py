@@ -104,9 +104,24 @@ def sample(cid,image,expected,inspect):
         require(value==expected[key],'mapped content differs from archive')
         rows.append({'path':path,'sha256':value})
     require(before==identity(),'process changed during observation')
-    require(raw==bounded(root/'maps',4*1024*1024) or parse_maps(bounded(root/'maps',4*1024*1024))[0]==parsed,'executable mapping set changed')
+    after_maps=bounded(root/'maps',4*1024*1024)
+    require(parse_maps(after_maps)==(parsed,anonymous),'executable mapping set changed')
+    require(before==identity(),'process changed after mapping recheck')
     return {'pid':before[0],'start_ticks':before[1],'monotonic_seconds':time.monotonic(),
             'executable_mappings':rows,'anonymous_executable_count':anonymous}
+def bind_phases(samples,data):
+    # Exactly one accounting call per initial, periodic, pre-kill and
+    # recovered checkpoint in the frozen runner. Fail on contract drift.
+    periodic=data['periodic_memory']
+    require(len(periodic)>=2,'missing periodic workload observations')
+    labels=['initial']+[f'workload-{i+1}' for i in range(len(periodic))]+['before-kill','after-restart']
+    require(len(samples)==len(labels),'unexpected observation count')
+    identity=lambda x:(x['pid'],x['start_ticks'])
+    require(all(identity(x)==identity(samples[0]) for x in samples[:-1]),'process changed before recovery')
+    require(identity(samples[-1])!=identity(samples[0]),'missing restarted process')
+    require(all(a['monotonic_seconds']<b['monotonic_seconds'] for a,b in zip(samples,samples[1:])),'non-monotonic observation time')
+    return [dict(row,phase=label) for row,label in zip(samples,labels)]
+
 def run(args):
     sys.path[:0]=[str(args.candidate/'tests'),str(args.candidate/'tests/acceptance')]
     import audited_soak
@@ -137,16 +152,29 @@ def run(args):
         data=json.loads(raw.read_bytes())
         mixed(data,65)
         require(data['image_id']==IMAGE and data['image_revision']==SHA,'mixed report identity mismatch')
-        require(len(samples)>=4 and len({(x['pid'],x['start_ticks']) for x in samples})==2,'missing workload or recovery observations')
-        require((samples[0]['pid'],samples[0]['start_ticks'])!=(samples[-1]['pid'],samples[-1]['start_ticks']),'missing restarted process')
+        samples[:]=bind_phases(samples,data)
         report.update(complete=True,operations=data['operations'],verified_records=data['verified_records'],
                       mixed_sha256=hashlib.sha256(raw.read_bytes()).hexdigest(),
                       observed_paths=sorted({r['path'] for s in samples for r in s['executable_mappings']}))
+    except Exception as exc:
+        report['error']=str(exc)
+        raise
     finally:
         runner.accounting=original
         report['samples']=samples
         with (args.output/'runtime-observation.json').open('x') as f:json.dump(report,f,indent=2,allow_nan=False)
 class Tests(unittest.TestCase):
+    def test_phase_binding(self):
+        def row(pid,t):return {'pid':pid,'start_ticks':pid*10,'monotonic_seconds':t}
+        samples=[row(1,1),row(1,2),row(1,3),row(1,4),row(2,5)]
+        data={'periodic_memory':[{},{}]}
+        self.assertEqual([x['phase'] for x in bind_phases(samples,data)],
+                         ['initial','workload-1','workload-2','before-kill','after-restart'])
+        for bad in (samples[:-1],samples[:-1]+[row(1,5)],
+                    [samples[0],row(2,2),*samples[2:]],
+                    samples[:3]+[row(1,2),samples[-1]]):
+            with self.assertRaises(ValueError):bind_phases(bad,data)
+        with self.assertRaises(ValueError):bind_phases(samples,{'periodic_memory':[{}]})
     def test_maps(self):
         row='1000-2000 r-xp 00000000 08:01 123 /usr/lib/libc.so.6'
         self.assertEqual(parse_maps(row)[0],[('/usr/lib/libc.so.6',8,1,123)])

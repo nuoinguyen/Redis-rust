@@ -31,9 +31,28 @@ jobs:
       - name: Observe live mappings during frozen mixed workload and recovery
         run: |
           sudo env OBSERVER_SHA="$GITHUB_SHA" python3 -B tests/acceptance/live_library_observation.py --candidate "$GITHUB_WORKSPACE/frozen" --audit "$RUNNER_TEMP/frozen-audit" --output "$RUNNER_TEMP/live-observation"
+      - name: Export root-owned evidence to private runner directory
+        if: ${{ always() && !cancelled() }}
+        run: |
+          set -eu
+          src="$RUNNER_TEMP/live-observation"
+          dest="$RUNNER_TEMP/live-observation-export"
+          mkdir -m 0700 "$dest"
+          # Copy only the two expected regular files. Do not grant broad
+          # access to the privileged output directory or recursively chown.
+          for name in mixed.json runtime-observation.json; do
+            if sudo test -e "$src/$name"; then
+              sudo test -f "$src/$name"
+              sudo test ! -L "$src/$name"
+              sudo install -o "$(id -u)" -g "$(id -g)" -m 0600 -- "$src/$name" "$dest/$name"
+              test -r "$dest/$name"
+              sudo cmp -- "$src/$name" "$dest/$name"
+            fi
+          done
+          test -s "$dest/runtime-observation.json"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ always() && !cancelled() }}
         with:
           name: frozen-v2-live-library-observation
-          path: ${{ runner.temp }}/live-observation/
+          path: ${{ runner.temp }}/live-observation-export/
           if-no-files-found: error
