@@ -11,6 +11,25 @@ const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_v1");
 const EXPIRY: TableDefinition<&[u8], u8> = TableDefinition::new("expiry_v1");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta_v1");
 const USED: &str = "logical_bytes";
+const MAX_KEY:usize=4096;
+const MAX_VALUE:usize=4*1024*1024;
+fn validate_key(key:&[u8])->Result<()>{
+    anyhow::ensure!(key.len()<=MAX_KEY,"key too large");Ok(())
+}
+fn validate_change(key:&[u8],entry:Option<&Entry>)->Result<()>{
+    validate_key(key)?;
+    if let Some(e)=entry{
+        anyhow::ensure!(e.value.len()<=MAX_VALUE,"value too large");
+        anyhow::ensure!(e.expires_ms!=Some(0),"invalid expiry sentinel");
+    }
+    Ok(())
+}
+fn parse_expiry_key(raw:&[u8])->Result<(u64,&[u8])>{
+    anyhow::ensure!((8..=8+MAX_KEY).contains(&raw.len()),"invalid expiry index key");
+    let ts=u64::from_be_bytes(raw[..8].try_into()?);
+    anyhow::ensure!(ts!=0,"invalid zero expiry index");
+    Ok((ts,&raw[8..]))
+}
 
 // Never initialize V1 tables in an existing V2 (including partial V2) file.
 fn reject_v2(db:&Database)->Result<()>{
@@ -40,7 +59,7 @@ fn open(path:&str,page_cache:usize)->Result<Database>{
             if !initialized {
                 let mut total=0u64;
                 for row in t.iter()? {
-                    let (k,v)=row?; let expiry=Entry::expiry(v.value())?;
+                    let (k,v)=row?; let expiry=metadata(k.value(),v.value())?.expires_ms;
                     total=total.checked_add((k.value().len()+v.value().len()) as u64).ok_or_else(|| anyhow!("size overflow"))?;
                     if let Some(ts)=expiry { let ik=expiry_key(ts,k.value()); index.insert(ik.as_slice(),0u8)?; }
                 }
@@ -54,7 +73,8 @@ fn open(path:&str,page_cache:usize)->Result<Database>{
 fn read_entry(db:&Database,key:&[u8])->Result<Option<Entry>> {
     let tx=db.begin_read()?;
     let table=tx.open_table(TABLE)?;
-    let result=table.get(key)?.map(|v|Entry::decode(v.value())).transpose()?;
+    validate_key(key)?;
+    let result=table.get(key)?.map(|v|{metadata(key,v.value())?;Entry::decode(v.value())}).transpose()?;
     Ok(result)
 }
 fn logical_bytes(db:&Database)->Result<u64> {
@@ -113,9 +133,9 @@ fn mutate_borrowed<'a>(quota:u64,tx:&WriteTransaction,changes:impl IntoIterator<
         let mut total=before;
         // Account for net change before mutating the database; updates are all-or-nothing.
         for (k,new) in changes.clone() {
+            validate_change(k,new)?;
             if let Some(old)=table.get(k)? {
-                Entry::expiry(old.value())?;
-                total=total.checked_sub((k.len()+old.value().len()) as u64).ok_or_else(||anyhow!("quota underflow"))?;
+                total=total.checked_sub(metadata(k,old.value())?.logical_bytes).ok_or_else(||anyhow!("quota underflow"))?;
             }
             if let Some(e)=new { total=total.checked_add(e.size(k)).ok_or_else(||anyhow!("quota overflow"))?; }
         }
@@ -170,6 +190,7 @@ fn mutate_borrowed<'a>(quota:u64,tx:&WriteTransaction,changes:impl IntoIterator<
 // Single-entry staging (including grouped SET) needs only one lookup of
 // the old entry. Quota and equality observe the current write snapshot.
 fn mutate_one(quota:u64,tx:&WriteTransaction,key:&[u8],entry:&Entry)->Result<Stage>{
+    validate_change(key,Some(entry))?;
     let mut table=tx.open_table(TABLE)?;
     let mut index=tx.open_table(EXPIRY)?;
     let mut meta=tx.open_table(META)?;
@@ -177,8 +198,8 @@ fn mutate_one(quota:u64,tx:&WriteTransaction,key:&[u8],entry:&Entry)->Result<Sta
     let (removed,old_expiry,unchanged)=match table.get(key)?{
         Some(row)=>{
             let raw=row.value();
-            let expiry=Entry::expiry(raw)?;
-            ((key.len()+raw.len()) as u64,expiry,entry.expires_ms==expiry&&entry.value.as_ref()==&raw[8..])
+            let meta=metadata(key,raw)?;let expiry=meta.expires_ms;
+            (meta.logical_bytes,expiry,entry.expires_ms==expiry&&entry.value.as_ref()==&raw[8..])
         }
         None=>(0,None,false),
     };
@@ -218,7 +239,7 @@ fn verify_schema(db:&Database)->Result<Integrity> {
     let mut report=Integrity{entries:0,ttl_entries:0,logical_bytes:0};
     for row in table.iter()? {
         let (key,raw)=row?;
-        let expires=Entry::expiry(raw.value())?;
+        let expires=metadata(key.value(),raw.value())?.expires_ms;
         report.entries=report.entries.checked_add(1).ok_or_else(||anyhow!("entry count overflow"))?;
         report.logical_bytes=report.logical_bytes.checked_add((key.value().len()+raw.value().len()) as u64).ok_or_else(||anyhow!("size overflow"))?;
         if let Some(ts)=expires {
@@ -231,10 +252,9 @@ fn verify_schema(db:&Database)->Result<Integrity> {
     for row in index.iter()? {
         let (ik,_)=row?;
         let raw=ik.value();
-        if raw.len()<8 {bail!("invalid expiry index key");}
-        let ts=u64::from_be_bytes(raw[..8].try_into()?);
-        let entry=table.get(&raw[8..])?.ok_or_else(||anyhow!("orphan expiry index row"))?;
-        if Entry::expiry(entry.value())?!=Some(ts) {bail!("stale expiry index row");}
+        let(ts,key)=parse_expiry_key(raw)?;
+        let entry=table.get(key)?.ok_or_else(||anyhow!("orphan expiry index row"))?;
+        if metadata(key,entry.value())?.expires_ms!=Some(ts) {bail!("stale expiry index row");}
         indexed+=1;
     }
     if indexed!=report.ttl_entries {bail!("expiry index count mismatch");}
@@ -293,6 +313,8 @@ pub fn maintenance(path:&str,compact:bool,page_cache:usize)->Result<()> {
 
 
 fn metadata(key:&[u8],raw:&[u8])->Result<EntryMeta> {
+    validate_key(key)?;
+    anyhow::ensure!((8..=8+MAX_VALUE).contains(&raw.len()),"invalid stored value length");
     Ok(EntryMeta{expires_ms:Entry::expiry(raw)?,logical_bytes:(key.len()+raw.len()) as u64})
 }
 fn project<'a>(tx:&WriteTransaction,changes:impl IntoIterator<Item=(&'a [u8],Option<&'a Entry>)>)->Result<Projection> {
@@ -301,6 +323,7 @@ fn project<'a>(tx:&WriteTransaction,changes:impl IntoIterator<Item=(&'a [u8],Opt
     let before=meta.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
     let mut after=before;
     for (key,entry) in changes {
+        validate_change(key,entry)?;
         if let Some(old)=table.get(key)? {
             after=after.checked_sub(metadata(key,old.value())?.logical_bytes).ok_or_else(||anyhow!("quota underflow"))?;
         }
@@ -343,6 +366,7 @@ impl Backend for Disk {
     }
     fn begin(&self)->Result<Self::Tx>{Ok(DiskTransaction{tx:self.db.begin_write()?,failed:Cell::new(false)})}
     fn begin_expiry(&self,key:&[u8],expected:EntryMeta,expiry:Option<u64>)->Result<Self::Tx>{
+        validate_key(key)?;
         if expiry==Some(0){bail!("invalid expiry sentinel");}
         // Take the exclusive writer first; this fresh transaction has no
         // preceding staged mutations. A concurrent committed read snapshot
@@ -386,6 +410,7 @@ impl Backend for Disk {
     }
     fn read(&self,key:&[u8])->Result<Option<Entry>>{read_entry(&self.db,key)}
     fn read_live(&self,key:&[u8],now:u64)->Result<Option<Entry>>{
+        validate_key(key)?;
         let tx=self.db.begin_read()?;
         let table=tx.open_table(TABLE)?;
         let Some(raw)=table.get(key)? else{return Ok(None);};
@@ -394,6 +419,7 @@ impl Backend for Disk {
         Ok(Some(Entry::decode(bytes)?))
     }
     fn read_meta(&self,key:&[u8])->Result<Option<EntryMeta>>{
+        validate_key(key)?;
         let tx=self.db.begin_read()?;
         let table=tx.open_table(TABLE)?;
         let result=table.get(key)?.map(|v|metadata(key,v.value())).transpose()?;
@@ -408,6 +434,7 @@ impl Backend for Disk {
         // share decoded Bytes, including cached absence within this snapshot.
         let mut seen:BTreeMap<&[u8],usize>=BTreeMap::new();
         for &key in keys{
+            validate_key(key)?;
             if let Some(&i)=seen.get(key){
                 let entry=entries[i].clone();
                 if let Some(e)=&entry{
@@ -434,7 +461,7 @@ impl Backend for Disk {
         let tx=self.db.begin_read()?;let table=tx.open_table(TABLE)?;
         let mut count=0;let mut changes=BTreeMap::new();
         for key in keys {
-            let key=key.as_ref();
+            let key=key.as_ref();validate_key(key)?;
             if delete && changes.contains_key(key){continue;}
             if let Some(raw)=table.get(key)? {
                 if metadata(key,raw.value())?.live(now){count+=1;}
@@ -447,10 +474,9 @@ impl Backend for Disk {
         let tx=self.db.begin_read()?;let table=tx.open_table(EXPIRY)?;let mut keys=Vec::new();
         for row in table.iter()?.take(limit) {
             let (key,_)=row?;let raw=key.value();
-            if raw.len()<8{bail!("invalid TTL index");}
-            let ts=u64::from_be_bytes(raw[..8].try_into()?);
+            let(ts,key)=parse_expiry_key(raw)?;
             if ts>now{break;}
-            keys.push((ts,raw[8..].to_vec()));
+            keys.push((ts,key.to_vec()));
         }
         Ok(keys)
     }
@@ -463,7 +489,7 @@ impl Transaction for DiskTransaction {
         self.checked(||project(&self.tx,[(key,Some(entry))]))
     }
     fn visit_window_until(&self,cursor:Option<&[u8]>,limit:usize,mut visit:impl FnMut(&[u8],EntryMeta)->Result<bool>)->Result<(Option<Vec<u8>>,usize)>{
-        self.checked(||visit_eviction_window(&self.tx,cursor,limit,|k,v|visit(k,metadata(k,v)?)))
+        self.checked(||{if let Some(key)=cursor{validate_key(key)?;}visit_eviction_window(&self.tx,cursor,limit,|k,v|visit(k,metadata(k,v)?))})
     }
     fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>{self.checked(||mutate(quota,&self.tx,changes))}
     fn stage_entry(&self,quota:u64,key:&[u8],entry:&Entry)->Result<Stage>{
@@ -483,7 +509,7 @@ impl Transaction for DiskTransaction {
             let mut index_key=Vec::new();
             for (candidate,key) in candidates{
                 anyhow::ensure!(*candidate!=0&&key.len()<=4096,"invalid expiry candidate");
-                let current=table.get(key.as_slice())?.map(|v|Entry::expiry(v.value())).transpose()?.flatten();
+                let current=table.get(key.as_slice())?.map(|v|metadata(key,v.value()).map(|m|m.expires_ms)).transpose()?.flatten();
                 index_key.clear();
                 index_key.extend_from_slice(&candidate.to_be_bytes());
                 index_key.extend_from_slice(key);
@@ -706,6 +732,44 @@ mod tests {
             assert_eq!(tx.stage(1024,&clear)?,Stage::Applied);tx.commit()?;
             assert_eq!(db.verify()?.ttl_entries,0);
             assert_eq!(db.verify()?.logical_bytes,15);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn v1_storage_boundaries_and_malformed_rows_fail_closed()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-v1-limits-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let db=Disk::open(path.to_str().unwrap(),8*1024*1024)?;
+            let make=|len:usize|->Result<Entry>{let mut raw=vec![0;8+len];raw[8..].fill(42);Entry::decode(&raw)};
+            let key=vec![255;MAX_KEY];let valid=make(MAX_VALUE)?;
+            let tx=db.begin()?;assert_eq!(tx.stage_entry(16*1024*1024,&key,&valid)?,Stage::Applied);tx.commit()?;
+            let before=db.verify()?;assert_eq!(db.read(&key)?.unwrap().value.len(),MAX_VALUE);
+            let too_long=vec![0;MAX_KEY+1];let big=make(MAX_VALUE+1)?;
+            for (k,e) in [(&too_long,&valid),(&key,&big)]{
+                let tx=db.begin()?;assert!(tx.project_entry(k,e).is_err());assert!(tx.commit().is_err());
+                let tx=db.begin()?;assert!(tx.stage_entry(1,k,e).is_err());assert!(tx.commit().is_err());
+                let tx=db.begin()?;assert!(tx.stage(1,&Mutations::from([(k.clone(),Some(e.clone()))])).is_err());assert!(tx.commit().is_err());
+            }
+            assert!(db.read(&too_long).is_err());
+            assert!(db.read_meta(&too_long).is_err());
+            assert!(db.read_live(&too_long,0).is_err());
+            assert!(db.read_live_many(&[too_long.as_slice()],0,MAX_VALUE).is_err());
+            assert!(db.count_keys(&[too_long.as_slice()],false,0).is_err());
+            assert_eq!(db.verify()?,before);
+            // Deliberate raw corruption (not reachable through the adapter).
+            let tx=db.db.begin_write()?;
+            {let mut table=tx.open_table(TABLE)?;let raw=vec![0;MAX_VALUE+9];table.insert(b"bad".as_slice(),raw.as_slice())?;}
+            tx.commit()?;
+            assert!(db.read(b"bad").is_err());assert!(db.read_meta(b"bad").is_err());
+            assert!(db.read_live(b"bad",0).is_err());assert!(db.verify().is_err());
+            let tx=db.db.begin_write()?;
+            {let mut index=tx.open_table(EXPIRY)?;index.insert([0u8;8].as_slice(),0u8)?;}
+            tx.commit()?;
+            assert!(db.expiry_candidates(100,1).is_err());
+            assert!(parse_expiry_key(&vec![1;MAX_KEY+9]).is_err());
+            assert!(parse_expiry_key(&[0;7]).is_err());
+            assert_eq!(parse_expiry_key(&1u64.to_be_bytes())?,(1,b"".as_slice()));
             Ok(())
         })();
         let _=std::fs::remove_file(path);result
