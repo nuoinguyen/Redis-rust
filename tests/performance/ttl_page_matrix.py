@@ -170,6 +170,7 @@ def run(path,mode,page,storage_format='v1',require_metrics=False,changed_writes=
         reads['l1_hit_ratio']=hits/reads['operations']
         reads['process_peak_rss_bytes']=rss_high_water(p.pid)
         writes=None
+        after_write=None
         if changed_writes:
             def write_worker(w,c):
                 lat=[]
@@ -216,7 +217,8 @@ def run(path,mode,page,storage_format='v1',require_metrics=False,changed_writes=
         return {'storage_format':storage_format,'mode':mode,'page_cache_mib':page,'configured_page_bytes':before['page_cache_configured_bytes'],
                 'planned_memory_mib':before['planned_memory_mb'],'page_cache_metrics_available':bool(before['page_cache_metrics_available']),'ttl':ttl,'reads':reads,'changed_writes':writes,'recovered_records':recovered if changed_writes else None,
                 'file_length_bytes':st.st_size,'allocated_file_bytes':st.st_blocks*512 if hasattr(st,'st_blocks') else None,
-                'logical_bytes':before['logical_bytes'],'verified_records':WORKERS*KEYS,'integrity':result.stdout.strip()}
+                'logical_bytes':before['logical_bytes'],'verified_records':WORKERS*KEYS,'integrity':result.stdout.strip(),
+                'telemetry':{'before':before,'after_ttl':after_ttl,'after_read':after_read,'after_write':after_write}}
     finally:
         if p.poll() is None:p.kill();p.wait()
 

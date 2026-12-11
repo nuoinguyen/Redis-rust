@@ -190,7 +190,9 @@ jobs:
           path: ttl-page-matrix-results.json
           if-no-files-found: ignore
       - name: Offline page cache evidence tests
-        run: python3 -B tests/performance/test_ttl_page_matrix.py
+        run: |
+          python3 -B tests/performance/test_ttl_page_matrix.py
+          python3 -B tests/acceptance/test_page_cache_evidence.py
       - name: Build instrumented V2 page cache benchmark server
         run: cargo build --locked --release -p rustcache-server --features experimental-v2,page-cache-metrics --target-dir target/page-metrics
       - name: Instrumented V2 page cache and changed-write sensitivity
@@ -198,11 +200,15 @@ jobs:
         env:
           RUSTCACHE_BIN: target/page-metrics/release/rustcache
         run: python3 tests/ttl_page_matrix.py --storage-format v2 --require-page-metrics --require-process-io --changed-writes --output v2-page-cache-results.json
+      - name: Validate exact-SHA instrumented page cache evidence
+        run: python3 tests/acceptance/page_cache_evidence.py --sha "$GITHUB_SHA" --binary target/page-metrics/release/rustcache --input v2-page-cache-results.json --output v2-page-cache-acceptance.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: v2-page-cache-evidence
-          path: v2-page-cache-results.json
+          path: |
+            v2-page-cache-results.json
+            v2-page-cache-acceptance.json
           if-no-files-found: ignore
       - name: Comparative durable workload baseline
         env:
