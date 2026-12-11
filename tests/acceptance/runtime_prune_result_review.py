@@ -6,7 +6,7 @@ no dataset writes, no independent attestation of the hardware operator.
 """
 import argparse,json,pathlib,sys,tempfile,unittest
 from runtime_prune_full_scale import (SHA,EXPERIMENT_SHA,EXPERIMENT_RUN,PHYSICAL_IMAGE,
-    MIB,require,cmd,load,hashfile,collect_evidence,validate_dataset)
+    MIB,require,cmd,load,hashfile,collect_evidence,validate_dataset,require_assertions)
 
 BINDINGS=('artifact_ids','image_id','archive_sha256','retained_archive_sha256',
           'derived_scan_sha256','security_status','producer_report_sha256',
@@ -26,6 +26,7 @@ def check_wrapper(wrapper,reference):
     require(reference['image_id']==PHYSICAL_IMAGE and reference['evidence_verification']=='PASS','unqualified reference')
 
 def review_result(root,reference,tolerance,validator=validate_dataset):
+    require_assertions()
     require(type(tolerance) is int and 0<=tolerance<=4,'invalid independently approved tolerance')
     wrapper_path=root/'physical-full-scale-experiment.json'
     raw_path=root/'physical-full-scale.raw.json'
@@ -46,6 +47,7 @@ def review_result(root,reference,tolerance,validator=validate_dataset):
             'scope':'independent content validation; hardware origin and reviewer authorization are external'}
 
 def run(a):
+    require_assertions()
     candidate=a.candidate.resolve(strict=True)
     require(cmd(['git','rev-parse','HEAD'],cwd=candidate)==SHA and
             not cmd(['git','status','--porcelain','--untracked-files=all'],cwd=candidate),'frozen checkout not clean')
@@ -92,6 +94,7 @@ class Tests(unittest.TestCase):
             p.write_text(json.dumps(raw)+' ')
             with self.assertRaises(ValueError):review_result(root,ref,0,validator)
 if __name__=='__main__':
+    require_assertions()
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--candidate',type=pathlib.Path)
     p.add_argument('--result',type=pathlib.Path)

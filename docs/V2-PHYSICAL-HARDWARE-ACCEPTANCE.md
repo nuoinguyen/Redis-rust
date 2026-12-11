@@ -9,7 +9,7 @@ the disposable Docker volume filesystem. Native NVMe acceptance is separate.
 
 ```sh
 git worktree add --detach /path/to/frozen 35d710d4a53c34646289c64409b2dcb59369ce89
-python3 -B tests/acceptance/runtime_prune_full_scale.py \
+python3 -E -B tests/acceptance/runtime_prune_full_scale.py \
   --candidate /path/to/frozen \
   --source-sha d498fa54ae75cb18ae1dd152cbd1865caf769adb --run-id 48685831645 \
   --output /path/to/new/evidence --dedicated-disposable-host
@@ -38,9 +38,13 @@ Pin producer artifact 16475115005, image `sha256:0f86ff3ee5363b1dac15b74f6a555a3
 Pin the complete reviewed producer report SHA-256 `8391fbf9a36cda5729a9ea909bd61c0f07a15de267339f51445aa4ace1976aa9` (verified from artifact 16475115005), transitively binding its paired scan and all raw regression digests. After a genuine full-scale run, use a separate reviewer machine with repository read access:
 
 ```sh
-python3 -B tests/acceptance/runtime_prune_result_review.py \
+python3 -E -B tests/acceptance/runtime_prune_result_review.py \
   --candidate /path/to/frozen --result /path/to/hardware/evidence \
   --output /path/to/new-review.json
 ```
 
 The reviewer fetches original CI artifacts again instead of trusting the copies supplied by the hardware operator, checks exact run/image/soak bindings, replays the frozen full-scale raw validator and compares its reconstruction to the hardware wrapper. Default peak tolerance is zero; any permitted override must be independently supplied by reviewer. This is content validation, not cryptographic hardware attestation or release authorization. Unit tests use synthetic wrappers to reject tampered raw bytes, wrong mode, cleanup error, altered evidence and nonapproved tolerance. Actual 20 GiB hardware execution remains NOT_RUN until an eligible host runs it. No changes to active soak or frozen candidate.
+
+## Closure 57 — protect assert-based frozen workload validation
+
+The frozen dataset runner checks payload equality, recovery, accounting and configuration with Python assertions. A local probe reproduced `PYTHONOPTIMIZE=1` silently disabling `assert False` (exit 0). The hardware runner and reviewer now reject optimized interpreters, including `-O`/`-OO`; the dataset child is invoked with `-E -B` so inherited Python environment variables cannot disable its assertions or override Python import paths through PYTHONPATH. Unit tests exercise the real child interpreter with PYTHONOPTIMIZE=1 and verify AssertionError and nonzero exit, and exercise both optimized entry points. Use `python3 -E -B` for normal invocation. This protects the supported hardware path; it is not a claim of hostile-host attestation, and no previous evidence was shown to have been generated with disabled assertions. The frozen image and active soak are unchanged.

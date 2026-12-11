@@ -23,6 +23,17 @@ PHYSICAL_GZIP_SHA256='d37d3708d03118bc12e2e32648a62807ec4575df6adf7a468cfc6abb20
 PHYSICAL_SCAN_SHA256='8ed293aededdfe4cd71b9a2e1564d39050089c6787e9367a96889a7dffa34714'
 MIB=1024*1024
 
+def require_assertions():
+    # Frozen dataset runner uses assert for payload equality and recovery
+    # checks. Never accept evidence generated with disabled assertions.
+    require(__debug__ and sys.flags.optimize==0,'Python assertions disabled: do not use -O or PYTHONOPTIMIZE')
+
+def dataset_python(script):
+    require_assertions()
+    # -E prevents inherited PYTHONOPTIMIZE/PYTHONPATH/PYTHONHOME from
+    # changing validation behavior in the frozen child interpreter.
+    return [sys.executable,'-E','-B',str(script)]
+
 def cmd(args,*,cwd=None,timeout=120):
     return subprocess.check_output(args,text=True,cwd=cwd,timeout=timeout).strip()
 
@@ -99,6 +110,7 @@ def verify_soak(root,producer,producer_path,paired,source_sha,run_id):
     return hashfile(result_path),h
 
 def validate_dataset(value,image_id,tolerance):
+    require_assertions()
     from full_scale import validate_report
     require(value['image_id']==image_id and value['image_revision']==SHA,'full-scale image identity mismatch')
     return validate_report(value,SHA,tolerance*MIB,'v2')
@@ -126,6 +138,7 @@ def collect_evidence(output,source_sha,run_id,report):
     return producer,archive,tag
 
 def run(a):
+    require_assertions()
     require(a.source_sha==EXPERIMENT_SHA and a.run_id==EXPERIMENT_RUN,'unreviewed experiment identity')
     require(a.verify_only or a.dedicated_disposable_host,'explicit dedicated disposable host confirmation required')
     require(0<=a.peak_tolerance_mib<=4,'invalid peak tolerance')
@@ -174,7 +187,7 @@ def run(a):
         env['GITHUB_SHA']=SHA
         report['dataset_execution']='RUNNING'
         with (output/'dataset.log').open('x') as log:
-            subprocess.run([sys.executable,'-B',str(candidate/'tests/dataset_stress.py'),
+            subprocess.run([*dataset_python(candidate/'tests/dataset_stress.py'),
                             '--image',iid,'--storage-format','v2','--require-image-revision',
                             '--dataset-mib',str(DATASET),'--memory-mib',str(MEMORY),'--clients',str(CLIENTS),
                             '--payload-pattern','shake256','--page-cache-mib',str(PAGE),'--hot-cache-mib',str(HOT),
@@ -199,6 +212,19 @@ def run(a):
         if error:raise RuntimeError(error)
 
 class Tests(unittest.TestCase):
+    def test_child_assertions(self):
+        env={**os.environ,'PYTHONOPTIMIZE':'1','PYTHONPATH':'/invalid-inherited-path'}
+        with tempfile.TemporaryDirectory() as tmp:
+            script=pathlib.Path(tmp)/'assertion_probe.py'
+            script.write_text('assert False, "assertions active"\n')
+            result=subprocess.run(dataset_python(script),env=env,capture_output=True,text=True,timeout=10)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn('AssertionError: assertions active',result.stderr)
+        for flag in ('-O','-OO'):
+            result=subprocess.run([sys.executable,'-E',flag,'-B',str(pathlib.Path(__file__).resolve()),
+                                   '--self-test'],capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn('Python assertions disabled',result.stderr)
     def test_run_identity(self):
         sha=EXPERIMENT_SHA;rid=EXPERIMENT_RUN
         run={'id':rid,'head_sha':sha,'head_branch':BRANCH,'path':WORKFLOW,'head_repository':{'full_name':REPO},
@@ -237,6 +263,7 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):check_jobs(jobs)
 
 if __name__=='__main__':
+    require_assertions()
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--candidate',type=pathlib.Path);p.add_argument('--source-sha');p.add_argument('--run-id',type=int)
     p.add_argument('--output',type=pathlib.Path);p.add_argument('--peak-tolerance-mib',type=int,default=0)
