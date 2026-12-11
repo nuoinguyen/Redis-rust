@@ -197,7 +197,7 @@ jobs:
         timeout-minutes: 8
         env:
           RUSTCACHE_BIN: target/page-metrics/release/rustcache
-        run: python3 tests/ttl_page_matrix.py --storage-format v2 --require-page-metrics --changed-writes --output v2-page-cache-results.json
+        run: python3 tests/ttl_page_matrix.py --storage-format v2 --require-page-metrics --require-process-io --changed-writes --output v2-page-cache-results.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

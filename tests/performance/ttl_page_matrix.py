@@ -91,9 +91,11 @@ def phase(worker,port):
     return {'operations':len(samples),'seconds':seconds,'ops_per_sec':len(samples)/seconds,
             'p50_ms':quantile(samples,.5),'p95_ms':quantile(samples,.95),'p99_ms':quantile(samples,.99)}
 
-def run(path,mode,page,storage_format='v1',require_metrics=False,changed_writes=False):
-    # Isolate from operator configuration, including config files and passwords.
-    opts={k:None for k in os.environ if k.startswith('RUSTCACHE_')}
+def server_options(page,storage_format,environ):
+    # start() replaces these settings itself with disposable test values.
+    # Removing them through extra would erase those safe defaults.
+    owned={'RUSTCACHE_ADDR','RUSTCACHE_DB','RUSTCACHE_MODE','RUSTCACHE_PASSWORD','RUSTCACHE_LOGICAL_QUOTA_MB'}
+    opts={k:None for k in environ if k.startswith('RUSTCACHE_') and k not in owned}
     opts.update({'RUSTCACHE_PAGE_CACHE_MB':str(page),'RUSTCACHE_HOT_CACHE_MB':'16',
           'RUSTCACHE_L1_WRITE_POLICY':'read-fill','RUSTCACHE_DISK_EVICTION':'noeviction',
           'RUSTCACHE_GROUP_COMMIT_US':'0','RUSTCACHE_CLEANUP_MS':'60000',
@@ -101,6 +103,10 @@ def run(path,mode,page,storage_format='v1',require_metrics=False,changed_writes=
           'RUSTCACHE_MAX_WORK':'8','RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB':'128',
           'RUSTCACHE_MEMORY_BUDGET_MB':'320','RUSTCACHE_STORAGE_FORMAT':storage_format}
     )
+    return opts
+
+def run(path,mode,page,storage_format='v1',require_metrics=False,changed_writes=False,require_io=False):
+    opts=server_options(page,storage_format,os.environ)
     if storage_format=='v2':init_v2(path)
     p,port=start(path,mode,64,opts)
     try:
@@ -130,6 +136,7 @@ def run(path,mode,page,storage_format='v1',require_metrics=False,changed_writes=
         ttl=phase(ttl_worker,port)
         io_after_ttl=process_io(p)
         record_io(ttl,io_before,io_after_ttl)
+        if require_io:assert ttl['process_io_delta'] is not None,'process I/O sampling required'
         after_ttl=info(port)
         assert ttl['operations']==2*WORKERS*ROUNDS
         for metric in ('expiry_only_commits','metadata_mutations','commit_attempts'):
@@ -153,6 +160,7 @@ def run(path,mode,page,storage_format='v1',require_metrics=False,changed_writes=
         reads=phase(read_worker,port)
         io_after_read=process_io(p)
         record_io(reads,io_before_read,io_after_read)
+        if require_io:assert reads['process_io_delta'] is not None,'process I/O sampling required'
         after_read=info(port)
         hits=after_read['l1_hits']-after_ttl['l1_hits']
         misses=after_read['l1_misses']-after_ttl['l1_misses']
@@ -176,6 +184,7 @@ def run(path,mode,page,storage_format='v1',require_metrics=False,changed_writes=
             writes=phase(write_worker,port)
             io_after_write=process_io(p)
             record_io(writes,io_before_write,io_after_write,writes['operations']*MIB)
+            if require_io:assert writes['process_io_delta'] is not None,'process I/O sampling required'
             after_write=info(port)
             assert writes['operations']==WORKERS*ROUNDS
             assert after_write['commit_attempts']-after_read['commit_attempts']==writes['operations']
@@ -216,19 +225,20 @@ def main():
     parser.add_argument('--storage-format',choices=('v1','v2'),default='v1')
     parser.add_argument('--require-page-metrics',action='store_true')
     parser.add_argument('--changed-writes',action='store_true')
+    parser.add_argument('--require-process-io',action='store_true')
     parser.add_argument('--output',type=pathlib.Path,default=ROOT/'ttl-page-matrix-results.json')
     args=parser.parse_args()
     output=args.output
     with BIN.open('rb') as executable:binary_digest=hashlib.file_digest(executable,'sha256').hexdigest()
     report={'sha':os.getenv('GITHUB_SHA','local'),'binary_sha256':binary_digest,'storage_format':args.storage_format,
-            'require_page_metrics':args.require_page_metrics,'changed_writes':args.changed_writes,
+            'require_page_metrics':args.require_page_metrics,'changed_writes':args.changed_writes,'require_process_io':args.require_process_io,
             'scope':'isolated TTL/read/optional changed-write page-cache sensitivity; process I/O only, no hardware acceptance',
             'workers':WORKERS,'payload_bytes':MIB,'keys':KEYS*WORKERS,'complete':False,'cases':[]}
     try:
         with tempfile.TemporaryDirectory() as tmp:
             for mode in ('disk','hybrid'):
                 for page in (8,32,64):
-                    report['cases'].append(run(pathlib.Path(tmp)/f'{mode}-{page}.redb',mode,page,args.storage_format,args.require_page_metrics,args.changed_writes))
+                    report['cases'].append(run(pathlib.Path(tmp)/f'{mode}-{page}.redb',mode,page,args.storage_format,args.require_page_metrics,args.changed_writes,args.require_process_io))
                     output.write_text(json.dumps(report,indent=2)+'\n')
         report['complete']=True;print(json.dumps(report,indent=2))
     except Exception as e:

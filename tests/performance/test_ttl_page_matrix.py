@@ -1,7 +1,7 @@
 """Offline unit tests for page-cache and per-phase process I/O evidence."""
 import pathlib,sys,unittest
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
-from performance.ttl_page_matrix import parse_process_io,io_delta,record_io,page_eviction_delta
+from performance.ttl_page_matrix import parse_process_io,io_delta,record_io,page_eviction_delta,server_options
 
 class TelemetryTest(unittest.TestCase):
     def test_process_io(self):
@@ -21,6 +21,19 @@ class TelemetryTest(unittest.TestCase):
         for raw in ('read_bytes: 1','read_bytes: -1\nwrite_bytes: 2\ncancelled_write_bytes: 0',
                     'read_bytes: 1\nread_bytes: 2\nwrite_bytes: 3\ncancelled_write_bytes: 0'):
             with self.subTest(raw=raw),self.assertRaises(ValueError):parse_process_io(raw)
+    def test_isolated_server_options_preserve_safe_start_values(self):
+        owned=('ADDR','DB','MODE','PASSWORD','LOGICAL_QUOTA_MB')
+        env={f'RUSTCACHE_{k}':'operator-value' for k in owned}
+        env.update(RUSTCACHE_CONFIG='/operator/config',RUSTCACHE_PASSWORD_FILE='/operator/secret',
+                   RUSTCACHE_PHYSICAL_HIGH_WATER_MB='1',RUSTCACHE_MEMORY_SAMPLE_FILE='/operator/memory',
+                   RUSTCACHE_PAGE_CACHE_MB='16384',RUSTCACHE_STORAGE_FORMAT='v1',PATH='/usr/bin')
+        opts=server_options(32,'v2',env)
+        for k in owned:self.assertNotIn(f'RUSTCACHE_{k}',opts)
+        for k in ('CONFIG','PASSWORD_FILE','PHYSICAL_HIGH_WATER_MB','MEMORY_SAMPLE_FILE'):
+            self.assertIsNone(opts[f'RUSTCACHE_{k}'])
+        self.assertEqual(opts['RUSTCACHE_PAGE_CACHE_MB'],'32')
+        self.assertEqual(opts['RUSTCACHE_STORAGE_FORMAT'],'v2')
+        self.assertNotIn('PATH',opts)
     def test_cache_availability(self):
         self.assertIsNone(page_eviction_delta({'page_cache_metrics_available':0},{'page_cache_metrics_available':0}))
         before={'page_cache_metrics_available':1,'page_cache_evictions':2}
