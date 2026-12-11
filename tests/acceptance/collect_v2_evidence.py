@@ -73,6 +73,26 @@ def successful_job(jobs,name,required_steps):
     for step in required_steps:
         matches=[s for s in job['steps'] if s['name']==step]
         require(len(matches)==1 and matches[0]['conclusion']=='success','missing successful step: '+step)
+def audit_job_observation(jobs,name,step,content_status):
+    """A completed scanner reporting findings is not a scanner execution error.
+
+    The original independently validated content remains REVIEW_REQUIRED.
+    This helper establishes only consistency of the named step and job.
+    """
+    require(content_status in ('PASS','REVIEW_REQUIRED'),'audit content not validated: '+name)
+    expected='success' if content_status=='PASS' else 'failure'
+    rows=[j for j in jobs if j['name']==name]
+    require(len(rows)==1,'missing or duplicate audit job: '+name)
+    job=rows[0]
+    equal(job['status'],'completed',name+' status')
+    equal(job['conclusion'],expected,name+' conclusion')
+    steps=[s for s in job['steps'] if s['name']==step]
+    require(len(steps)==1,'missing or duplicate audit step: '+step)
+    equal(steps[0]['status'],'completed',step+' status')
+    equal(steps[0]['conclusion'],expected,step+' conclusion')
+    return {'status':'PASS','audit_content_status':content_status,
+            'job_conclusion':expected,'step_conclusion':expected}
+
 def verify_soak_lineage(bound_path,raw_path,summary,sha,run,jobs):
     successful_job(jobs,'audited-soak',('Run isolated soak on retained scanned image',))
     raw=raw_path.read_bytes()
@@ -125,7 +145,7 @@ def run(repo,sha,security_run,output):
     for name,dest in [('v2-rustsec-evidence',dependency),('v2-image-audit-evidence',image),('v2-soak-evidence',soak)]:
         download(repo,security_run,name,dest,issues)
     ci=select_ci(api(repo,f'workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=100')['workflow_runs'],repo,sha)
-    provenance='NOT_RUN';backup='NOT_RUN';crash='NOT_RUN'
+    provenance='NOT_RUN';backup='NOT_RUN';crash='NOT_RUN';functional_jobs=None
     if ci is not None:
         sources['functional_run_id']=ci['id']
         sources['functional_run_attempt']=ci.get('run_attempt')
@@ -143,21 +163,28 @@ def run(repo,sha,security_run,output):
             except (ValueError,KeyError,TypeError,subprocess.SubprocessError) as e:
                 backup='FAIL';issues.append({'run_id':ci['id'],'error':str(e)})
             try:
-                successful_job(api(repo,f'runs/{ci["id"]}/attempts/1/jobs?per_page=100')['jobs'],
-                    'test',('Controlled V2 transaction crash boundary evidence',))
+                require(functional_jobs is not None,'functional job metadata unavailable')
+                successful_job(functional_jobs,'test',('Controlled V2 transaction crash boundary evidence',))
                 crash='PASS'
             except (ValueError,KeyError,TypeError,subprocess.SubprocessError) as e:
                 crash='FAIL';issues.append({'run_id':ci['id'],'error':str(e)})
     # Validate source run binding separately from image content.
     soak_path=soak/'v2-soak-results.json'
     report=consolidate(sha,development,soak=soak_path,dependency=dependency,image=image)
+    # A single attempt-specific snapshot is shared by all security checks.
+    # If it cannot be obtained, preserve partial artifacts, never provenance.
+    try:
+        security_attempt_jobs=api(repo,f'runs/{security_run}/attempts/1/jobs?per_page=100')['jobs']
+        require(type(security_attempt_jobs) is list,'invalid security jobs response')
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as e:
+        security_attempt_jobs=[]
+        issues.append({'run_id':security_run,'error':str(e)})
     lineage={'status':'NOT_RUN'}
     if soak_path.is_file():
         try:
             raw_path=soak/'v2-soak-results.raw.json'
             summary=json.loads((image/'summary.json').read_bytes())
-            jobs=api(repo,f'runs/{security_run}/jobs?per_page=100')['jobs']
-            verify_soak_lineage(soak_path,raw_path,summary,sha,security_run,jobs)
+            verify_soak_lineage(soak_path,raw_path,summary,sha,security_run,security_attempt_jobs)
             lineage={'status':'PASS','raw_sha256':hashlib.sha256(raw_path.read_bytes()).hexdigest()}
         except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError) as e:
             lineage={'status':'FAIL','error':str(e)}
@@ -172,8 +199,7 @@ def run(repo,sha,security_run,output):
     dest=output/'signature'
     download(repo,security_run,'v2-runtime-signature',dest,issues)
     try:
-        successful_job(api(repo,f'runs/{security_run}/jobs?per_page=100')['jobs'],
-                       'runtime-signature',('Verify exact Distroless upstream signature',))
+        successful_job(security_attempt_jobs,'runtime-signature',('Verify exact Distroless upstream signature',))
         sig=json.loads((dest/'runtime-signature.json').read_bytes())
         raw=(dest/'verified-signatures.json').read_bytes()
         recipe=(image/'Dockerfile.effective').read_text()
@@ -193,7 +219,7 @@ def run(repo,sha,security_run,output):
     dest=output/'runtime-inventory'
     download(repo,security_run,'v2-runtime-experiment',dest,issues)
     try:
-        inventory=verify_runtime_inventory(image,dest,sha,api(repo,f'runs/{security_run}/jobs?per_page=100')['jobs'])
+        inventory=verify_runtime_inventory(image,dest,sha,security_attempt_jobs)
     except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError,StopIteration,OverflowError,subprocess.SubprocessError) as e:
         inventory={'status':'FAIL','error':str(e)}
     report['gates']['runtime_inventory_provenance']=inventory
@@ -209,12 +235,37 @@ def run(repo,sha,security_run,output):
         inputs={'status':'PASS','lock_sha256':lock_hash,'dockerfile_sha256':recipe_hash}
     except (OSError,ValueError,KeyError,TypeError) as e:inputs={'status':'FAIL','error':str(e)}
     try:
-        jobs=api(repo,f'runs/{security_run}/attempts/1/jobs?per_page=100')['jobs']
-        successful_job(jobs,'rustsec',('Audit exact candidate lockfile',))
-        successful_job(jobs,'image',('Build, harden and scan actual V2 candidate',))
-        security_jobs={'status':'PASS'}
+        observations={}
+        for name,step,gate in (
+            ('rustsec','Audit exact candidate lockfile','rustsec_content'),
+            ('image','Build, harden and scan actual V2 candidate','image_scan_content')):
+            observations[name]=audit_job_observation(security_attempt_jobs,name,step,
+                report['gates'][gate]['status'])
+        security_jobs={'status':'PASS','observations':observations,
+                       'scope':'audit execution provenance only; not security approval'}
     except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as e:
         security_jobs={'status':'FAIL','error':str(e)}
+    # Detect an attempt change during named-artifact download. A caller
+    # must not assemble attempt-one jobs with later-attempt artifacts.
+    try:
+        latest=api(repo,f'runs/{security_run}')
+        run_identity(latest,repo,sha,'.github/workflows/v2-security.yml')
+        equal(latest['id'],security_run,'security run ID')
+        require(first_attempt(latest),'security run attempt changed during collection')
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as e:
+        security_jobs={'status':'FAIL','error':str(e)}
+        issues.append({'run_id':security_run,'error':str(e)})
+    if provenance=='PASS':
+        try:
+            latest=api(repo,f'runs/{ci["id"]}')
+            run_identity(latest,repo,sha,'.github/workflows/ci.yml')
+            equal(latest['id'],ci['id'],'functional run ID')
+            require(first_attempt(latest),'functional run attempt changed during collection')
+            equal(latest['status'],'completed','functional run status')
+            equal(latest['conclusion'],'success','functional run conclusion')
+        except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as e:
+            provenance='FAIL';backup='BLOCKED';crash='BLOCKED'
+            issues.append({'run_id':ci['id'],'error':str(e)})
     report['gates']['candidate_input_identity']=inputs
     report['gates']['security_job_provenance']=security_jobs
     report['technical_content_complete']=all(g['status']=='PASS' for g in report['gates'].values())

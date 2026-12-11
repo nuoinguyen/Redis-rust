@@ -225,6 +225,26 @@ class GateTests(unittest.TestCase):
         backup_steps([job])
         job['steps'][0]['conclusion']='skipped'
         with self.assertRaises(ValueError):backup_steps([job])
+    def test_audit_execution_distinguishes_review_required_from_error(self):
+        from collect_v2_evidence import audit_job_observation
+        name='image';step='scan'
+        for content,conclusion in (('PASS','success'),('REVIEW_REQUIRED','failure')):
+            job={'name':name,'status':'completed','conclusion':conclusion,
+                 'steps':[{'name':step,'status':'completed','conclusion':conclusion}]}
+            value=audit_job_observation([job],name,step,content)
+            self.assertEqual(value['status'],'PASS')
+            self.assertEqual(value['audit_content_status'],content)
+            for field,value in (('status','in_progress'),('conclusion','cancelled')):
+                with self.assertRaises(ValueError):
+                    audit_job_observation([dict(job,**{field:value})],name,step,content)
+            for bad in ([],[job,job],[dict(job,steps=[])],
+                        [dict(job,steps=[dict(job['steps'][0],status='in_progress')])],
+                        [dict(job,steps=[dict(job['steps'][0],conclusion='skipped')])]):
+                with self.assertRaises(ValueError):audit_job_observation(bad,name,step,content)
+            for invalid in ('FAIL','NOT_RUN','BLOCKED'):
+                with self.assertRaises(ValueError):audit_job_observation([job],name,step,invalid)
+            other='REVIEW_REQUIRED' if content=='PASS' else 'PASS'
+            with self.assertRaises(ValueError):audit_job_observation([job],name,step,other)
     def test_closure_checklist_never_inherits_approval(self):
         from v2_closure_checklist import evaluate,FUNCTIONAL,SECURITY,PHYSICAL,EXTERNAL,MANUAL
         from collect_v2_evidence import first_attempt
