@@ -98,7 +98,18 @@ fn stage_counted<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl Int
     {
         let mut h=tx.open_table(HEAD)?;let mut d=tx.open_table(DATA)?;let mut t=tx.open_table(TTL)?;let mut m=tx.open_table(META)?;
         for(id,new)in changes{
-            let old=h.get(id)?.map(|v|header(v.value())).transpose()?;
+            // Reuse the first header lookup for equality as well as metadata.
+            // A validated V2 header has a unique encoding for expiry/length;
+            // inline values additionally require an exact payload comparison.
+            let (old,head_unchanged)=match h.get(id)?{
+                Some(row)=>{
+                    let raw=row.value();let fields=header(raw)?;
+                    let unchanged=new.is_some_and(|(bytes,expiry)|
+                        fields==(expiry,bytes.len())&&(bytes.len()>INLINE||&raw[16..]==bytes));
+                    (Some(fields),unchanged)
+                }
+                None=>(None,false),
+            };
             let(old_expiry,old_len)=old.unwrap_or((0,0));
             let new_expiry=new.map_or(0,|(_,expiry)|expiry);
             let new_len=new.map_or(0,|(bytes,_)|bytes.len());
@@ -137,23 +148,28 @@ fn stage_counted<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl Int
             }
             if old_expiry!=0{
                 let index=ttl(id,old_expiry);
-                ensure!(t.get(index.as_slice())?.is_some(),"missing ttl row");
-                if old_expiry!=new_expiry{t.remove(index.as_slice())?;}
+                if old_expiry==new_expiry{
+                    ensure!(t.get(index.as_slice())?.is_some(),"missing ttl row");
+                }else{
+                    // remove returns the previous row; no separate lookup.
+                    ensure!(t.remove(index.as_slice())?.is_some(),"missing ttl row");
+                }
             }
             if new_expiry!=0&&old_expiry!=new_expiry{
                 ensure!(t.insert(ttl(id,new_expiry).as_slice(),0)?.is_none(),"orphan destination ttl");
             }
             if let Some((bytes,expiry))=new{
-                // Compare/encode the small header using bounded stack storage.
-                let mut raw=[0u8;16+INLINE];
-                raw[..8].copy_from_slice(&expiry.to_be_bytes());
-                raw[8..16].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
-                let end=if bytes.len()<=INLINE{
-                    raw[16..16+bytes.len()].copy_from_slice(bytes);16+bytes.len()
-                }else{16};
-                let encoded=&raw[..end];
-                let same=h.get(id)?.is_some_and(|v|v.value()==encoded);
-                if !same{h.insert(id,encoded)?;}
+                // Skip encoding and table writes for unchanged headers, but
+                // only after all chunk and expiry invariants were checked.
+                if !head_unchanged{
+                    let mut raw=[0u8;16+INLINE];
+                    raw[..8].copy_from_slice(&expiry.to_be_bytes());
+                    raw[8..16].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+                    let end=if bytes.len()<=INLINE{
+                        raw[16..16+bytes.len()].copy_from_slice(bytes);16+bytes.len()
+                    }else{16};
+                    h.insert(id,&raw[..end])?;
+                }
             }else if old.is_some(){h.remove(id)?;}
         }
         if projection.after!=projection.before{m.insert(USED,projection.after)?;}
@@ -203,19 +219,25 @@ impl ExperimentalTransaction{
                 let Some(old)=h.get(id)? else{return Ok(false);};
                 if header(old.value())?!=expected{return Ok(false);}
                 let bytes=old.value();
+                if expected.0==expiry{
+                    // A no-op still detects missing expiry metadata, without
+                    // copying inline payload or encoding another header.
+                    if expiry!=0{
+                        ensure!(t.get(ttl(id,expiry).as_slice())?.is_some(),"missing expiry index");
+                    }
+                    return Ok(true);
+                }
                 raw[..bytes.len()].copy_from_slice(bytes);
                 bytes.len()
             };
+            // Mutation return values validate existence/absence in a single
+            // tree operation. checked() poisons the whole writer on failure.
             if expected.0!=0{
-                let index=ttl(id,expected.0);
-                ensure!(t.get(index.as_slice())?.is_some(),"missing expiry index");
+                ensure!(t.remove(ttl(id,expected.0).as_slice())?.is_some(),"missing expiry index");
             }
-            if expected.0==expiry{return Ok(true);}
             if expiry!=0{
-                ensure!(t.get(ttl(id,expiry).as_slice())?.is_none(),"orphan destination ttl");
+                ensure!(t.insert(ttl(id,expiry).as_slice(),0)?.is_none(),"orphan destination ttl");
             }
-            if expected.0!=0{t.remove(ttl(id,expected.0).as_slice())?;}
-            if expiry!=0{t.insert(ttl(id,expiry).as_slice(),0)?;}
             raw[..8].copy_from_slice(&expiry.to_be_bytes());h.insert(id,&raw[..len])?;
             Ok(true)
         })
@@ -882,6 +904,57 @@ fn expiry_only_stack_header_and_corrupt_index_rollback()->Result<()>{
         let renewed=Value{expiry:300,..original};
         assert_eq!(disk.read_many(&[&id],0,MAX)?[0].as_deref(),Some(&renewed));
         assert_eq!(disk.verify()?,integrity);
+    }
+    Ok(())
+}
+#[test]
+fn metadata_write_fast_path_preserves_payload_quota_and_rollback()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-meta-fast-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let path=root.0.join("db");let chunk=60*1024;let quota=16*1024*1024;
+    let disk=ExperimentalDisk::create(&path,8*1024*1024,chunk)?;
+    for len in [0,1,INLINE,INLINE+1,chunk+1]{
+        let id=(len as u64).to_be_bytes();
+        let original=value(len,7,100);
+        let put=|v:Value|Changes::from([(id.to_vec(),Some(v))]);
+        assert!(disk.apply(quota,&put(original.clone()))?);
+        let before=disk.verify()?;
+        assert!(disk.apply(quota,&put(original.clone()))?);
+        assert!(disk.change_expiry(&id,(100,len),100)?);
+        assert_eq!(disk.verify()?,before);
+        // An equal-length inline replacement must not be mistaken for an
+        // unchanged header. Chunked replacements still validate/write DATA.
+        let changed=value(len,8,100);
+        assert!(disk.apply(quota,&put(changed.clone()))?);
+        assert_eq!(disk.read_many(&[&id],0,MAX)?[0].as_deref(),Some(&changed));
+        // A conflicting destination expiry must roll back an earlier stage
+        // and restoration of the original index in the same transaction.
+        let tx=disk.begin()?;
+        {let mut t=tx.tx.open_table(TTL)?;t.insert(ttl(&id,200).as_slice(),0)?;}
+        assert_eq!(tx.stage(quota,&put(original.clone()))?,Stage::Applied);
+        assert!(tx.change_expiry(&id,(100,len),200).is_err());
+        assert!(tx.commit().is_err());
+        assert_eq!(disk.read_many(&[&id],0,MAX)?[0].as_deref(),Some(&changed));
+        assert_eq!(disk.verify()?,before);
+        // Missing old index must also poison an otherwise unchanged write.
+        let tx=disk.begin()?;
+        {let mut t=tx.tx.open_table(TTL)?;t.remove(ttl(&id,100).as_slice())?;}
+        assert!(tx.stage(quota,&put(changed.clone())).is_err());
+        assert!(tx.commit().is_err());
+        assert_eq!(disk.verify()?,before);
+        // Move and remove expiry through the two metadata paths.
+        assert!(disk.apply(quota,&put(Value{expiry:300,..changed.clone()}))?);
+        assert!(disk.change_expiry(&id,(300,len),0)?);
+        assert_eq!(disk.read_many(&[&id],0,MAX)?[0].as_deref(),Some(&Value{expiry:0,..changed}));
+        assert_eq!(disk.verify()?.logical_bytes,before.logical_bytes);
+    }
+    let integrity=disk.verify()?;assert_eq!(integrity.entries,5);assert_eq!(integrity.ttl_entries,0);
+    drop(disk);
+    let disk=ExperimentalDisk::open(&path,8*1024*1024)?;
+    assert_eq!(disk.verify()?,integrity);
+    for len in [0,1,INLINE,INLINE+1,chunk+1]{
+        let id=(len as u64).to_be_bytes();
+        assert_eq!(disk.read_many(&[&id],0,MAX)?[0].as_deref(),Some(&value(len,8,0)));
     }
     Ok(())
 }
