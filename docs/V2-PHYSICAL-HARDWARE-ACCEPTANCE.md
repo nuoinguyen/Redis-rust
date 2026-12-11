@@ -32,3 +32,15 @@ Closure 53: fail closed on any unreviewed source/run, workflow rerun, duplicate/
 ## Closure 54 — freeze the reviewed physical payload and separate preflight
 
 Pin producer artifact 16475115005, image `sha256:0f86ff3ee5363b1dac15b74f6a555a390cd797eaaa9bba4da350aeeeeef2b627`, uncompressed and compressed archive SHA-256, and derived scan SHA-256 to the reviewed producer payload. The separate `--verify-only` mode replaces `--dedicated-disposable-host` in the command above, requires a new output directory and a successful exact workflow, and does not access Docker. It writes `physical-evidence-verification.json` with evidence verification PASS and dataset execution NOT_RUN; never creates a full-scale acceptance report. Actual hardware mode must still verify the entire lineage. Regression tests reject a different image/archive/scan. This is a deliberately fixed experiment, not a generic release runner. Independent security review remains pending.
+
+## Closure 55 — independently review returned hardware evidence
+
+Pin the complete reviewed producer report SHA-256 `8391fbf9a36cda5729a9ea909bd61c0f07a15de267339f51445aa4ace1976aa9` (verified from artifact 16475115005), transitively binding its paired scan and all raw regression digests. After a genuine full-scale run, use a separate reviewer machine with repository read access:
+
+```sh
+python3 -B tests/acceptance/runtime_prune_result_review.py \
+  --candidate /path/to/frozen --result /path/to/hardware/evidence \
+  --output /path/to/new-review.json
+```
+
+The reviewer fetches original CI artifacts again instead of trusting the copies supplied by the hardware operator, checks exact run/image/soak bindings, replays the frozen full-scale raw validator and compares its reconstruction to the hardware wrapper. Default peak tolerance is zero; any permitted override must be independently supplied by reviewer. This is content validation, not cryptographic hardware attestation or release authorization. Unit tests use synthetic wrappers to reject tampered raw bytes, wrong mode, cleanup error, altered evidence and nonapproved tolerance. Actual 20 GiB hardware execution remains NOT_RUN until an eligible host runs it. No changes to active soak or frozen candidate.

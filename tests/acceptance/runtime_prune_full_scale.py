@@ -16,6 +16,7 @@ SOAK='physical-v2-experimental-soak'
 EXPERIMENT_SHA='d498fa54ae75cb18ae1dd152cbd1865caf769adb'
 EXPERIMENT_RUN=48685831645
 PRODUCER_ARTIFACT_ID=16475115005
+PRODUCER_REPORT_SHA256='8391fbf9a36cda5729a9ea909bd61c0f07a15de267339f51445aa4ace1976aa9'
 PHYSICAL_IMAGE='sha256:0f86ff3ee5363b1dac15b74f6a555a390cd797eaaa9bba4da350aeeeeef2b627'
 PHYSICAL_ARCHIVE_SHA256='730e6b11644d1e98580a5835d7960e0af03fba2756756e3d76737a07c8328175'
 PHYSICAL_GZIP_SHA256='d37d3708d03118bc12e2e32648a62807ec4575df6adf7a468cfc6abb20a84ccc'
@@ -111,6 +112,7 @@ def reviewed_physical(producer,paired):
 def collect_evidence(output,source_sha,run_id,report):
     report['artifact_ids']=download(output,source_sha,run_id)
     p=output/'producer'/'prune-experiment'
+    require(hashfile(p/'prune-experiment.json')==PRODUCER_REPORT_SHA256,'unreviewed producer report')
     producer,archive,paired,tag=qualify(p,source_sha,run_id)
     reviewed_physical(producer,paired)
     soak_hash,raw_hash=verify_soak(output/'soak',producer,p/'prune-experiment.json',paired,source_sha,run_id)

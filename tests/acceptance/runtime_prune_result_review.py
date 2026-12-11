@@ -1,0 +1,104 @@
+"""Independent validation of returned physical full-scale evidence.
+
+Fetch original CI evidence again from the pinned successful workflow.
+Replay the frozen validator on the submitted hardware raw report. No Docker,
+no dataset writes, no independent attestation of the hardware operator.
+"""
+import argparse,json,pathlib,sys,tempfile,unittest
+from runtime_prune_full_scale import (SHA,EXPERIMENT_SHA,EXPERIMENT_RUN,PHYSICAL_IMAGE,
+    MIB,require,cmd,load,hashfile,collect_evidence,validate_dataset)
+
+BINDINGS=('artifact_ids','image_id','archive_sha256','retained_archive_sha256',
+          'derived_scan_sha256','security_status','producer_report_sha256',
+          'soak_report_sha256','raw_soak_sha256','evidence_verification')
+
+def check_equal(actual,expected,label):
+    require(type(actual) is type(expected) and actual==expected,label+' mismatch')
+
+def check_wrapper(wrapper,reference):
+    for key,value in {'candidate_sha':SHA,'experiment_source_sha':EXPERIMENT_SHA,
+                     'experiment_run_id':EXPERIMENT_RUN,'status':'EXPERIMENT_ONLY',
+                     'mode':'FULL_SCALE','complete':True,'release_authorized':False,
+                     'dataset_execution':'PASS'}.items():
+        check_equal(wrapper[key],value,key)
+    require(not any(k in wrapper for k in ('error','cleanup_error','cleanup_errors')),'hardware execution reported errors')
+    for key in BINDINGS:check_equal(wrapper[key],reference[key],key)
+    require(reference['image_id']==PHYSICAL_IMAGE and reference['evidence_verification']=='PASS','unqualified reference')
+
+def review_result(root,reference,tolerance,validator=validate_dataset):
+    require(type(tolerance) is int and 0<=tolerance<=4,'invalid independently approved tolerance')
+    wrapper_path=root/'physical-full-scale-experiment.json'
+    raw_path=root/'physical-full-scale.raw.json'
+    wrapper=load(wrapper_path);raw=load(raw_path)
+    check_wrapper(wrapper,reference)
+    raw_hash=hashfile(raw_path)
+    check_equal(wrapper['dataset_sha256'],raw_hash,'dataset SHA-256')
+    check_equal(raw['peak_overshoot_tolerance_bytes'],tolerance*MIB,'approved memory tolerance')
+    dataset=validator(raw,PHYSICAL_IMAGE,tolerance)
+    check_equal(wrapper['dataset_evidence'],dataset,'reconstructed dataset evidence')
+    return {'candidate_sha':SHA,'experiment_source_sha':EXPERIMENT_SHA,'experiment_run_id':EXPERIMENT_RUN,
+            'image_id':PHYSICAL_IMAGE,'hardware_wrapper_sha256':hashfile(wrapper_path),
+            'dataset_sha256':raw_hash,'dataset_evidence':dataset,'approved_peak_tolerance_mib':tolerance,
+            'verified_ci_bindings':{key:reference[key] for key in BINDINGS},
+            'evidence_verification':'PASS','hardware_execution_attestation':'NOT_VERIFIED',
+            'security_approval':'PENDING','nvme_acceptance':'NOT_RUN',
+            'release_authorized':False,'complete':True,
+            'scope':'independent content validation; hardware origin and reviewer authorization are external'}
+
+def run(a):
+    candidate=a.candidate.resolve(strict=True)
+    require(cmd(['git','rev-parse','HEAD'],cwd=candidate)==SHA and
+            not cmd(['git','status','--porcelain','--untracked-files=all'],cwd=candidate),'frozen checkout not clean')
+    sys.path[:0]=[str(candidate/'tests'),str(candidate/'tests/acceptance')]
+    root=a.result.resolve(strict=True);output=a.output.resolve()
+    require(not output.is_relative_to(root) and not output.is_relative_to(candidate),'review output must be separate')
+    require(0<=a.peak_tolerance_mib<=4,'invalid approved tolerance')
+    # Do not trust CI artifacts copied by the hardware submitter.
+    with tempfile.TemporaryDirectory(prefix='physical-result-review-') as tmp:
+        reference={}
+        collect_evidence(pathlib.Path(tmp),EXPERIMENT_SHA,EXPERIMENT_RUN,reference)
+        result=review_result(root,reference,a.peak_tolerance_mib)
+    with output.open('x') as f:json.dump(result,f,sort_keys=True,indent=2,allow_nan=False)
+    print('Evidence content PASS; hardware origin and security approval remain external.')
+
+class Tests(unittest.TestCase):
+    def test_review(self):
+        ref={k:'value-'+k for k in BINDINGS}
+        ref.update(image_id=PHYSICAL_IMAGE,evidence_verification='PASS',artifact_ids={'producer':1,'soak':2})
+        raw={'peak_overshoot_tolerance_bytes':0}
+        result={'records':20480}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);p=root/'physical-full-scale.raw.json'
+            p.write_text(json.dumps(raw))
+            w=root/'physical-full-scale-experiment.json'
+            wrapper=dict(ref,candidate_sha=SHA,experiment_source_sha=EXPERIMENT_SHA,
+                experiment_run_id=EXPERIMENT_RUN,status='EXPERIMENT_ONLY',mode='FULL_SCALE',
+                complete=True,release_authorized=False,dataset_execution='PASS',
+                dataset_sha256=hashfile(p),dataset_evidence=result)
+            w.write_text(json.dumps(wrapper))
+            validator=lambda raw,iid,tol:result
+            x=review_result(root,ref,0,validator)
+            self.assertTrue(x['complete'])
+            self.assertFalse(x['release_authorized'])
+            self.assertEqual(x['hardware_execution_attestation'],'NOT_VERIFIED')
+            for change in ({'mode':'EVIDENCE_ONLY'},{'dataset_execution':'NOT_RUN'},
+                           {'raw_soak_sha256':'wrong'},{'cleanup_errors':[]},
+                           {'dataset_evidence':{}},{'complete':False},{'release_authorized':True},
+                           {'experiment_run_id':True}):
+                w.write_text(json.dumps(dict(wrapper,**change)))
+                with self.assertRaises(ValueError):review_result(root,ref,0,validator)
+            w.write_text(json.dumps(wrapper))
+            with self.assertRaises(ValueError):review_result(root,ref,1,validator)
+            p.write_text(json.dumps(raw)+' ')
+            with self.assertRaises(ValueError):review_result(root,ref,0,validator)
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--candidate',type=pathlib.Path)
+    p.add_argument('--result',type=pathlib.Path)
+    p.add_argument('--output',type=pathlib.Path)
+    p.add_argument('--peak-tolerance-mib',type=int,default=0)
+    p.add_argument('--self-test',action='store_true')
+    a=p.parse_args()
+    if a.self_test:unittest.main(argv=[sys.argv[0]])
+    elif None in (a.candidate,a.result,a.output):p.error('candidate, result and output required')
+    else:run(a)
