@@ -152,6 +152,49 @@ fn mutate_borrowed<'a>(quota:u64,tx:&WriteTransaction,changes:impl IntoIterator<
         Ok(Stage::Applied)
     }
 
+// Single-entry staging (including grouped SET) needs only one lookup of
+// the old entry. Quota and equality observe the current write snapshot.
+fn mutate_one(quota:u64,tx:&WriteTransaction,key:&[u8],entry:&Entry)->Result<Stage>{
+    let mut table=tx.open_table(TABLE)?;
+    let mut index=tx.open_table(EXPIRY)?;
+    let mut meta=tx.open_table(META)?;
+    let before=meta.get(USED)?.ok_or_else(||anyhow!("missing quota metadata"))?.value();
+    let (removed,old_expiry,unchanged)=match table.get(key)?{
+        Some(row)=>{
+            let raw=row.value();
+            let expiry=Entry::expiry(raw)?;
+            ((key.len()+raw.len()) as u64,expiry,entry.expires_ms==expiry&&entry.value.as_ref()==&raw[8..])
+        }
+        None=>(0,None,false),
+    };
+    let after=before.checked_sub(removed).and_then(|n|n.checked_add(entry.size(key)))
+        .ok_or_else(||anyhow!("invalid quota projection"))?;
+    if !(Projection{before,after}).fits(quota){return Ok(Stage::QuotaRejected);}
+    if let Some(ts)=old_expiry{
+        let ik=expiry_key(ts,key);
+        if old_expiry==entry.expires_ms{
+            anyhow::ensure!(index.get(ik.as_slice())?.is_some(),"missing expiry index");
+        }else{
+            anyhow::ensure!(index.remove(ik.as_slice())?.is_some(),"missing expiry index");
+        }
+    }
+    if old_expiry!=entry.expires_ms{
+        if let Some(ts)=entry.expires_ms{
+            anyhow::ensure!(ts!=0,"invalid expiry sentinel");
+            anyhow::ensure!(index.insert(expiry_key(ts,key).as_slice(),0u8)?.is_none(),"orphan destination expiry");
+        }
+    }
+    if !unchanged{
+        let len=u32::try_from(entry.value.len().checked_add(8).ok_or_else(||anyhow!("entry length overflow"))?)?;
+        let mut reserved=table.insert_reserve(key,len)?;
+        let raw:&mut [u8]=reserved.as_mut();
+        raw[..8].copy_from_slice(&entry.expires_ms.unwrap_or(0).to_be_bytes());
+        raw[8..].copy_from_slice(&entry.value);
+    }
+    if after!=before{meta.insert(USED,after)?;}
+    Ok(Stage::Applied)
+}
+
 fn verify_schema(db:&Database)->Result<Integrity> {
     let tx=db.begin_read()?;
     let table=tx.open_table(TABLE)?;
@@ -403,7 +446,7 @@ impl Transaction for DiskTransaction {
     }
     fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>{self.checked(||mutate(quota,&self.tx,changes))}
     fn stage_entry(&self,quota:u64,key:&[u8],entry:&Entry)->Result<Stage>{
-        self.checked(||mutate_borrowed(quota,&self.tx,[(key,Some(entry))]))
+        self.checked(||mutate_one(quota,&self.tx,key,entry))
     }
     fn prune_expired(&self,_quota:u64,candidates:&[ExpiryCandidate],now:u64)->Result<(Vec<Vec<u8>>,bool)>{
         self.checked(||{
@@ -642,6 +685,47 @@ mod tests {
             assert_eq!(tx.stage(1024,&clear)?,Stage::Applied);tx.commit()?;
             assert_eq!(db.verify()?.ttl_entries,0);
             assert_eq!(db.verify()?.logical_bytes,15);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn single_entry_staging_preserves_order_quota_and_poison_contract()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-v1-stage-one-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=(||->Result<()>{
+            let db=Disk::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024)?;
+            let make=|len:usize,expiry:u64|->Result<Entry>{
+                let mut raw=expiry.to_be_bytes().to_vec();raw.resize(8+len,7);Entry::decode(&raw)
+            };
+            let tx=db.begin()?;
+            assert_eq!(tx.stage_entry(40,b"a",&make(10,100)?)?,Stage::Applied);
+            assert_eq!(tx.stage_entry(40,b"b",&make(20,0)?)?,Stage::QuotaRejected);
+            assert_eq!(tx.stage_entry(40,b"a",&make(1,0)?)?,Stage::Applied);
+            assert_eq!(tx.stage_entry(40,b"b",&make(20,200)?)?,Stage::Applied);
+            assert_eq!(tx.stage_entry(1,b"b",&make(20,200)?)?,Stage::Applied);
+            tx.commit()?;
+            let before=db.verify()?;
+            assert_eq!(before.entries,2);assert_eq!(before.ttl_entries,1);assert_eq!(before.logical_bytes,39);
+            assert_eq!(db.read(b"a")?.unwrap().value.len(),1);
+            assert_eq!(db.read(b"b")?.unwrap().expires_ms,Some(200));
+            for mode in 0..2{
+                let tx=db.begin()?;
+                assert_eq!(tx.stage_entry(100,b"prior",&make(1,0)?)?,Stage::Applied);
+                {
+                    let mut index=tx.tx.open_table(EXPIRY)?;
+                    if mode==0{index.remove(expiry_key(200,b"b").as_slice())?;}
+                    else{index.insert(expiry_key(300,b"b").as_slice(),0u8)?;}
+                }
+                let replacement=make(20,if mode==0{200}else{300})?;
+                assert!(tx.stage_entry(100,b"b",&replacement).is_err());
+                assert!(tx.commit().is_err());
+                assert_eq!(db.verify()?,before);
+                assert!(db.read(b"prior")?.is_none());
+                assert_eq!(db.read(b"b")?.unwrap().expires_ms,Some(200));
+            }
+            drop(db);
+            let db=Disk::open(path.to_str().unwrap(),8*1024*1024)?;
+            assert_eq!(db.verify()?,before);
             Ok(())
         })();
         let _=std::fs::remove_file(path);result

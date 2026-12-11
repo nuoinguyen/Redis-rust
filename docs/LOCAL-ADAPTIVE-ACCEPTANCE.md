@@ -216,3 +216,8 @@ The periodic memory sampler reads into a fixed 129-byte stack buffer (128-byte c
 ### Final integration C — detach small pipeline tails after large frames
 
 Once a completed frame of at least 64 KiB has been dispatched and its reply sent, drop the response segments before detaching any unread tail up to 8 KiB into its own compact allocation. A small BytesMut tail may otherwise pin the old large receive backing even while waiting for more bytes. Empty buffers still release their active request lease; nonempty tails retain it. No change to the 8 MiB frame limit, RESP2 ordering, timeout policy or durable storage. Regression exercises a 4 MiB binary ECHO with fragmented next command, detached backing ownership, pipeline continuation and skip conditions. Run `cargo test --locked -p rustcache-network compaction` and `cargo test --locked -p rustcache-network large_frame_tail`. This reduces retained backing in the targeted case, not a hard RSS guarantee.
+
+
+### Final integration C — grouped SET single-entry staging and queue admission
+
+V1 single-entry staging reads the previous row once for quota, expiry and content equality, rather than traversing the generic multi-entry mutation twice. Each request still observes earlier stages in FIFO order, and quota rejection remains non-poisoning. Missing or conflicting expiry index rows poison the writer; rollback preserves all earlier staged state. Group submit reserves channel capacity before detaching payload, so full/closed queues avoid unnecessary copies and return byte permits. Regression covers sequential quota admission, identical updates above lowered quota, index corruption rollback and queue saturation/closure. No storage-format change or measured throughput/RSS claim.

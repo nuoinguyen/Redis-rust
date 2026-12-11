@@ -49,16 +49,20 @@ impl<B:Backend+'static> Group<B> {
         let permit=match self.budget.clone().try_acquire_many_owned(charge){
             Ok(p)=>p,Err(_)=>{self.store.note_group_admission_rejection();return Reply::Error("BUSY group commit byte budget exhausted".into());}
         };
+        // Reserve a queue slot before copying payload. Under saturation,
+        // a rejected request does not allocate a detached key/value.
+        // Both reservations are RAII-owned until enqueue or early return.
+        let slot=match self.tx.try_reserve(){
+            Ok(slot)=>slot,
+            Err(_)=>{self.store.note_group_admission_rejection();return Reply::Error("BUSY group commit queue full or closed".into());}
+        };
         let (tx,rx)=oneshot::channel();
         // Queue owns compact allocations, never a slice into the receive
         // buffer: the byte semaphore must account for retained payloads.
         let value=Bytes::copy_from_slice(&args[2]);
         let key=args[1].to_vec();
         drop(args);
-        if self.tx.try_send(Request{key,value,reply:tx,enqueued:Instant::now(),permit}).is_err() {
-            self.store.note_group_admission_rejection();
-            return Reply::Error("BUSY group commit queue full or closed".into());
-        }
+        slot.send(Request{key,value,reply:tx,enqueued:Instant::now(),permit});
         // Once enqueued a write may commit even if the client disconnects.
         rx.await.unwrap_or_else(|_|Reply::Error("ERR group commit outcome unavailable; verify before retry".into()))
     }
@@ -137,6 +141,29 @@ mod tests{
         let batch=collect(pending.take().unwrap(),&mut rx,&mut pending,Collection::Adaptive).await;
         assert_eq!(batch.len(),1);drop(batch);
         assert_eq!(budget.available_permits(),ADMITTED_BYTES);
+    }
+    #[tokio::test]
+    async fn full_or_closed_group_queue_releases_byte_reservation()->Result<(),Box<dyn std::error::Error>>{
+        use std::time::{SystemTime,UNIX_EPOCH};
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path=std::env::temp_dir().join(format!("rustcache-group-queue-{}-{stamp}.redb",std::process::id()));
+        let result:Result<(),Box<dyn std::error::Error>>=async{
+            let store=Arc::new(Store::open(path.to_str().unwrap(),8*1024*1024,0,8*1024*1024,0,false)?);
+            let budget=Arc::new(Semaphore::new(ADMITTED_BYTES));
+            let (tx,rx)=mpsc::channel(1);
+            tx.try_send(request(&budget,1)).ok().unwrap();
+            let group=Group{tx,budget:budget.clone(),store};
+            let args=||vec![Bytes::from_static(b"SET"),Bytes::from_static(b"k"),Bytes::from(vec![42;MAX_VALUE])];
+            let before=budget.available_permits();
+            assert!(matches!(group.submit(args()).await,Reply::Error(s) if s.contains("queue full or closed")));
+            assert_eq!(budget.available_permits(),before);
+            drop(rx);
+            assert_eq!(budget.available_permits(),ADMITTED_BYTES);
+            assert!(matches!(group.submit(args()).await,Reply::Error(s) if s.contains("queue full or closed")));
+            assert_eq!(budget.available_permits(),ADMITTED_BYTES);
+            Ok(())
+        }.await;
+        let _=std::fs::remove_file(path);result
     }
     #[tokio::test]
     async fn fixed_window_uses_original_enqueue_deadline(){
