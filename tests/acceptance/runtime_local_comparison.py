@@ -3,7 +3,7 @@
 Reuse the frozen matrix workload and row validator. No Docker image identity,
 hard memory cap, native NVMe assertion, or approved performance thresholds.
 """
-import argparse,json,math,os,pathlib,shutil,statistics,sys
+import argparse,json,math,os,pathlib,re,shutil,statistics,sys
 from runtime_prune_full_scale import SHA,cmd,require,require_assertions,report_snapshot
 from runtime_native_acceptance import native_process_group
 from runtime_local_acceptance import GIB,MIB,exact,integer
@@ -84,10 +84,19 @@ def run(a):
     candidate=a.candidate.resolve(strict=True)
     require(cmd(['git','rev-parse','HEAD'],cwd=candidate)==SHA and
         not cmd(['git','status','--porcelain','--untracked-files=all'],cwd=candidate),'frozen checkout not clean')
+    build_source=candidate if a.build_source is None else a.build_source.resolve(strict=True)
+    build_sha=SHA if a.build_sha is None else a.build_sha
+    require((a.build_source is None)==(a.build_sha is None),'build source and SHA must be supplied together')
+    require(re.fullmatch('[0-9a-f]{40}',build_sha) is not None,'full build SHA required')
+    def check_checkout(path,sha):
+        require(cmd(['git','rev-parse','HEAD'],cwd=path)==sha and
+                not cmd(['git','status','--porcelain','--untracked-files=all'],cwd=path),
+                'candidate or workload checkout changed')
+    check_checkout(build_source,build_sha)
     require(not a.data_root.is_symlink(),'symlink data root')
     root=a.data_root.resolve(strict=True);output=a.output.resolve()
     require(root.is_dir() and not any(root.iterdir()),'dedicated empty data root required')
-    for x,y in ((root,candidate),(output,candidate),(output,root)):
+    for x,y in ((root,candidate),(output,candidate),(output,root),(root,build_source),(output,build_source)):
         require(not x.is_relative_to(y) and not y.is_relative_to(x),'workspace paths must be disjoint')
     cpu=len(os.sched_getaffinity(0))
     mem=int(next(line.split()[1] for line in pathlib.Path('/proc/meminfo').read_text().splitlines()
@@ -98,12 +107,14 @@ def run(a):
     cargo=shutil.which('cargo')
     require(redis.is_file() and cargo is not None,'existing redis-server and cargo required')
     output.mkdir(mode=0o700)
-    report=dict(scope='LOCAL_NATIVE_COMPARISON_ONLY',candidate_sha=SHA,release_authorized=False,
+    report=dict(schema=2,scope='LOCAL_NATIVE_COMPARISON_ONLY',candidate_sha=build_sha,
+        workload_sha=SHA,release_authorized=False,requested_repeats=a.repeats,
         complete=False,resource_cleanup='NOT_RUN',performance_policy='NOT_EVALUATED',
         native_nvme='NOT_RUN',memory_cap='NOT_ENFORCED',image_identity='NOT_APPLICABLE_NATIVE_BUILD',
         repeats=[],clients=CLIENTS,keys=KEYS,value_bytes=SIZE,operations_per_case=OPS,
         host=dict(cpus=cpu,available_memory_bytes=mem,kernel=os.uname().release,
-            architecture=os.uname().machine,data_device=root.stat().st_dev),
+            architecture=os.uname().machine,data_device=root.stat().st_dev,
+            cpu_affinity=sorted(os.sched_getaffinity(0))),
         durability='Redis AOF fsync always vs RustCache durable transactions, group commit disabled; not identical failure models')
     def save():
         tmp=output/'local-native-comparison.tmp'
@@ -112,14 +123,20 @@ def run(a):
     save()
     env={k:v for k,v in os.environ.items() if not k.startswith(('RUSTCACHE_','PYTHON','CARGO_TARGET_DIR','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS'))}
     env['CARGO_NET_OFFLINE']='true'
+    # Build source is explicitly operator-trusted; local Cargo config/build scripts may execute.
+    # The workload remains the frozen source; candidate test code is never imported.
     target=root/'build';target.mkdir(mode=0o700)
     try:
+        report['rustc_version']=cmd(['rustc','-vV'],cwd=build_source)
+        report['cargo_version']=cmd([cargo,'--version'],cwd=build_source)
+        report['lock_sha256']=executable_digest(build_source/'Cargo.lock')
         report['redis_version']=cmd([str(redis),'--version'])
         report['redis_sha256']=executable_digest(redis)
         with (output/'build.log').open('x') as log:
             native_process_group([cargo,'build','--locked','--offline','--release','-p','rustcache-server',
                 '--features','experimental-v2','--target-dir',str(target)],
-                cwd=candidate,env=env,log=log,timeout=1800)
+                cwd=build_source,env=env,log=log,timeout=1800)
+        check_checkout(build_source,build_sha)
         binary=target/'release'/'rustcache'
         report['binary_sha256']=executable_digest(binary);save()
         for repeat in range(a.repeats):
@@ -127,7 +144,8 @@ def run(a):
             for index,case in enumerate(case_plan(repeat)):
                 require(root.stat().st_dev==report['host']['data_device'],'data filesystem changed')
                 require(shutil.disk_usage(root).free>=FLOOR,'insufficient remaining data space')
-                require(not cmd(['git','status','--porcelain','--untracked-files=all'],cwd=candidate),'frozen checkout changed')
+                check_checkout(candidate,SHA)
+                check_checkout(build_source,build_sha)
                 label=f'r{repeat+1}-c{index+1}'
                 folder=root/label;folder.mkdir(mode=0o700)
                 raw=output/(label+'.json')
@@ -157,6 +175,8 @@ def run(a):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--candidate',type=pathlib.Path,required=True)
+    p.add_argument('--build-source',type=pathlib.Path,help='explicitly trusted clean candidate checkout; defaults to frozen')
+    p.add_argument('--build-sha',help='exact full SHA of trusted build source')
     p.add_argument('--data-root',type=pathlib.Path,required=True)
     p.add_argument('--output',type=pathlib.Path,required=True)
     p.add_argument('--confirm-isolated-local',action='store_true')

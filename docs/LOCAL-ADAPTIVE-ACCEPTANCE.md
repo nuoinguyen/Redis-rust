@@ -59,3 +59,15 @@ python3 -E -B tests/acceptance/runtime_local_comparison.py \
 ```
 
 12 cases per repeat: Redis AOF always, V2 disk, V2 hybrid; hot80 and uniform; pipeline 1 and 16; 2 clients, 256 keys, 4 KiB values, 1024 operations. Default 1 repeat, optional 3 with rotating engine order. Validate exact executable SHA before and after restart, deterministic workload/recovery and per-case raw hashes. Record median/min/max throughput, P99, process HWM and allocation ratios against Redis. Native processes are not subject to a common cgroup cap; do not infer equal memory pressure or power-loss equivalence. No direct NVMe claim or exact container image identity. No code-change speedup claim. Build and cases use the existing Linux process-group supervisor. Failed cases preserve remaining files for manual inspection; do not prune unknown files. Real execution remains required; unit tests validate planning and aggregation only.
+
+## Stage 5 — independent native content replay and candidate A/B
+
+Schema 2 reports bind the candidate build SHA separately from the frozen workload SHA. The default build remains the frozen candidate. For a new candidate, explicitly supply both `--build-source /trusted/clean/worktree` and `--build-sha FULL_SHA` to the Stage 4 command; only use source you trust to execute Cargo build scripts. The benchmark workload and child validator still come from the frozen checkout. Keep output and empty data root outside both checkouts. Record Rust compiler, Cargo version, lockfile digest, CPU affinity and executable digest. Build offline; no new services or packages are installed.
+
+For each run, replay all raw rows and verify the exact planned matrix, executable identity, hashes and summary:
+```sh
+python3 -E -B tests/acceptance/runtime_local_comparison_review.py \
+  --result ../local-native-comparison-new --output ../native-content-review.json
+```
+
+For a distinct candidate build, use a fresh result directory, same trusted Linux host, workload configuration and repeat count, then add `--baseline ../baseline-native-result --confirm-same-host`. The reviewer rejects changed recorded environment, identical binaries, reused raw evidence and incomplete/tampered matrices. It reports median and observed range changes for RustCache and Redis controls; no automatic regression PASS or approved policy is implied. Identical recorded metadata is not proof of actual host conditions. Do not compare schema 1 reports as schema 2; rerun if needed. Native A/B is not physical-image A/B or NVMe acceptance. Unit fixtures are synthetic, not measured benchmarks.
