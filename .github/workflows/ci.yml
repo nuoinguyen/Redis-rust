@@ -189,6 +189,21 @@ jobs:
           name: ttl-page-matrix-evidence
           path: ttl-page-matrix-results.json
           if-no-files-found: ignore
+      - name: Offline page cache evidence tests
+        run: python3 -B tests/performance/test_ttl_page_matrix.py
+      - name: Build instrumented V2 page cache benchmark server
+        run: cargo build --locked --release -p rustcache-server --features experimental-v2,page-cache-metrics --target-dir target/page-metrics
+      - name: Instrumented V2 page cache and changed-write sensitivity
+        timeout-minutes: 8
+        env:
+          RUSTCACHE_BIN: target/page-metrics/release/rustcache
+        run: python3 tests/ttl_page_matrix.py --storage-format v2 --require-page-metrics --changed-writes --output v2-page-cache-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-page-cache-evidence
+          path: v2-page-cache-results.json
+          if-no-files-found: ignore
       - name: Comparative durable workload baseline
         env:
           RUSTCACHE_BIN: target/release/rustcache
