@@ -39,6 +39,15 @@ jobs:
         timeout-minutes: 5
         run: python3 tests/acceptance/test_offline_backup.py
       - run: python3 tests/smoke.py
+      - name: V1 graceful shutdown and recovery evidence
+        timeout-minutes: 5
+        run: python3 tests/recovery/graceful_shutdown.py --binary target/debug/rustcache --storage-format v1 --output v1-graceful-shutdown-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v1-graceful-shutdown-evidence
+          path: v1-graceful-shutdown-results.json
+          if-no-files-found: ignore
       - name: Server ambiguous acknowledgement and MSET recovery
         timeout-minutes: 5
         run: python3 tests/ambiguous_ack.py
@@ -88,6 +97,15 @@ jobs:
           RUSTCACHE_BIN: target/v2/release/rustcache
           RUSTCACHE_TEST_FORMAT: v2
         run: python3 tests/acceptance/test_offline_backup.py
+      - name: V2 graceful shutdown and recovery evidence
+        timeout-minutes: 5
+        run: python3 tests/recovery/graceful_shutdown.py --binary target/v2/release/rustcache --storage-format v2 --output v2-graceful-shutdown-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-graceful-shutdown-evidence
+          path: v2-graceful-shutdown-results.json
+          if-no-files-found: ignore
       - name: V2 ambiguous acknowledgement recovery
         timeout-minutes: 5
         env:
