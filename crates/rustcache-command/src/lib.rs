@@ -22,6 +22,18 @@ fn expiry_delta(now:u64,n:i64,multiplier:u64)->Result<u64>{
     if n <= 0 { bail!("invalid expire time"); }
     (n as u64).checked_mul(multiplier).and_then(|d| now.checked_add(d)).filter(|v| *v <= i64::MAX as u64).ok_or_else(|| anyhow!("invalid expire time"))
 }
+// EXPIRE/PEXPIRE allow nonpositive durations, unlike SET EX/PX. Validate
+// signed unit conversion and absolute timestamp before checking existence.
+fn relative_expiry(now:u64,n:i64,multiplier:i64)->Result<i64>{
+    let base=i64::try_from(now).map_err(|_|anyhow!("invalid expire time"))?;
+    n.checked_mul(multiplier).and_then(|d|base.checked_add(d))
+        .ok_or_else(||anyhow!("invalid expire time"))
+}
+fn counter_delta(cmd:&[u8],n:i64)->Result<i64>{
+    if matches!(cmd,b"DECR"|b"DECRBY"){
+        n.checked_neg().ok_or_else(||anyhow!("decrement would overflow"))
+    }else{Ok(n)}
+}
 // Legacy six-field metadata compatible with RESP2 clients. Unsupported names
 // return nil, rather than advertising unimplemented commands.
 const COMMANDS: &[(&str, i64, bool, i64, i64, i64)] = &[
@@ -162,10 +174,10 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
             }
             arity(3)?;
             let n=integer(&args[2])?;
+            let expiry=relative_expiry(now,n,if cmd==b"EXPIRE"{1000}else{1})?;
             if old.is_none(){return Ok(Change::Keep(Reply::Integer(0)));}
             if n<=0{return Ok(Change::Delete(Reply::Integer(1)));}
-            let expiry=expiry_delta(now,n,if cmd==b"EXPIRE"{1000}else{1})?;
-            Ok(Change::SetExpiry(Some(expiry),Reply::Integer(1)))
+            Ok(Change::SetExpiry(Some(expiry as u64),Reply::Integer(1)))
         });
     }
     // Mutations hold shard locks through commit and L1 publication.
@@ -174,8 +186,11 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
         match cmd {
             b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {
                 let delta = if cmd==b"INCR" || cmd==b"DECR" { arity(2)?; 1 } else { arity(3)?; integer(&args[2])? };
+                // Redis rejects DECRBY i64::MIN even when subtraction
+                // from a negative stored value would fit in i64.
+                let delta=counter_delta(cmd,delta)?;
                 let current = old.map(|e| integer(&e.value)).transpose()?.unwrap_or(0);
-                let n = if cmd==b"DECR" || cmd==b"DECRBY" { current.checked_sub(delta) } else { current.checked_add(delta) }.ok_or_else(|| anyhow!("increment or decrement would overflow"))?;
+                let n = current.checked_add(delta).ok_or_else(|| anyhow!("increment or decrement would overflow"))?;
                 Ok(Change::Put(Entry{value:Bytes::from(n.to_string()),expires_ms:old.and_then(|e|e.expires_ms)},int(n)))
             }
             _ => unreachable!(),
@@ -211,6 +226,21 @@ mod parser_tests{
         for byte in 0..=255u8{
             let v=[byte];assert_eq!(integer(&v).ok(),reference(&v));
         }
+    }
+    #[test]
+    fn signed_expire_and_counter_boundaries(){
+        assert_eq!(relative_expiry(123,2,1000).unwrap(),2123);
+        assert_eq!(relative_expiry(123,-1,1000).unwrap(),-877);
+        assert_eq!(relative_expiry(123,0,1).unwrap(),123);
+        assert_eq!(relative_expiry(123,i64::MIN,1).unwrap(),i64::MIN+123);
+        assert!(relative_expiry(123,i64::MIN,1000).is_err());
+        assert!(relative_expiry(123,i64::MAX,1000).is_err());
+        assert!(relative_expiry(123,i64::MAX,1).is_err());
+        assert!(relative_expiry(u64::MAX,0,1).is_err());
+        assert!(counter_delta(b"DECRBY",i64::MIN).is_err());
+        assert_eq!(counter_delta(b"DECRBY",-i64::MAX).unwrap(),i64::MAX);
+        assert_eq!(counter_delta(b"INCRBY",i64::MIN).unwrap(),i64::MIN);
+        assert_eq!(counter_delta(b"DECR",1).unwrap(),-1);
     }
     #[test]
     fn expiry_delta_preserves_overflow_and_positive_rules(){

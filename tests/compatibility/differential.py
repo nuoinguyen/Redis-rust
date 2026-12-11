@@ -20,6 +20,56 @@ def reference(root):
     except BaseException:
         p.kill();p.wait();raise
 
+def boundaries(a,b,same):
+    lo,hi=-(1<<63),(1<<63)-1
+    def ttl_preserved(key):
+        x,y=a.cmd('PTTL',key),b.cmd('PTTL',key)
+        assert 0<x<=60000 and 0<y<=60000 and abs(x-y)<2000,(key,x,y)
+    # DECRBY's argument must be negatable, independent of the stored value.
+    same('SET','edge-counter',-1,'PX',60000)
+    same('DECRBY','edge-counter',lo,error=True)
+    same('GET','edge-counter');ttl_preserved('edge-counter')
+    same('DECRBY','edge-counter',-hi)
+    same('GET','edge-counter');ttl_preserved('edge-counter')
+    same('INCRBY','edge-counter',2,error=True)
+    same('GET','edge-counter');ttl_preserved('edge-counter')
+    same('SET','edge-counter',0,'KEEPTTL')
+    same('INCRBY','edge-counter',lo)
+    same('DECR','edge-counter',error=True)
+    same('GET','edge-counter');ttl_preserved('edge-counter')
+    same('DECRBY','edge-absent',lo,error=True)
+    same('GET','edge-absent')
+    # Invalid relative expiry is an error even on a missing key. Negative
+    # milliseconds are legal immediate expiry, unlike overflowing seconds.
+    same('SET','edge-expiry',b'v\x00\xff','PX',60000)
+    for key in ('edge-expiry','edge-absent'):
+        for cmd,n in (('EXPIRE',lo),('EXPIRE',hi),('PEXPIRE',hi)):
+            same(cmd,key,n,error=True)
+        same('GET',key)
+    ttl_preserved('edge-expiry')
+    same('PEXPIRE','edge-absent',lo)
+    same('PEXPIRE','edge-expiry',lo)
+    same('GET','edge-expiry');same('PTTL','edge-expiry')
+    # A mixed pipeline continues after command-level errors and preserves
+    # binary keys/payloads and duplicate MGET ordering.
+    key=b'edge\x00\xff';payload=bytes(range(256))*256
+    cmds=[('sEt',key,payload),('DECRBY','edge-counter',lo),
+          ('MGET',key,'edge-absent',key),('ECHO',b'\x00\r\n\xff'),('PING',)]
+    expected=[b'OK',None,[payload,None,payload],b'\x00\r\n\xff',b'PONG']
+    for client in (a,b):
+        wire=b''.join(client.frame(*cmd) for cmd in cmds)
+        # Split inside the first RESP header, then send the remaining
+        # bytes in bounded pieces without assuming TCP packet boundaries.
+        for start,end in ((0,1),(1,7),(7,len(wire))):
+            client.s.sendall(wire[start:end])
+        for i,want in enumerate(expected):
+            got=client.read()
+            if i==1:assert isinstance(got,tuple) and got[0]=='error',got
+            else:assert got==want,(i,type(got))
+    same('GET','edge-counter');ttl_preserved('edge-counter')
+    same('DEL',key,'edge-counter')
+    same('MGET',key,'edge-counter')
+
 def run(a,b):
     def same(*args,error=False):
         x=a.cmd(*args);y=b.cmd(*args)
@@ -44,6 +94,7 @@ def run(a,b):
     for cmd in [('EXPIRE','ttl',60),('PEXPIRE','ttl',30000),('GET','ttl'),('PERSIST','ttl'),('PERSIST','ttl'),('TTL','ttl'),('PEXPIRE','ttl',0),('GET','ttl'),('EXPIRE','missing',60),
                 ('SETEX','temp',60,'value'),('MSET','temp','new'),('TTL','temp')]:same(*cmd)
     same('SET','gone','v','PX',80);time.sleep(.2);same('GET','gone');same('PTTL','gone')
+    boundaries(a,b,same)
     for client in (a,b):
         client.s.sendall(client.frame('PING')+client.frame('GET','a'))
         assert client.read()==b'PONG' and client.read()==b'3'
