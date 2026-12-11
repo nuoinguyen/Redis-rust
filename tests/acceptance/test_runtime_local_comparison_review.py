@@ -71,4 +71,46 @@ class Tests(unittest.TestCase):
             p=root/'r1-c1.json';p.write_bytes(p.read_bytes()+b' ')
             with self.assertRaises(ValueError):review(root)
 
+    def test_bottleneck_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)/'run';write(root)
+            base=review(root);full=review(root,include_diagnostics=True)
+            diag=full.pop('diagnostics')
+            self.assertEqual(base,full)
+            self.assertEqual(len(diag['cases']),12)
+            self.assertEqual(diag['causal_bottleneck'],'NOT_ESTABLISHED')
+            self.assertFalse(diag['release_authorized'])
+            redis=next(r for r in diag['cases'] if r['engine']==ENGINES[0])
+            hybrid=next(r for r in diag['cases'] if r['engine']==ENGINES[2] and r['pipeline']==16)
+            self.assertEqual(redis['metrics']['l1_hit_ratio']['status'],'NOT_AVAILABLE')
+            self.assertEqual(hybrid['metrics']['l1_hit_ratio']['median'],0)
+            self.assertEqual(hybrid['metrics']['l1_miss_ratio']['median'],1)
+            self.assertEqual(hybrid['relative_to_v2_disk']['ops_per_sec']['median'],1)
+            self.assertEqual(hybrid['relative_to_pipeline_1']['p99_ms']['median'],1)
+            self.assertIsNone(hybrid['relative_to_redis']['cpu_ticks_per_operation']['median'])
+            self.assertEqual(hybrid['metrics']['process_read_bytes']['median'],0)
+            raw=root/'r1-c1.json';raw.write_bytes(raw.read_bytes()+b' ')
+            with self.assertRaises(ValueError):review(root,include_diagnostics=True)
+
+    def test_diagnostic_counter_semantics(self):
+        from runtime_local_diagnostics import case_metrics,observed,paired,RELATIVE
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)/'run';w=write(root)
+            row=copy.deepcopy(w['repeats'][0][0])
+            row['process_before'].update(rss_bytes=100,hwm_bytes=200)
+            row['process_after'].update(rss_bytes=80,hwm_bytes=300,cpu_ticks=1024,write_bytes=4096)
+            row['process_delta'].update(cpu_ticks=1024,write_bytes=4096)
+            m=case_metrics(row)
+            self.assertEqual(m['cpu_ticks_per_operation'],1)
+            self.assertEqual(m['rss_change_bytes'],-20)
+            self.assertEqual(m['hwm_growth_bytes'],100)
+            self.assertEqual(m['process_write_bytes_per_operation'],4)
+            self.assertEqual(observed([0,None,4])['status'],'PARTIAL')
+            self.assertEqual(observed([0,None,4])['median'],2)
+            a=[dict.fromkeys(RELATIVE,2),dict.fromkeys(RELATIVE,9)]
+            b=[dict.fromkeys(RELATIVE,1),dict.fromkeys(RELATIVE,3)]
+            self.assertEqual(paired(a,b)['ops_per_sec']['median'],2.5)
+            row['process_after']['hwm_bytes']=199
+            with self.assertRaises(ValueError):case_metrics(row)
+
 if __name__=='__main__':unittest.main()

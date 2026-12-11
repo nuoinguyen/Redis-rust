@@ -15,7 +15,7 @@ def digest(value,length=64):
             'invalid digest')
     return value
 
-def review(root):
+def review(root,include_diagnostics=False):
     require_assertions()
     require(root.is_dir() and not root.is_symlink(),'invalid result root')
     w,wrapper_hash=safe_read(root,['local-native-comparison.json'])
@@ -60,12 +60,16 @@ def review(root):
     environment={k:h[k] for k in ('cpus','kernel','architecture','data_device','cpu_affinity')}
     environment.update(redis_sha256=redis,redis_version=w['redis_version'],
         rustc_version=w['rustc_version'],cargo_version=w['cargo_version'],durability=w['durability'])
-    return dict(scope='LOCAL_NATIVE_COMPARISON_CONTENT_ONLY',status='RAW_CONTENT_VALIDATED',
+    result=dict(scope='LOCAL_NATIVE_COMPARISON_CONTENT_ONLY',status='RAW_CONTENT_VALIDATED',
         release_authorized=False,hardware_attestation='NOT_VERIFIED',provenance='NOT_ATTESTED',
         performance_policy='NOT_EVALUATED',wrapper_sha256=wrapper_hash,
         candidate_sha=candidate,workload_sha=SHA,binary_sha256=binary,lock_sha256=lock,
         requested_repeats=count,case_raw_sha256=hashes,environment=environment,
         observed_available_memory_bytes=h['available_memory_bytes'],summary=summary)
+    if include_diagnostics:
+        from runtime_local_diagnostics import diagnose
+        result['diagnostics']=diagnose(repeats)
+    return result
 
 def compare_candidates(a,b,confirmed_same_host):
     require(confirmed_same_host,'explicit same host and workload conditions confirmation required')
@@ -103,8 +107,9 @@ def main():
     p.add_argument('--baseline',type=pathlib.Path)
     p.add_argument('--confirm-same-host',action='store_true')
     p.add_argument('--output',type=pathlib.Path,required=True)
+    p.add_argument('--diagnostics',action='store_true',help='derive descriptive bottleneck observations from validated raw cases')
     a=p.parse_args()
-    result=review(a.result)
+    result=review(a.result,include_diagnostics=a.diagnostics)
     if a.baseline is not None:
         result['candidate_comparison']=compare_candidates(review(a.baseline),result,a.confirm_same_host)
     with a.output.open('x') as f:json.dump(result,f,indent=2,allow_nan=False)

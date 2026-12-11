@@ -145,3 +145,14 @@ python3 -E -B tests/acceptance/runtime_local_session_review.py \
 ```
 
 The reviewer reconstructs quality from raw stage evidence, verifies exact stage order and states, requested coverage, recorded host guards, native identity and the pinned historical security register. A dataset resource-blocked prefix is replayable but exits 2; a complete content replay exits 0. Failed, interrupted, unfinished and schema 1 sessions are not eligible for this replay; retain them for diagnostics and rerun to generate schema 2. Standard runner smoke now requires independent replay and retains its review JSON when the session is eligible. Evidence must remain unchanged during review; local file hashes are not signatures or proof of execution. No approval, host attestation, fresh security scan or release authorization is granted.
+
+### Stage 12 — native bottleneck observations
+
+Opt in to descriptive diagnostics when replaying an existing native matrix:
+
+```sh
+python3 -E -B tests/acceptance/runtime_local_comparison_review.py \
+  --result ../local-native-comparison-new --diagnostics --output ../native-diagnostics.json
+```
+
+Every case is verified against the raw hash and frozen row validator before diagnostics. Report per-operation CPU ticks and process I/O, RSS change/HWM, payload and allocation ratios, read/write/hot/other P99, L1 hit/miss fractions and configured layout. Compare paired repeats against Redis for the same profile/pipeline, hybrid against V2 disk, and pipeline 16 against pipeline 1. Missing counters and zero denominators are NOT_AVAILABLE, not zero measurements; median/min/max summarize observed repeats only. CPU ticks cannot establish utilization without clock frequency and an exact counter interval. No device latency, fsync latency, actual page-cache residency or media write amplification is measured. The workload changes with pipeline size; no causal bottleneck, speedup, performance threshold or release approval is inferred. Diagnostics are opt-in so existing quality and session evidence schemas remain unchanged.
