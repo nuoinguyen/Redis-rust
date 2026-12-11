@@ -181,3 +181,8 @@ A completed, validated audit reporting REVIEW_REQUIRED intentionally exits nonze
 ### Final integration B — typed RESP2 differential regression
 
 The shared acceptance client preserves RESP type tags on demand while retaining its existing value-only API for workloads. The V1/V2 shared differential suite compares reply types and nested values against Redis, and checks an explicit mixed pipeline with null versus empty bulk, simple versus bulk, integers, binary data, duplicate MGET/EXISTS/DEL, CLIENT naming and recovery after a command-level error. Error text parity is outside the contract. These are source-level regression additions; exact-candidate execution is required.
+
+
+### Final integration C — disk-only read fast path
+
+Disk-only GET borrows the owned Entry directly without allocating an Arc. Disk-only MGET bypasses cache partition/position buffers, uses one backend read snapshot, and moves owned Bytes into the response, retaining per-wire-occurrence payload budget and LFU accounting. Single-key MGET uses a stack key array. Both modes reject inconsistent backend result cardinality before publication. Shared V1/V2 regression covers binary keys, empty/missing/expired values, duplicate 4 MiB payloads, exact 8 MiB payload budget, over-budget rejection, metrics, integrity and the uncertain-commit latch. Run `cargo test --locked -p rustcache-hybrid --features experimental-v2 disk_read_fast_path` to exercise both formats. Source-level allocation reduction only; actual RSS/latency/throughput gains require an exact-candidate benchmark.

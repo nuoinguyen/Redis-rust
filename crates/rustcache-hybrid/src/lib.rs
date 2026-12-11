@@ -390,6 +390,16 @@ impl<B:Backend> Store<B> {
     // absent; physical removal is left to the background cleaner.
     pub fn inspect<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<T>) -> Result<T> {
         let _guard=self.locks[self.shard(key)].lock().map_err(|_|anyhow!("shard lock poisoned"))?;
+        if self.cache.is_none(){
+            self.ensure_healthy()?;
+            self.metrics.misses.fetch_add(1,Ordering::Relaxed);
+            // A disk-only GET has one owner; no Arc header or atomic
+            // reference count is needed to pass a borrowed Entry to f.
+            let entry=self.db.read_live(key,now_ms())?;
+            if entry.as_ref().is_some_and(|e|e.live(now_ms())){self.record_access(key);}
+            let now=now_ms();
+            return f(entry.as_ref().filter(|e|e.live(now)),now);
+        }
         let entry=self.read(key,Some(now_ms()))?;
         let now=now_ms();
         f(entry.as_deref().filter(|e|e.live(now)),now)
@@ -477,6 +487,15 @@ impl<B:Backend> Store<B> {
         let _guards=self.lock_keys(keys.iter().map(|k|k.as_ref()))?;
         self.ensure_healthy()?;
         let now=now_ms();
+        if self.cache.is_none(){
+            // No hit/miss partition, position vector or initialized output
+            // buffer is needed when every request goes to disk. Preserve
+            // the same snapshot and per-occurrence response accounting.
+            if keys.is_empty(){return Ok(Vec::new());}
+            if keys.len()==1{return self.mget_disk(&[keys[0].as_ref()],now);}
+            let borrowed:Vec<&[u8]>=keys.iter().map(|k|k.as_ref()).collect();
+            return self.mget_disk(&borrowed,now);
+        }
         let mut result=vec![None;keys.len()];
         let mut missing=Vec::new();
         let mut positions=Vec::new();
@@ -501,16 +520,15 @@ impl<B:Backend> Store<B> {
             self.metrics.mget_disk_batches.fetch_add(1,Ordering::Relaxed);
             self.metrics.mget_disk_keys.fetch_add(missing.len() as u64,Ordering::Relaxed);
             let entries=self.db.read_live_many(&missing,now,remaining)?;
+            anyhow::ensure!(entries.len()==missing.len(),"invalid backend response length");
             // Backend accounts every wire occurrence, including duplicates.
-            // Promote a cold key at most once per successful response. No
-            // dedup tree or Arc allocation in disk-only mode.
+            // Promote a cold key at most once per successful response.
             let mut promoted=BTreeSet::<&[u8]>::new();
-            let cache_enabled=self.cache.is_some();
             let multiple=missing.len()>1;
             for ((key,i),entry) in missing.into_iter().zip(positions).zip(entries){
                 if let Some(entry)=entry{
                     self.record_access(key);
-                    if cache_enabled && (!multiple || promoted.insert(key)){
+                    if !multiple || promoted.insert(key){
                         result[i]=Some(entry.value.clone());
                         self.promote_owned(key,entry);
                     }else{
@@ -520,6 +538,19 @@ impl<B:Backend> Store<B> {
             }
         }
         Ok(result)
+    }
+    // Caller retains all affected shards and has checked the failure latch.
+    fn mget_disk(&self,keys:&[&[u8]],now:u64)->Result<Vec<Option<Bytes>>>{
+        let n=keys.len() as u64;
+        self.metrics.misses.fetch_add(n,Ordering::Relaxed);
+        self.metrics.mget_disk_batches.fetch_add(1,Ordering::Relaxed);
+        self.metrics.mget_disk_keys.fetch_add(n,Ordering::Relaxed);
+        let entries=self.db.read_live_many(keys,now,MAX_RESPONSE)?;
+        anyhow::ensure!(entries.len()==keys.len(),"invalid backend response length");
+        Ok(keys.iter().zip(entries).map(|(key,entry)|entry.map(|e|{
+            self.record_access(key);
+            e.value
+        })).collect())
     }
     // Only unconditional SET without options is eligible. A shared transaction
     // observes requests in queue order. Quota rejection is decided before
@@ -689,6 +720,50 @@ impl<B:Backend> Store<B> {
     }
 }
 
+#[cfg(test)]
+fn disk_read_fast_path_contract<B:Backend>(store:&mut Store<B>)->Result<()>{
+    assert!(store.cache.is_none());
+    store.frequency=Some(Frequency::new());
+    let big=Bytes::from(vec![42;4*1024*1024]);
+    let binary=b"key\x00\xff";
+    store.mset(&[binary.as_slice(),big.as_ref(),b"empty".as_slice(),b"".as_slice()])?;
+    let tx=store.db.begin()?;
+    assert_eq!(tx.stage(store.quota,&BTreeMap::from([(b"expired".to_vec(),Some(Entry{value:big.clone(),expires_ms:Some(1)}))]))?,Stage::Applied);
+    tx.commit()?;
+    let frequency=store.frequency.as_ref().unwrap();
+    let hash=store.key_hash(binary);
+    let misses=store.metrics.misses.load(Ordering::Relaxed);
+    let batches=store.metrics.mget_disk_batches.load(Ordering::Relaxed);
+    let keys=store.metrics.mget_disk_keys.load(Ordering::Relaxed);
+    assert!(store.mget(&[] as &[&[u8]])?.is_empty());
+    assert_eq!(store.metrics.mget_disk_batches.load(Ordering::Relaxed),batches);
+    assert_eq!(store.inspect(binary,|e,_|Ok(e.unwrap().value.clone()))?,big);
+    assert!(store.inspect(b"expired",|e,_|Ok(e.is_none()))?);
+    let one=store.mget(&[b"empty".as_slice()])?;
+    assert_eq!(one[0].as_ref().unwrap().len(),0);
+    let rows=store.mget(&[binary.as_slice(),b"missing".as_slice(),b"expired".as_slice(),binary.as_slice(),b"empty".as_slice()])?;
+    assert_eq!(rows[0].as_ref().unwrap(),&big);
+    assert_eq!(rows[0].as_ref().unwrap().as_ptr(),rows[3].as_ref().unwrap().as_ptr());
+    assert!(rows[1].is_none()&&rows[2].is_none());
+    assert_eq!(rows[4].as_ref().unwrap().len(),0);
+    assert_eq!(frequency.estimate(hash),3);
+    drop(rows);
+    assert!(store.mget(&[binary,binary,binary]).is_err());
+    // Failed budget admission counts attempted disk reads but must not
+    // record any cold-key accesses or publish partial results.
+    assert_eq!(frequency.estimate(hash),3);
+    assert_eq!(store.metrics.misses.load(Ordering::Relaxed),misses+11);
+    assert_eq!(store.metrics.mget_disk_batches.load(Ordering::Relaxed),batches+3);
+    assert_eq!(store.metrics.mget_disk_keys.load(Ordering::Relaxed),keys+9);
+    assert_eq!(store.metrics.hits.load(Ordering::Relaxed),0);
+    assert_eq!(store.metrics.l1_admission_skips.load(Ordering::Relaxed),0);
+    assert!(store.db.read_meta(b"expired")?.is_some());
+    assert_eq!(store.db.verify()?.entries,3);
+    store.fail_commit();
+    assert!(store.inspect(binary,|_,_|Ok(())).is_err());
+    assert!(store.mget(&[binary]).is_err());
+    Ok(())
+}
 #[cfg(all(test,feature="experimental-v2"))]
 mod v2_integration_tests{
     use super::*;
@@ -701,6 +776,12 @@ mod v2_integration_tests{
         let path=root.0.join("data.redb");
         drop(ExperimentalDisk::create(&path,8*1024*1024,60*1024)?);
         Ok((root,path))
+    }
+    #[test]
+    fn v2_disk_read_fast_path_preserves_snapshot_budget_and_metrics()->Result<()>{
+        let(_root,path)=create("disk-read-fast-path")?;
+        let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,0,16*1024*1024,0,false)?;
+        disk_read_fast_path_contract(&mut store)
     }
     #[test]
     fn v2_writer_unwind_latches_uncertain_and_requires_reopen()->Result<()>{
@@ -1035,6 +1116,15 @@ mod integrity_tests {
             assert_eq!(store.metrics.metadata_mutations.load(Ordering::Relaxed),5);
             assert_eq!(store.metrics.misses.load(Ordering::Relaxed),0);
             Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn v1_disk_read_fast_path_preserves_snapshot_budget_and_metrics()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-disk-read-fast-path-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,0,16*1024*1024,0,false)?;
+            disk_read_fast_path_contract(&mut store)
         })();
         let _=std::fs::remove_file(path);result
     }
