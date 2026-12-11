@@ -238,6 +238,10 @@ impl<B:Backend> Store<B> {
         result
     }
     fn commit_measured(&self,tx:B::Tx)->Result<()> {
+        // A different shard may have failed while this writer was staging.
+        // Dropping the uncommitted snapshot is safe; do not count it as an
+        // attempted durable commit or claim an uncertain commit outcome.
+        self.ensure_healthy()?;
         self.metrics.commit_attempts.fetch_add(1,Ordering::Relaxed);
         let start=Instant::now();
         #[cfg(not(test))]
@@ -551,6 +555,9 @@ impl<B:Backend> Store<B> {
     // Both payload and metadata mutation paths share the same commit and
     // expired-row cleanup policy. Caller retains mutation locks throughout.
     fn finish_change<T>(&self,key:&[u8],old:Option<EntryMeta>,now:u64,change:Change<T>)->Result<T>{
+        // A callback can span a concurrent fatal failure, even if it
+        // ultimately requests no write. Recheck before returning success.
+        self.ensure_healthy()?;
         let expired=old.is_some_and(|e|!e.live(now));
         match change {
             Change::Keep(result) if !expired => Ok(result),
@@ -1042,12 +1049,26 @@ fn shard_failure_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->Result
     store.mset(&[a.as_slice(),b"old".as_slice(),other.as_slice(),b"stable".as_slice()])?;
     let before=store.db.verify()?;
     let attempts=store.metrics.commit_attempts.load(Ordering::Relaxed);
-    // Panic under the shard lock, outside the writer gate. No transaction
-    // was started, so report a runtime failure, not ambiguous durability.
-    let panic=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
-        let _:Result<()>=store.apply(a,|_,_|panic!("injected callback panic before commit"));
-    }));
-    assert!(panic.is_err());
+    // Stage a real transaction on an unrelated shard, then let another
+    // shard panic before its writer gate. No durable commit has started.
+    {
+        let _shard=store.lock_shard(store.shard(&other))?;
+        let _writer=store.lock_writer()?;
+        let tx=store.db.begin()?;
+        let change=Entry{value:Bytes::from_static(b"staged-not-committed"),expires_ms:None};
+        assert_eq!(tx.stage_entry(store.quota,&other,&change)?,Stage::Applied);
+        std::thread::scope(|scope|{
+            scope.spawn(||{
+                let panic=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                    let _:Result<()>=store.apply(a,|_,_|panic!("injected callback panic before commit"));
+                }));
+                assert!(panic.is_err());
+            }).join().unwrap();
+        });
+        assert_eq!(store.storage_failure_reason(),Some("storage_shard_failed"));
+        assert!(store.commit_measured(tx).unwrap_err().to_string().contains("storage_shard_failed"));
+        assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),attempts);
+    }
     assert!(store.locks[store.shard(a)].is_poisoned());
     assert!(!store.commit_outcome_uncertain());
     assert_eq!(store.storage_failure_reason(),Some("storage_shard_failed"));

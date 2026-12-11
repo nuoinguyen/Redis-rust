@@ -130,6 +130,17 @@ fn group_worker_result(result:std::result::Result<std::result::Result<(),&'stati
     result.map_err(anyhow::Error::from)?.map_err(|reason|anyhow::anyhow!("{reason}"))
 }
 
+// Keep the future pinned across select iterations. Even an idle service
+// with no clients and group commit disabled must notice fatal storage state.
+async fn wait_storage_failure<B:Backend>(store:&Store<B>)->&'static str{
+    let mut tick=tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop{
+        tick.tick().await;
+        if let Some(reason)=store.storage_failure_reason(){return reason;}
+    }
+}
+
 async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storage:Store<B>,format:&str)->Result<()>{
     let rustcache_config::Settings{addr,cache_entry_limit,cache_write_allocate,mode,disk_reserve_bytes,lfu,metrics_addr,cleanup_ms,cleanup_batch,max_conn,max_work,password,frame_timeout,response_timeout,source,high,low,group_us,group_adaptive,active_slots,planned_memory_mb,memory_budget_mb,auth_max_failures,..}=settings;
     storage.configure_disk_reserve(disk_reserve_bytes)?;
@@ -190,10 +201,16 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     eprintln!("rustcache listening on {addr} ({mode}, storage={format})");
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
+    let storage_failure=wait_storage_failure(store.as_ref());
+    tokio::pin!(storage_failure);
     let accept_result:Result<()>=loop {
+        // Avoid accepting another connection after an observed failure,
+        // while the independent tick wakes a completely idle accept loop.
+        if let Some(reason)=store.storage_failure_reason(){break Err(anyhow::anyhow!("{reason}; restart and verify database"));}
         tokio::select! {
             biased;
             _=&mut shutdown=>break Ok(()),
+            reason=&mut storage_failure=>break Err(anyhow::anyhow!("{reason}; restart and verify database")),
             // A configured worker is part of the service contract. A
             // completed handle is consumed exactly once; shutdown must not
             // poll it again. Prioritize failures over accepting new clients.
@@ -282,6 +299,25 @@ mod lifecycle_tests{
             for line in ["active_connections:0","connection_peak:1","connection_limit:1","connection_admission_rejections:1"]{
                 assert!(info.lines().any(|v|v==line),"{line}");
             }
+            Ok(())
+        }.await;
+        let _=std::fs::remove_file(path);result
+    }
+    #[tokio::test]
+    async fn idle_storage_supervision_detects_fatal_shard_failure()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-idle-supervisor-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=async{
+            let store=Arc::new(Store::open(path.to_str().unwrap(),8*1024*1024,0,1024*1024,0,false)?);
+            let observed=store.clone();
+            let supervisor=tokio::spawn(async move{wait_storage_failure(observed.as_ref()).await});
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!supervisor.is_finished());
+            let panic=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                let _:Result<()>=store.inspect(b"key",|_,_|panic!("injected read callback panic"));
+            }));
+            assert!(panic.is_err());
+            assert_eq!(timeout(Duration::from_secs(2),supervisor).await??,"storage_shard_failed");
+            assert!(!store.commit_outcome_uncertain());
             Ok(())
         }.await;
         let _=std::fs::remove_file(path);result
