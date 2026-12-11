@@ -191,3 +191,8 @@ Disk-only GET borrows the owned Entry directly without allocating an Arc. Disk-o
 ### Final integration C — duplicate MSET payload ownership
 
 MSET builds its transaction-owned map in reverse request order and lazily copies only the final value of each key. Earlier duplicate payloads are not materialized; the final detached Bytes still preserve the existing last-wins, TTL clearing, net quota and atomic commit contracts. Shared V1/V2 regression instruments AsRef accesses to prove superseded payloads are not copied, checks empty values and TTL index cleanup, and verifies rollback of an over-quota final value. Run `cargo test --locked -p rustcache-hybrid --features experimental-v2 duplicate_mset_copies_only_final_payload`. The allocation reduction is specific to duplicate-key MSET; no measured RSS or throughput claim is made.
+
+
+### Final integration C — V2 direct single read and reusable chunk-key scratch
+
+V2 GET returns the decoded Entry directly without a one-element results vector. GET and MGET share header, expiry, payload-budget and chunk-length checks. A batch reuses a single chunk-key buffer across distinct binary keys, expanding only if required; repeated keys still share immutable payloads and consume per-occurrence budget. The read snapshot and on-disk encoding are unchanged. Regression covers all three chunk layouts, zero-length and 4096-byte keys, inline/chunked values, duplicate payload sharing, expiry, malformed and missing chunks. Run `cargo test --locked -p rustcache-disk --features experimental-v2 single_and_batch_reads_share_validation_and_chunk_key_scratch`. Source-level reduction in auxiliary allocations; no measured RSS or throughput claim.

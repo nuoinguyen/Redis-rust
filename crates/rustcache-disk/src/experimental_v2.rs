@@ -25,11 +25,17 @@ fn part(id:&[u8],index:usize)->Vec<u8>{
     let mut k=Vec::with_capacity(6+id.len());k.extend_from_slice(&(id.len() as u16).to_be_bytes());
     k.extend_from_slice(id);k.extend_from_slice(&(index as u32).to_be_bytes());k
 }
-// One allocation per chunked key, not per chunk. The encoding remains
-// byte-for-byte compatible with the persisted V2 format.
+// Reusable chunk-key scratch, with no allocation per chunk. The encoding
+// remains byte-for-byte compatible with the persisted V2 format.
 struct PartKey(Vec<u8>);
 impl PartKey{
     fn new(id:&[u8])->Self{Self(part(id,0))}
+    fn reset(&mut self,id:&[u8]){
+        self.0.clear();
+        self.0.extend_from_slice(&(id.len() as u16).to_be_bytes());
+        self.0.extend_from_slice(id);
+        self.0.extend_from_slice(&0u32.to_be_bytes());
+    }
     fn at(&mut self,index:usize)->&[u8]{
         let end=self.0.len();
         self.0[end-4..].copy_from_slice(&(index as u32).to_be_bytes());
@@ -287,41 +293,61 @@ pub type ReadResult=Vec<Option<Arc<Value>>>;
 fn read_many(db:&Database,chunk:usize,keys:&[&[u8]],now:u64,budget:usize)->Result<ReadResult>{
     read_snapshot(db,chunk,keys,Some(now),budget,|bytes,expiry|Arc::new(Value{bytes,expiry}))
 }
+// Both single-key and batched reads use the same header, TTL, budget and
+// chunk validation. The caller owns the read transaction and table handles.
+fn read_payload(
+    h:&redb::ReadOnlyTable<&'static [u8],&'static [u8]>,
+    d:&redb::ReadOnlyTable<&'static [u8],&'static [u8]>,
+    id:&[u8],chunk:usize,now:Option<u64>,remaining:&mut usize,scratch:&mut Option<PartKey>,
+)->Result<Option<(Vec<u8>,u64)>>{
+    ensure!(id.len()<=4096,"key too large");
+    let Some(raw)=h.get(id)? else{return Ok(None);};
+    let (expiry,len)=header(raw.value())?;
+    if expiry!=0&&now.is_some_and(|now|expiry<=now){return Ok(None);}
+    *remaining=remaining.checked_sub(len).ok_or_else(||anyhow::anyhow!("response too large"))?;
+    let mut bytes=Vec::with_capacity(len);
+    if len<=INLINE{bytes.extend_from_slice(&raw.value()[16..]);}
+    else{
+        if let Some(key)=scratch.as_mut(){key.reset(id);}
+        else{*scratch=Some(PartKey::new(id));}
+        let key=scratch.as_mut().expect("chunk key initialized");
+        for j in 0..parts(len,chunk){
+            let v=d.get(key.at(j))?.ok_or_else(||anyhow::anyhow!("missing chunk"))?;
+            let expected=(len-j*chunk).min(chunk);
+            ensure!(v.value().len()==expected,"invalid chunk length");
+            bytes.extend_from_slice(v.value());
+        }
+    }
+    Ok(Some((bytes,expiry)))
+}
+// GET returns the entry directly; no result Vec or duplicate-key map.
+fn read_single(db:&Database,chunk:usize,id:&[u8],now:Option<u64>)->Result<Option<Entry>>{
+    ensure!(chunk>0,"invalid chunk size");
+    let tx=db.begin_read()?;
+    let h=tx.open_table(HEAD)?;let d=tx.open_table(DATA)?;
+    let mut remaining=MAX;
+    let mut scratch=None;
+    Ok(read_payload(&h,&d,id,chunk,now,&mut remaining,&mut scratch)?
+        .map(|(bytes,expiry)|entry(bytes,expiry)))
+}
 fn read_snapshot<T:Clone>(db:&Database,chunk:usize,keys:&[&[u8]],now:Option<u64>,budget:usize,make:impl Fn(Vec<u8>,u64)->T)->Result<Vec<Option<T>>>{
     ensure!(chunk>0,"invalid chunk size");
     let tx=db.begin_read()?;
     let h=tx.open_table(HEAD)?;let d=tx.open_table(DATA)?;
-    // GET avoids allocating a deduplication tree; MGET keeps only borrowed
-    // keys and output indices, not additional payload owners.
+    // MGET keeps borrowed keys and output indices, not extra payload owners.
+    // One reusable chunk-key buffer grows only when a longer key needs it.
     let mut seen:BTreeMap<&[u8],(usize,usize)>=BTreeMap::new();
     let dedup=keys.len()>1;
     let mut out:Vec<Option<T>>=Vec::with_capacity(keys.len());let mut remaining=budget;
+    let mut scratch=None;
     for &id in keys{
-        ensure!(id.len()<=4096,"key too large");
         if let Some(&(index,len))=seen.get(id){
             remaining=remaining.checked_sub(len).ok_or_else(||anyhow::anyhow!("response too large"))?;
             out.push(out[index].clone());continue;
         }
-        let mut charged=0;
-        let value=if let Some(raw)=h.get(id)?{
-            let (expiry,len)=header(raw.value())?;
-            if expiry!=0&&now.is_some_and(|now|expiry<=now){None}else{
-                charged=len;
-                remaining=remaining.checked_sub(len).ok_or_else(||anyhow::anyhow!("response too large"))?;
-                let mut bytes=Vec::with_capacity(len);
-                if len<=INLINE{bytes.extend_from_slice(&raw.value()[16..]);}
-                else{
-                    let mut key=PartKey::new(id);
-                    for j in 0..parts(len,chunk){
-                        let v=d.get(key.at(j))?.ok_or_else(||anyhow::anyhow!("missing chunk"))?;
-                        let expected=(len-j*chunk).min(chunk);
-                        ensure!(v.value().len()==expected,"invalid chunk length");
-                        bytes.extend_from_slice(v.value());
-                    }
-                }
-                Some(make(bytes,expiry))
-            }
-        }else{None};
+        let payload=read_payload(&h,&d,id,chunk,now,&mut remaining,&mut scratch)?;
+        let charged=payload.as_ref().map_or(0,|(bytes,_)|bytes.len());
+        let value=payload.map(|(bytes,expiry)|make(bytes,expiry));
         if dedup{seen.insert(id,(out.len(),charged));}
         out.push(value);
     }
@@ -672,10 +698,10 @@ impl Backend for ExperimentalDisk{
         Ok(tx)
     }
     fn read(&self,id:&[u8])->Result<Option<Entry>>{
-        Ok(read_snapshot(&self.db,self.chunk,&[id],None,MAX,entry)?.pop().flatten())
+        read_single(&self.db,self.chunk,id,None)
     }
     fn read_live(&self,id:&[u8],now:u64)->Result<Option<Entry>>{
-        Ok(read_snapshot(&self.db,self.chunk,&[id],Some(now),MAX,entry)?.pop().flatten())
+        read_single(&self.db,self.chunk,id,Some(now))
     }
     fn read_live_many(&self,keys:&[&[u8]],now:u64,max_bytes:usize)->Result<Vec<Option<Entry>>>{
         read_snapshot(&self.db,self.chunk,keys,Some(now),max_bytes,entry)
@@ -970,6 +996,60 @@ fn reusable_chunk_key_matches_persisted_encoding(){
     }
 }
 
+#[test]
+fn single_and_batch_reads_share_validation_and_chunk_key_scratch()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-read-scratch-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    for chunk in [60*1024,120*1024,240*1024]{
+        let disk=ExperimentalDisk::create(&root.0.join(format!("{chunk}.redb")),8*1024*1024,chunk)?;
+        let long=vec![255;4096];
+        let ids:[&[u8];5]=[&long,b"",b"\x00\xff",b"inline",b"expired"];
+        let model=Model::from([
+            (ids[0].to_vec(),value(chunk+1,1,0)),
+            (ids[1].to_vec(),value(chunk*2+7,2,0)),
+            (ids[2].to_vec(),value(INLINE+1,3,0)),
+            (ids[3].to_vec(),value(INLINE,4,0)),
+            (ids[4].to_vec(),value(chunk+1,5,100)),
+        ]);
+        let changes:Changes=model.iter().map(|(id,v)|(id.clone(),Some(v.clone()))).collect();
+        assert!(disk.apply(16*1024*1024,&changes)?);
+        let keys=[ids[0],ids[1],ids[2],ids[3],ids[4],ids[1],b"missing"];
+        let budget=model[ids[0]].bytes.len()+2*model[ids[1]].bytes.len()+model[ids[2]].bytes.len()+model[ids[3]].bytes.len();
+        let rows=disk.read_live_many(&keys,100,budget)?;
+        for (i,id) in keys.iter().enumerate(){
+            let single=disk.read_live(id,100)?;
+            assert_eq!(single.as_ref().map(|v|(&v.value,v.expires_ms)),rows[i].as_ref().map(|v|(&v.value,v.expires_ms)));
+            if let Some(v)=model.get(*id){
+                assert_eq!(disk.read(id)?.unwrap().value.as_ref(),v.bytes.as_slice());
+            }
+        }
+        assert!(rows[4].is_none()&&rows[6].is_none());
+        assert_eq!(rows[1].as_ref().unwrap().value.as_ptr(),rows[5].as_ref().unwrap().value.as_ptr());
+        assert!(disk.read_live_many(&keys,100,budget-1).is_err());
+        let mut scratch=PartKey::new(&long);
+        let ptr=scratch.0.as_ptr();
+        for id in ids{
+            scratch.reset(id);
+            for index in [0,1,17,255]{assert_eq!(scratch.at(index),part(id,index).as_slice());}
+            assert_eq!(scratch.0.as_ptr(),ptr);
+        }
+        let integrity=disk.verify()?;
+        assert_eq!(integrity.entries,5);
+        // Missing and malformed chunks must fail both live read paths.
+        let tx=disk.db.begin_write()?;
+        {let mut d=tx.open_table(DATA)?;d.remove(part(ids[0],1).as_slice())?;d.insert(part(ids[4],0).as_slice(),b"bad".as_slice())?;}
+        tx.commit()?;
+        assert!(disk.read(ids[0]).is_err());
+        assert!(disk.read_live(ids[0],0).is_err());
+        assert!(disk.read_live_many(&[ids[3],ids[0]],0,MAX).is_err());
+        assert!(disk.read(ids[4]).is_err());
+        assert!(disk.read_live(ids[4],99).is_err());
+        assert!(disk.read_live(ids[4],100)?.is_none());
+        assert!(disk.read_live_many(&[ids[4]],100,0)?[0].is_none());
+        assert_eq!(disk.logical_bytes()?,integrity.logical_bytes);
+    }
+    Ok(())
+}
 #[test]
 fn large_value_single_and_duplicate_read_paths()->Result<()>{
     let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-readpath-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
