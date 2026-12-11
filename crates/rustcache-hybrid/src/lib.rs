@@ -213,6 +213,18 @@ impl<B:Backend> Store<B> {
     pub fn sample_pressure(&self)->Result<()> {
         let _gate=self.cache_admission.write().unwrap_or_else(|e|e.into_inner());
         let result=self.pressure.sample();
+        self.sweep_under_pressure();
+        result
+    }
+    /// Used when the sampling task itself fails, rather than returning a
+    /// normal sample error. Refuse new admissions and sweep under the same
+    /// gate as a normal pressure transition.
+    pub fn invalidate_pressure_sample(&self){
+        let _gate=self.cache_admission.write().unwrap_or_else(|e|e.into_inner());
+        self.pressure.invalidate_sample();
+        self.sweep_under_pressure();
+    }
+    fn sweep_under_pressure(&self){
         if self.pressure.under_pressure() {
             if let Some(cache)=&self.cache {
                 cache.invalidate_all();
@@ -220,7 +232,6 @@ impl<B:Backend> Store<B> {
                 self.metrics.l1_pressure_sweeps.fetch_add(1,Ordering::Relaxed);
             }
         }
-        result
     }
     /// Limit the weight of one cache entry independently of total L1 capacity.
     /// Configure before serving requests. Zero means the existing full capacity.
@@ -865,6 +876,33 @@ mod v2_integration_tests{
         let reopened=Store::open_v2(name,8*1024*1024,1024*1024,16*1024*1024,0,false)?;
         assert_eq!(reopened.inspect(b"key",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"new");
         assert_eq!(reopened.db.verify()?.entries,1);
+        Ok(())
+    }
+    #[test]
+    fn v2_sampler_failure_invalidates_l1_and_blocks_new_admission()->Result<()>{
+        let(root,path)=create("sampler-failure")?;
+        let sample=root.0.join("memory.current");
+        std::fs::write(&sample,"1")?;
+        let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
+        store.pressure=Pressure::new(Some(sample.clone()),100,80)?;
+        store.sample_pressure()?;
+        store.mset(&[b"key".as_slice(),b"old".as_slice()])?;
+        let cache=store.cache.as_ref().unwrap();
+        assert!(cache.contains_key(b"key".as_slice()));
+        // Emulate a failed sampling task after the last healthy sample.
+        store.invalidate_pressure_sample();
+        assert!(store.pressure.rejects(b"GET"));
+        assert!(!store.pressure.rejects(b"DEL"));
+        assert!(!cache.contains_key(b"key".as_slice()));
+        // Work already admitted may finish durably but must not refill L1.
+        store.mset(&[b"key".as_slice(),b"new".as_slice()])?;
+        assert_eq!(store.inspect(b"key",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"new");
+        assert!(!cache.contains_key(b"key".as_slice()));
+        std::fs::write(&sample,"80")?;store.sample_pressure()?;
+        assert!(!store.pressure.under_pressure());
+        store.inspect(b"key",|_,_|Ok(()))?;
+        assert_eq!(cache.get(b"key".as_slice()).unwrap().value.as_ref(),b"new");
+        assert_eq!(store.db.verify()?.entries,1);
         Ok(())
     }
     #[test]

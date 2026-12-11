@@ -112,7 +112,21 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {tick.tick().await;let s=store.clone();
                 match tokio::task::spawn_blocking(move||s.sample_pressure()).await {
-                    Ok(Ok(()))=>{},Ok(Err(e))=>eprintln!("memory sample failed: {e}"),Err(e)=>{eprintln!("memory sampling task failed: {e}");break;}
+                    Ok(Ok(()))=>{},
+                    Ok(Err(e))=>eprintln!("memory sample failed: {e}"),
+                    Err(e)=>{
+                        // A panic/cancellation must not leave the last healthy
+                        // reading active indefinitely. Fail closed until restart.
+                        // Run cache invalidation off the async executor as usual.
+                        let failed=store.clone();
+                        if let Err(err)=tokio::task::spawn_blocking(move||failed.invalidate_pressure_sample()).await{
+                            // Even if the L1 sweep panics, refuse admissions.
+                            store.pressure.invalidate_sample();
+                            eprintln!("memory pressure invalidation failed: {err}");
+                        }
+                        eprintln!("memory sampling task failed; restart required: {e}");
+                        break;
+                    }
                 }
             }
         }))

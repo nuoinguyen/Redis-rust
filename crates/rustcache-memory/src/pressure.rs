@@ -33,23 +33,37 @@ impl Pressure {
     pub fn sample(&self)->Result<()> {
         let Some(path)=&self.source else {return Ok(());};
         let result=(||->Result<u64>{
-            let mut raw=String::new();
             if !std::fs::metadata(path)?.is_file(){bail!("pressure sample must be a regular file");}
-            let file=std::fs::File::open(path)?;
+            let mut file=std::fs::File::open(path)?;
             if !file.metadata()?.is_file(){bail!("pressure sample must be a regular file");}
-            file.take(129).read_to_string(&mut raw)?;
-            if raw.len()>128{bail!("pressure sample exceeds 128 bytes");}
+            // A fixed stack buffer includes one overflow-detection byte.
+            // Do not allocate a String on every periodic cgroup sample.
+            let mut raw=[0u8;129];
+            let mut len=0;
+            while len<raw.len(){
+                match file.read(&mut raw[len..]){
+                    Ok(0)=>break,
+                    Ok(n)=>len+=n,
+                    Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+                    Err(e)=>return Err(e.into()),
+                }
+            }
+            if len>128{bail!("pressure sample exceeds 128 bytes");}
+            let raw=std::str::from_utf8(&raw[..len]).context("invalid pressure sample encoding")?;
             Ok(raw.trim().parse::<u64>().context("invalid pressure sample")?)
         })();
         match result {
             Ok(value)=>{self.update(value);Ok(())},
-            Err(e)=>{
-                self.valid.store(false,Ordering::Release);
-                self.blocked.store(true,Ordering::Release);
-                self.sample_errors.fetch_add(1,Ordering::Relaxed);
-                Err(e)
-            }
+            Err(e)=>{self.invalidate_sample();Err(e)}
         }
+    }
+    /// A stopped or failed sampler is not evidence of available memory.
+    /// Caller serializes this transition with sampling and cache admission.
+    pub fn invalidate_sample(&self){
+        if !self.enabled(){return;}
+        self.valid.store(false,Ordering::Release);
+        self.blocked.store(true,Ordering::Release);
+        self.sample_errors.fetch_add(1,Ordering::Relaxed);
     }
     /// Includes invalid samples (fail closed). Unlike rejects(), this
     /// observation does not count a client rejection.
@@ -87,6 +101,30 @@ mod tests {
             assert!(p.sample().is_err());assert!(p.under_pressure());
             std::fs::write(&path,"80\n")?;p.sample()?;
             assert!(!p.under_pressure());Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn fixed_buffer_and_invalidated_sampler_fail_closed()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-sample-stack-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        let result=(||->Result<()>{
+            let p=Pressure::new(Some(path.clone()),100,80)?;
+            std::fs::write(&path,format!("1{}"," ".repeat(127)))?;
+            p.sample()?;assert!(!p.under_pressure());
+            for raw in [b"".as_slice(),b"\xff".as_slice(),b"18446744073709551616".as_slice(),b"9x".as_slice()]{
+                std::fs::write(&path,raw)?;
+                assert!(p.sample().is_err());assert!(p.rejects(b"GET"));
+            }
+            std::fs::write(&path,b"80\n")?;p.sample()?;
+            assert!(!p.under_pressure());
+            p.invalidate_sample();
+            assert!(p.under_pressure());assert!(p.rejects(b"SET"));assert!(!p.rejects(b"DEL"));
+            assert!(p.info().contains("memory_pressure_valid:0\r\n"));
+            assert_eq!(p.sample_errors.load(Ordering::Relaxed),5);
+            std::fs::write(&path,b"81\n")?;p.sample()?;assert!(p.under_pressure());
+            std::fs::write(&path,b"80\n")?;p.sample()?;assert!(!p.under_pressure());
+            let disabled=Pressure::default();disabled.invalidate_sample();assert!(!disabled.under_pressure());
+            Ok(())
         })();
         let _=std::fs::remove_file(path);result
     }
