@@ -381,7 +381,10 @@ impl<B:Backend> Store<B> {
     // All changed entries, TTL index and logical quota are committed together.
     // Callers hold the affected shard locks until cache publication completes.
     fn mutate(&self,tx:&B::Tx,changes:&BTreeMap<Vec<u8>,Option<Entry>>)->Result<()> {
-        match self.precommit(tx.stage(self.quota,changes))? {
+        self.require_applied(tx.stage(self.quota,changes))
+    }
+    fn require_applied(&self,result:Result<Stage>)->Result<()>{
+        match self.precommit(result)? {
             Stage::Applied=>Ok(()),
             Stage::QuotaRejected=>{self.metrics.rejected.fetch_add(1,Ordering::Relaxed);bail!("logical disk quota exceeded")}
         }
@@ -455,6 +458,25 @@ impl<B:Backend> Store<B> {
             bail!("logical disk quota exceeded; eviction budget exhausted");
         }
         Ok(victims)
+    }
+    // One replacement without eviction does not need an owned key or a
+    // mutation map. Reuse the backend's single-entry staging contract.
+    // The caller retains the affected shard(s) through publication.
+    fn commit_entry(&self,key:&[u8],entry:Entry)->Result<()>{
+        if self.eviction{
+            return self.commit_changes(BTreeMap::from([(key.to_vec(),Some(entry))]));
+        }
+        self.ensure_healthy()?;
+        let _writer=self.lock_writer()?;
+        self.ensure_healthy()?;
+        self.guard_unguarded_growth()?;
+        self.guard_physical_growth()?;
+        self.guard_disk_growth(entry.size(key))?;
+        let tx=self.precommit(self.db.begin())?;
+        self.require_applied(tx.stage_entry(self.quota,key,&entry))?;
+        self.commit_measured(tx)?;
+        if self.cache.is_some(){self.publish(key.to_vec(),Some(entry));}
+        Ok(())
     }
     fn commit_changes(&self, mut changes:BTreeMap<Vec<u8>,Option<Entry>>) -> Result<()> {
         self.ensure_healthy()?;
@@ -578,7 +600,7 @@ impl<B:Backend> Store<B> {
                 if expired {self.metrics.expired.fetch_add(1,Ordering::Relaxed);}
                 Ok(result)
             }
-            Change::Put(entry,result) => { self.commit_changes(BTreeMap::from([(key.to_vec(),Some(entry))]))?; Ok(result) }
+            Change::Put(entry,result) => { self.commit_entry(key,entry)?; Ok(result) }
             Change::SetExpiry(expiry,result)=>{
                 let expected=old.filter(|e|e.live(now)).ok_or_else(||anyhow!("expiry mutation requires live entry"))?;
                 self.commit_expiry(key,expected,expiry)?;
@@ -727,6 +749,11 @@ impl<B:Backend> Store<B> {
     pub fn mset(&self, pairs:&[impl AsRef<[u8]>]) -> Result<()> {
         if pairs.is_empty() || pairs.len()%2!=0 {bail!("invalid key/value pairs");}
         let _guards=self.lock_for_mutation(pairs.chunks_exact(2).map(|p|p[0].as_ref()))?;
+        if pairs.len()==2{
+            return self.commit_entry(pairs[0].as_ref(),Entry{
+                value:Bytes::copy_from_slice(pairs[1].as_ref()),expires_ms:None,
+            });
+        }
         // Walk backwards and allocate a detached payload only for the final
         // occurrence of each key. Earlier duplicate values cannot become
         // visible; do not copy them or retain their request buffer.
@@ -1256,6 +1283,8 @@ fn actual_commit_error_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->
         1=>store.group_set(&[(b"a".to_vec(),Bytes::from_static(b"new-a")),(b"b".to_vec(),Bytes::from_static(b"new-b"))]).map(|_|()),
         2=>store.apply_meta(b"a",|_,_|Ok(Change::SetExpiry(None,()))),
         3=>store.cleanup_expired(8).map(|_|()),
+        4=>store.mset(&[b"a".as_slice(),b"new-a".as_slice()]),
+        5=>store.apply_meta(b"a",|_,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"new-a"),expires_ms:Some(expiry)},()))),
         _=>unreachable!(),
     };
     assert!(result.unwrap_err().to_string().contains("injected"),"operation={operation} fault={fault}");
@@ -1280,15 +1309,48 @@ fn actual_commit_error_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->
     assert_eq!(reopened.db.verify()?,durable);
     let committed=fault==2;
     let pair_changed=committed&&operation<=1;
-    let expected_a=if pair_changed{b"new-a"}else{b"old-a"};
+    let expected_a=if pair_changed||(committed&&matches!(operation,4|5)){b"new-a"}else{b"old-a"};
     let expected_b=if pair_changed{b"new-b"}else{b"old-b"};
     assert_eq!(reopened.inspect(b"a",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),expected_a);
     assert_eq!(reopened.inspect(b"b",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),expected_b);
-    assert_eq!(reopened.db.read_meta(b"a")?.unwrap().expires_ms,if committed&&operation<=2{None}else{Some(expiry)});
+    assert_eq!(reopened.db.read_meta(b"a")?.unwrap().expires_ms,if committed&&(operation<=2||operation==4){None}else{Some(expiry)});
     assert_eq!(reopened.db.read_meta(b"expired")?.is_none(),committed&&operation==3);
     reopened.mset(&[b"recovered".as_slice(),b"yes".as_slice()])?;
     assert_eq!(reopened.inspect(b"recovered",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"yes");
     assert_eq!(reopened.db.verify()?.entries,durable.entries+1);
+    Ok(())
+}
+#[cfg(test)]
+fn single_entry_stage_contract<B:Backend>(store:&mut Store<B>)->Result<()>{
+    let expiry=now_ms()+600000;
+    store.apply_meta(b"a",|_,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"old"),expires_ms:Some(expiry)},())))?;
+    store.mset(&[b"b".as_slice(),b"stable".as_slice()])?;
+    let before=store.db.verify()?;
+    let attempts=store.metrics.commit_attempts.load(Ordering::Relaxed);
+    let rejected=store.metrics.rejected.load(Ordering::Relaxed);
+    let errors=store.metrics.precommit_errors.load(Ordering::Relaxed);
+    assert!(store.mset(&[b"a".as_slice(),&[7u8;128][..]]).is_err());
+    assert_eq!(store.metrics.rejected.load(Ordering::Relaxed),rejected+1);
+    assert_eq!(store.metrics.precommit_errors.load(Ordering::Relaxed),errors);
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),attempts);
+    assert_eq!(store.db.verify()?,before);
+    assert_eq!(store.inspect(b"a",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
+    assert_eq!(store.db.read_meta(b"a")?.unwrap().expires_ms,Some(expiry));
+    // A malformed replacement must not consume quota or publish cache.
+    assert!(store.apply_meta(b"a",|_,_|Ok(Change::Put(Entry{value:Bytes::from_static(b"x"),expires_ms:Some(0)},()))).is_err());
+    assert_eq!(store.metrics.precommit_errors.load(Ordering::Relaxed),errors+1);
+    assert_eq!(store.db.verify()?,before);
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),attempts);
+    // Existing over-quota stores still admit non-growing replacement.
+    store.quota=1;
+    store.mset(&[b"a".as_slice(),b"x".as_slice()])?;
+    assert_eq!(store.db.read_meta(b"a")?.unwrap().expires_ms,None);
+    assert_eq!(store.inspect(b"a",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"x");
+    assert_eq!(store.db.verify()?.logical_bytes,before.logical_bytes-2);
+    assert_eq!(store.db.verify()?.ttl_entries,0);
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),attempts+1);
+    assert_eq!(store.inspect(b"b",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"stable");
+    assert!(!store.commit_outcome_uncertain());
     Ok(())
 }
 #[cfg(test)]
@@ -1429,6 +1491,18 @@ mod v2_integration_tests{
         Ok((root,path))
     }
     #[test]
+    fn v2_single_entry_stage_preserves_quota_ttl_and_cache()->Result<()>{
+        for hot in [0,1024*1024]{
+            let(_root,path)=create(&format!("single-entry-{hot}"))?;
+            let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,hot,64,0,false)?;
+            single_entry_stage_contract(&mut store)?;
+            let expected=store.db.verify()?;drop(store);
+            let reopened=Store::open_v2(path.to_str().unwrap(),8*1024*1024,hot,64,0,false)?;
+            assert_eq!(reopened.db.verify()?,expected);
+        }
+        Ok(())
+    }
+    #[test]
     fn v2_duplicate_mset_copies_only_final_payload()->Result<()>{
         let(_root,path)=create("duplicate-mset-copy")?;
         let store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,1024*1024,0,false)?;
@@ -1468,7 +1542,7 @@ mod v2_integration_tests{
     }
     #[test]
     fn v2_actual_commit_error_rolls_back_or_persists_and_fails_closed()->Result<()>{
-        for operation in 0..4{
+        for operation in 0..6{
             for fault in 1..=2{
                 let(_root,path)=create(&format!("commit-error-{operation}-{fault}"))?;
                 let open=||Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
@@ -1920,6 +1994,22 @@ mod integrity_tests {
         let _=std::fs::remove_file(path);result
     }
     #[test]
+    fn v1_single_entry_stage_preserves_quota_ttl_and_cache()->Result<()>{
+        for hot in [0,1024*1024]{
+            let path=std::env::temp_dir().join(format!("rustcache-single-entry-{}-{}-{hot}.redb",std::process::id(),now_ms()));
+            let result=(||->Result<()>{
+                let mut store=Store::open(path.to_str().unwrap(),8*1024*1024,hot,64,0,false)?;
+                single_entry_stage_contract(&mut store)?;
+                let expected=store.db.verify()?;drop(store);
+                let reopened=Store::open(path.to_str().unwrap(),8*1024*1024,hot,64,0,false)?;
+                assert_eq!(reopened.db.verify()?,expected);
+                Ok(())
+            })();
+            let _=std::fs::remove_file(path);result?;
+        }
+        Ok(())
+    }
+    #[test]
     fn v1_duplicate_mset_copies_only_final_payload()->Result<()>{
         let path=std::env::temp_dir().join(format!("rustcache-duplicate-mset-copy-{}-{}.redb",std::process::id(),now_ms()));
         let result=(||->Result<()>{
@@ -1975,7 +2065,7 @@ mod integrity_tests {
         let root=std::env::temp_dir().join(format!("rustcache-commit-error-{}-{}",std::process::id(),now_ms()));
         std::fs::create_dir(&root)?;
         let result=(||->Result<()>{
-            for operation in 0..4{
+            for operation in 0..6{
                 for fault in 1..=2{
                     let path=root.join(format!("{operation}-{fault}.redb"));
                     let open=||Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
