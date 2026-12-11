@@ -82,7 +82,7 @@ def run(a):
     report={'candidate_sha':SHA,'parent_image_id':IMAGE,'audit_run_id':RUN,'complete':False,'release_authorized':False,
             'status':'EXPERIMENT_ONLY','source_scan_sha256':summary['scan_sha256'],
             'removal_plan_sha256':hashlib.sha256((a.review/'package-removal-plan.json').read_bytes()).hexdigest(),
-            'scope':'visible-filesystem removal via whiteout layer; lower layers retain payload; no scan or release approval'}
+            'scope':'visible-filesystem removal via whiteout layer; lower layers retain payload; experimental paired scan only, no release approval'}
     tag='rustcache-prune-experiment:'+uuid.uuid4().hex;loaded=False;cid=None
     try:
         with tempfile.TemporaryDirectory(prefix='rc-prune-') as tmp:
@@ -118,6 +118,11 @@ def run(a):
                 require(value['complete'] is True and value['sha']==SHA and value['image_id']==iid,'regression report identity')
                 check(value)
                 report.setdefault('regressions',{})[name]=hashlib.sha256(raw).hexdigest()
+            if a.scanner is not None:
+                from runtime_prune_rescan import rescan
+                paired=rescan(a.scanner,archive,derived,summary,iid,layers,a.output)
+                require(paired['complete'] is True,'paired scan incomplete')
+                report['paired_rescan_sha256']=hashlib.sha256((a.output/'paired-rescan.json').read_bytes()).hexdigest()
             report['complete']=True
     except Exception as exc:
         report['error']=str(exc);raise
@@ -142,6 +147,7 @@ class Tests(unittest.TestCase):
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('candidate','audit','review','output'):p.add_argument('--'+name,type=pathlib.Path)
+    p.add_argument('--scanner',type=pathlib.Path)
     p.add_argument('--self-test',action='store_true');a=p.parse_args()
     if a.self_test:unittest.main(argv=[sys.argv[0]])
     else:run(a)
