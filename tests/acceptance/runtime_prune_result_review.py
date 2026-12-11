@@ -6,7 +6,7 @@ no dataset writes, no independent attestation of the hardware operator.
 """
 import argparse,json,pathlib,sys,tempfile,unittest
 from runtime_prune_full_scale import (SHA,EXPERIMENT_SHA,EXPERIMENT_RUN,PHYSICAL_IMAGE,
-    MIB,require,cmd,load,hashfile,collect_evidence,validate_dataset,require_assertions,validate_resource_cleanup)
+    MIB,require,cmd,load,hashfile,collect_evidence,validate_dataset,require_assertions,validate_resource_cleanup,report_snapshot)
 
 BINDINGS=('artifact_ids','image_id','archive_sha256','retained_archive_sha256',
           'derived_scan_sha256','security_status','producer_report_sha256',
@@ -34,15 +34,15 @@ def review_result(root,reference,tolerance,validator=validate_dataset):
     require(type(tolerance) is int and 0<=tolerance<=4,'invalid independently approved tolerance')
     wrapper_path=root/'physical-full-scale-experiment.json'
     raw_path=root/'physical-full-scale.raw.json'
-    wrapper=load(wrapper_path);raw=load(raw_path)
+    wrapper,wrapper_hash=report_snapshot(wrapper_path)
+    raw,raw_hash=report_snapshot(raw_path)
     check_wrapper(wrapper,reference)
-    raw_hash=hashfile(raw_path)
     check_equal(wrapper['dataset_sha256'],raw_hash,'dataset SHA-256')
     check_equal(raw['peak_overshoot_tolerance_bytes'],tolerance*MIB,'approved memory tolerance')
     dataset=validator(raw,PHYSICAL_IMAGE,tolerance)
     check_equal(wrapper['dataset_evidence'],dataset,'reconstructed dataset evidence')
     return {'candidate_sha':SHA,'experiment_source_sha':EXPERIMENT_SHA,'experiment_run_id':EXPERIMENT_RUN,
-            'image_id':PHYSICAL_IMAGE,'hardware_wrapper_sha256':hashfile(wrapper_path),
+            'image_id':PHYSICAL_IMAGE,'hardware_wrapper_sha256':wrapper_hash,
             'dataset_sha256':raw_hash,'dataset_evidence':dataset,'approved_peak_tolerance_mib':tolerance,
             'verified_ci_bindings':{key:reference[key] for key in BINDINGS},
             'evidence_verification':'PASS','review_provenance_verification':reference['provenance_verification'],'hardware_execution_attestation':'NOT_VERIFIED',
@@ -56,6 +56,7 @@ def run(a):
     require(cmd(['git','rev-parse','HEAD'],cwd=candidate)==SHA and
             not cmd(['git','status','--porcelain','--untracked-files=all'],cwd=candidate),'frozen checkout not clean')
     sys.path[:0]=[str(candidate/'tests'),str(candidate/'tests/acceptance')]
+    require(not a.result.is_symlink(),'symlink evidence root')
     root=a.result.resolve(strict=True);output=a.output.resolve()
     require(not output.is_relative_to(root) and not output.is_relative_to(candidate),'review output must be separate')
     require(0<=a.peak_tolerance_mib<=4,'invalid approved tolerance')
@@ -105,6 +106,11 @@ class Tests(unittest.TestCase):
             w.write_text(json.dumps(wrapper))
             with self.assertRaises(ValueError):review_result(root,ref,1,validator)
             p.write_text(json.dumps(raw)+' ')
+            with self.assertRaises(ValueError):review_result(root,ref,0,validator)
+            # Even if the submitted wrapper hashes these ambiguous bytes,
+            # duplicate JSON keys must not be accepted.
+            p.write_text('{"peak_overshoot_tolerance_bytes":4,"peak_overshoot_tolerance_bytes":0}')
+            w.write_text(json.dumps(dict(wrapper,dataset_sha256=hashfile(p))))
             with self.assertRaises(ValueError):review_result(root,ref,0,validator)
 if __name__=='__main__':
     require_assertions()

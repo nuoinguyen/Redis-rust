@@ -3,7 +3,7 @@
 Download both artifacts from a successful, exact experiment workflow run.
 No production endpoint, no image rebuild, no release authorization.
 """
-import argparse,hashlib,json,os,pathlib,re,shutil,subprocess,sys,tempfile,unittest
+import argparse,hashlib,json,math,os,pathlib,re,shutil,stat,subprocess,sys,tempfile,unittest
 from live_library_observation import SHA,IMAGE,require
 from runtime_prune_soak import qualify,hashfile,load
 
@@ -25,6 +25,44 @@ PHYSICAL_ARCHIVE_SHA256='730e6b11644d1e98580a5835d7960e0af03fba2756756e3d76737a0
 PHYSICAL_GZIP_SHA256='d37d3708d03118bc12e2e32648a62807ec4575df6adf7a468cfc6abb20a84ccc'
 PHYSICAL_SCAN_SHA256='8ed293aededdfe4cd71b9a2e1564d39050089c6787e9367a96889a7dffa34714'
 MIB=1024*1024
+
+MAX_REPORT_BYTES=16*1024*1024
+
+def read_report_bytes(path):
+    # One bounded read from a regular file. Reject final-component symlinks
+    # and nonregular files before parsing; no FIFO blocking.
+    require(hasattr(os,'O_NOFOLLOW') and hasattr(os,'O_NONBLOCK'),'safe file opening unsupported')
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as f:
+        before=os.fstat(f.fileno())
+        require(stat.S_ISREG(before.st_mode) and 0<before.st_size<=MAX_REPORT_BYTES,'invalid report file')
+        raw=f.read(MAX_REPORT_BYTES+1)
+        after=os.fstat(f.fileno())
+        require(len(raw)==before.st_size<=MAX_REPORT_BYTES,'report size changed')
+        require((before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)==
+                (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns),'report changed during read')
+    return raw
+
+def strict_report_json(raw):
+    require(0<len(raw)<=MAX_REPORT_BYTES,'invalid report length')
+    def unique(pairs):
+        obj={}
+        for k,v in pairs:
+            require(k not in obj,'duplicate JSON key: '+k)
+            obj[k]=v
+        return obj
+    def finite(text):
+        value=float(text)
+        require(math.isfinite(value),'nonfinite JSON number')
+        return value
+    def invalid(text):raise ValueError('nonfinite JSON constant: '+text)
+    obj=json.loads(raw.decode('utf-8'),object_pairs_hook=unique,parse_float=finite,parse_constant=invalid)
+    require(type(obj) is dict,'expected JSON object')
+    return obj
+
+def report_snapshot(path):
+    raw=read_report_bytes(path)
+    return strict_report_json(raw),hashlib.sha256(raw).hexdigest()
 
 def require_assertions():
     # Frozen dataset runner uses assert for payload equality and recovery
@@ -57,6 +95,12 @@ def resource_delta(before,after):
             for kind in ('containers','volumes')}
 
 def validate_resource_cleanup(before,after,delta):
+    for inventory in (before,after):
+        require(type(inventory) is dict and set(inventory)=={'containers','volumes'},'invalid resource inventory')
+        for kind,pattern in (('containers','[0-9a-f]{64}'),('volumes','[a-zA-Z0-9][a-zA-Z0-9_.-]*')):
+            values=inventory[kind]
+            require(type(values) is list and all(type(x) is str and re.fullmatch(pattern,x) for x in values),'invalid resource names')
+            require(values==sorted(set(values)),'duplicate or unsorted resource names')
     require(before['containers']==[],'dedicated host initially had containers')
     require(delta==resource_delta(before,after),'resource delta mismatch')
     require(not any(values for row in delta.values() for values in row.values()),
@@ -294,8 +338,9 @@ def run(a):
                             '--payload-pattern','shake256','--page-cache-mib',str(PAGE),'--hot-cache-mib',str(HOT),
                             '--max-peak-overshoot-mib',str(a.peak_tolerance_mib),'--output',str(raw)],
                            cwd=candidate,env=env,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=14400)
-        report['dataset_evidence']=validate_dataset(load(raw),iid,a.peak_tolerance_mib)
-        report['dataset_sha256']=hashfile(raw)
+        dataset,dataset_hash=report_snapshot(raw)
+        report['dataset_evidence']=validate_dataset(dataset,iid,a.peak_tolerance_mib)
+        report['dataset_sha256']=dataset_hash
         report['dataset_execution']='PASS'
         report['complete']=True
     except BaseException as exc:
@@ -323,6 +368,28 @@ def run(a):
         if error:raise RuntimeError(error)
 
 class Tests(unittest.TestCase):
+    def test_report_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);p=root/'report.json'
+            data=b'{"complete":true,"rows":[1,2.5]}'
+            p.write_bytes(data)
+            obj,h=report_snapshot(p)
+            self.assertEqual(obj,{'complete':True,'rows':[1,2.5]})
+            self.assertEqual(h,hashlib.sha256(data).hexdigest())
+            # A later write must not change the hash of the parsed snapshot.
+            p.write_bytes(b'{"complete":false}')
+            self.assertEqual(h,hashlib.sha256(data).hexdigest())
+            for raw in (b'{"complete":false,"complete":true}',b'{"nested":{"x":1,"x":2}}',
+                        b'{"x":NaN}',b'{"x":Infinity}',b'{"x":1e999}',b'[]',b''):
+                p.write_bytes(raw)
+                with self.assertRaises(ValueError):report_snapshot(p)
+            link=root/'link';link.symlink_to(p)
+            with self.assertRaises(OSError):report_snapshot(link)
+            if hasattr(os,'mkfifo'):
+                fifo=root/'fifo';os.mkfifo(fifo)
+                with self.assertRaises(ValueError):report_snapshot(fifo)
+            with p.open('wb') as f:f.truncate(MAX_REPORT_BYTES+1)
+            with self.assertRaises(ValueError):report_snapshot(p)
     def test_child_assertions(self):
         env={**os.environ,'PYTHONOPTIMIZE':'1','PYTHONPATH':'/invalid-inherited-path'}
         with tempfile.TemporaryDirectory() as tmp:
@@ -350,6 +417,11 @@ class Tests(unittest.TestCase):
             validate_resource_cleanup(busy,busy,resource_delta(busy,busy))
         with self.assertRaises(ValueError):
             validate_resource_cleanup(before,clean,{'containers':{},'volumes':{}})
+        for invalid in ({'containers':[],'volumes':['existing','existing']},
+                        {'containers':[],'volumes':'existing'},
+                        {'containers':[],'volumes':['bad/name']},
+                        {'containers':[],'volumes':['existing'],'extra':[]}):
+            with self.assertRaises(ValueError):validate_resource_cleanup(invalid,invalid,resource_delta(before,clean))
     def test_run_identity(self):
         sha=EXPERIMENT_SHA;rid=EXPERIMENT_RUN
         run={'id':rid,'head_sha':sha,'head_branch':BRANCH,'path':WORKFLOW,'head_repository':{'full_name':REPO},
