@@ -226,3 +226,8 @@ V1 single-entry staging reads the previous row once for quota, expiry and conten
 ### Final integration C — inline shard guards and borrowed hybrid GET
 
 Single-shard operations hold the mutex guard inline instead of allocating a Vec; repeated keys on the same shard use the same fast path. Multi-shard and global eviction acquisitions retain ascending order and RAII release. Hybrid GET now borrows a disk-owned cold entry and only allocates an Arc for an L1 admission attempt. Hot hits and cache-fill policy, TTL, LFU and admission metrics retain their existing behavior. Shared V1/V2 regression covers duplicate shard requests, guard lifetimes, cache payload sharing, oversized reads, missing keys, metrics and the uncertain-commit latch. Run `cargo test --locked -p rustcache-hybrid --features experimental-v2 hybrid_borrowed_read_and_inline_shards`. This removes specific auxiliary allocations; it does not establish measured throughput or lower lock wait time.
+
+
+### Final integration C — early-stop storage-order eviction scan
+
+The transaction visitor now supports an explicit stop after the current row, reporting the exact last visited key and count. Both V1 and V2 stop iterating immediately (including before cyclic wrap), while the full-window LFU visitor retains its previous semantics. Storage-order eviction ends when enough logical bytes are reclaimed or 256 victims are selected, without parsing unnecessary later metadata. Incoming keys remain protected, scan cap remains 4096, and rejected writes roll back all victims. Regression covers stop across wrap, first row, zero limit, visitor errors and actual storage-order victim selection. Source-level reduction in iterator work, not measured I/O or latency. No format or eviction policy change.

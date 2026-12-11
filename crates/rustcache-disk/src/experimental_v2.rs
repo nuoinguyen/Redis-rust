@@ -780,28 +780,36 @@ impl Transaction for ExperimentalTransaction{
             stage(&self.tx,self.chunk,quota,[(id,Some((v.value.as_ref(),v.expires_ms.unwrap_or(0))))])
         })
     }
-    fn visit_window(&self,cursor:Option<&[u8]>,limit:usize,mut visit:impl FnMut(&[u8],EntryMeta)->Result<()>)->Result<(Option<Vec<u8>>,usize)>{
+    fn visit_window_until(&self,cursor:Option<&[u8]>,limit:usize,mut visit:impl FnMut(&[u8],EntryMeta)->Result<bool>)->Result<(Option<Vec<u8>>,usize)>{
         self.checked(||{
             use std::ops::Bound::{Excluded,Included,Unbounded};
+            if let Some(start)=cursor{ensure!(start.len()<=4096,"cursor too large");}
+            if limit==0{return Ok((None,0));}
             let h=self.tx.open_table(HEAD)?;
             let mut last=None;let mut count=0;
-            let mut accept=|id:&[u8],raw:&[u8]|->Result<()>{
-                visit(id,meta(id,raw)?)?;
+            let mut accept=|id:&[u8],raw:&[u8]|->Result<bool>{
+                let more=visit(id,meta(id,raw)?)?;
                 let buf=last.get_or_insert_with(Vec::new);buf.clear();buf.extend_from_slice(id);
-                Ok(())
+                Ok(more)
             };
-            if let Some(start)=cursor{
-                ensure!(start.len()<=4096,"cursor too large");
-                for row in h.range::<&[u8]>((Excluded(start),Unbounded))?.take(limit){
-                    let(k,v)=row?;accept(k.value(),v.value())?;count+=1;
-                }
-                if count<limit{
-                    for row in h.range::<&[u8]>((Unbounded,Included(start)))?.take(limit-count){
-                        let(k,v)=row?;accept(k.value(),v.value())?;count+=1;
+            'window:{
+                if let Some(start)=cursor{
+                    for row in h.range::<&[u8]>((Excluded(start),Unbounded))?.take(limit){
+                        let(k,v)=row?;count+=1;
+                        if !accept(k.value(),v.value())?{break 'window;}
+                    }
+                    if count<limit{
+                        for row in h.range::<&[u8]>((Unbounded,Included(start)))?.take(limit-count){
+                            let(k,v)=row?;count+=1;
+                            if !accept(k.value(),v.value())?{break 'window;}
+                        }
+                    }
+                }else{
+                    for row in h.iter()?.take(limit){
+                        let(k,v)=row?;count+=1;
+                        if !accept(k.value(),v.value())?{break 'window;}
                     }
                 }
-            }else{
-                for row in h.iter()?.take(limit){let(k,v)=row?;accept(k.value(),v.value())?;count+=1;}
             }
             Ok((last,count))
         })
@@ -1433,6 +1441,14 @@ fn backend_trait_contract_v2()->Result<()>{
         let(cursor,n)=tx.visit_window(Some(b"b"),8,|k,_|{visited.push(k.to_vec());Ok(())})?;
         assert_eq!(visited,vec![b"c".to_vec(),b"a".to_vec(),b"b".to_vec()]);
         assert_eq!((cursor,n),(Some(b"b".to_vec()),3));
+        let mut visited=Vec::new();
+        let(cursor,n)=tx.visit_window_until(Some(b"b"),4096,|k,_|{
+            visited.push(k.to_vec());Ok(visited.len()<2)
+        })?;
+        assert_eq!(visited,vec![b"c".to_vec(),b"a".to_vec()]);
+        assert_eq!((cursor,n),(Some(b"a".to_vec()),2));
+        assert_eq!(tx.visit_window_until(None,4096,|_,_|Ok(false))?,(Some(b"a".to_vec()),1));
+        assert_eq!(tx.visit_window_until(None,0,|_,_|panic!("zero limit visited"))?,(None,0));
         let (deleted,dirty)=tx.prune_expired(p.after,&[(100,b"a".to_vec())],100)?;
         assert!(deleted.is_empty()&&!dirty);
         let candidates=disk.expiry_candidates(200,8)?;
@@ -1442,7 +1458,7 @@ fn backend_trait_contract_v2()->Result<()>{
         tx.commit()?;
         assert!(disk.read(b"c")?.is_none());
         let tx=disk.begin()?;
-        assert!(tx.visit_window(None,1,|_,_|anyhow::bail!("visitor failure")).is_err());
+        assert!(tx.visit_window_until(None,1,|_,_|anyhow::bail!("visitor failure")).is_err());
         assert!(tx.commit().is_err());
         disk.verify()
     }

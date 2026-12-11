@@ -375,14 +375,14 @@ impl<B:Backend> Store<B> {
                 if total<=self.quota {break;}
             }
         } else {
-            // Use the same bounded metadata visitor; preserve storage-order policy.
-            // The visitor scans the bounded window but stops selecting victims
-            // once the required bytes have been reclaimed.
-            tx.visit_window(None,4096,|key,meta|{
-                if total<=self.quota || victims>=256 || changes.contains_key(key){return Ok(());}
+            // Storage-order selection does not need to inspect later rows
+            // once the target or victim cap is reached. LFU above must still
+            // inspect its entire bounded window to rank candidates.
+            tx.visit_window_until(None,4096,|key,meta|{
+                if changes.contains_key(key){return Ok(true);}
                 total=total.checked_sub(meta.logical_bytes).ok_or_else(||anyhow!("quota underflow"))?;
                 changes.insert(key.to_vec(),None);victims+=1;
-                Ok(())
+                Ok(total>self.quota&&victims<256)
             })?;
         }
         if total>self.quota {
@@ -1430,6 +1430,37 @@ mod integrity_tests {
             })?;
             assert_eq!(store.count_keys(&[Bytes::from_static(b"key"),Bytes::from_static(b"key")],false)?,2);
             assert_eq!(store.count_keys(&[Bytes::from_static(b"key"),Bytes::from_static(b"key")],true)?,1);
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn storage_order_eviction_stops_at_required_victims_and_keeps_incoming_key()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-storage-order-stop-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let store=Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,400,0,true)?;
+            let payload=vec![1;32];
+            for i in 0..8{
+                let key=format!("k{i}");
+                store.mset(&[key.as_bytes(),payload.as_slice()])?;
+            }
+            assert_eq!(store.db.verify()?.logical_bytes,336);
+            // Updating the first key must not evict itself. Only k1 is
+            // needed to cover the new value's net growth.
+            let larger=vec![2;128];
+            store.mset(&[b"k0".as_slice(),larger.as_slice()])?;
+            assert_eq!(store.db.verify()?.logical_bytes,390);
+            assert_eq!(store.inspect(b"k0",|e,_|Ok(e.unwrap().value.len()))?,128);
+            assert!(store.inspect(b"k1",|e,_|Ok(e.is_none()))?);
+            for i in 2..8{
+                let key=format!("k{i}");
+                assert_eq!(store.inspect(key.as_bytes(),|e,_|Ok(e.unwrap().value.len()))?,32);
+            }
+            assert_eq!(store.metrics.evicted.load(Ordering::Relaxed),1);
+            let before=store.db.verify()?;
+            let oversized=vec![0;401];
+            assert!(store.mset(&[b"too-large".as_slice(),oversized.as_slice()]).is_err());
+            assert_eq!(store.db.verify()?,before);
             Ok(())
         })();
         let _=std::fs::remove_file(path);result

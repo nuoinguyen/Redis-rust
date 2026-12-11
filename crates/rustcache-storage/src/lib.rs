@@ -64,7 +64,12 @@ pub enum Stage {Applied,QuotaRejected}
 pub trait Transaction:Sized {
     fn project(&self,changes:&Mutations)->Result<Projection>;
     fn project_entry(&self,key:&[u8],entry:&Entry)->Result<Projection>;
-    fn visit_window(&self,cursor:Option<&[u8]>,limit:usize,visit:impl FnMut(&[u8],EntryMeta)->Result<()>)->Result<(Option<Vec<u8>>,usize)>;
+    fn visit_window(&self,cursor:Option<&[u8]>,limit:usize,mut visit:impl FnMut(&[u8],EntryMeta)->Result<()>)->Result<(Option<Vec<u8>>,usize)>{
+        self.visit_window_until(cursor,limit,|key,meta|{visit(key,meta)?;Ok(true)})
+    }
+    /// Return false to stop immediately after the current row. The returned
+    /// cursor and count include that row; errors still poison the writer.
+    fn visit_window_until(&self,cursor:Option<&[u8]>,limit:usize,visit:impl FnMut(&[u8],EntryMeta)->Result<bool>)->Result<(Option<Vec<u8>>,usize)>;
     fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>;
     /// Single borrowed replacement. Same quota, abort and poison semantics
     /// as stage; each call observes the current write snapshot.

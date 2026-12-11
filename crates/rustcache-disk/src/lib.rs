@@ -68,30 +68,35 @@ fn logical_bytes(db:&Database)->Result<u64> {
 /// Excluding the previous cursor on the first pass and including it only on
 /// wrap guarantees no duplicate rows within a window, even if it was deleted.
 fn visit_eviction_window<F>(tx:&WriteTransaction,cursor:Option<&[u8]>,limit:usize,mut visit:F)->Result<(Option<Vec<u8>>,usize)>
-where F:FnMut(&[u8],&[u8])->Result<()> {
+where F:FnMut(&[u8],&[u8])->Result<bool> {
+    if limit==0{return Ok((None,0));}
     use std::ops::Bound::{Excluded,Included,Unbounded};
     let table=tx.open_table(TABLE)?;
     let mut last=None;let mut count=0;
-    if limit==0 {return Ok((None,0));}
     {
-        let mut accept=|key:&[u8],value:&[u8]|->Result<()> {
-            visit(key,value)?;
-            last.get_or_insert_with(Vec::new).clear();
-            last.as_mut().expect("cursor allocated").extend_from_slice(key);
-            Ok(())
+        let mut accept=|key:&[u8],value:&[u8]|->Result<bool>{
+            let more=visit(key,value)?;
+            let buf=last.get_or_insert_with(Vec::new);
+            buf.clear();buf.extend_from_slice(key);
+            Ok(more)
         };
-        if let Some(start)=cursor {
-            for row in table.range::<&[u8]>((Excluded(start),Unbounded))?.take(limit) {
-                let (k,v)=row?;accept(k.value(),v.value())?;count+=1;
-            }
-            if count<limit {
-                for row in table.range::<&[u8]>((Unbounded,Included(start)))?.take(limit-count) {
-                    let (k,v)=row?;accept(k.value(),v.value())?;count+=1;
+        'window:{
+            if let Some(start)=cursor{
+                for row in table.range::<&[u8]>((Excluded(start),Unbounded))?.take(limit){
+                    let(k,v)=row?;count+=1;
+                    if !accept(k.value(),v.value())?{break 'window;}
                 }
-            }
-        } else {
-            for row in table.iter()?.take(limit) {
-                let (k,v)=row?;accept(k.value(),v.value())?;count+=1;
+                if count<limit{
+                    for row in table.range::<&[u8]>((Unbounded,Included(start)))?.take(limit-count){
+                        let(k,v)=row?;count+=1;
+                        if !accept(k.value(),v.value())?{break 'window;}
+                    }
+                }
+            }else{
+                for row in table.iter()?.take(limit){
+                    let(k,v)=row?;count+=1;
+                    if !accept(k.value(),v.value())?{break 'window;}
+                }
             }
         }
     }
@@ -441,7 +446,7 @@ impl Transaction for DiskTransaction {
     fn project_entry(&self,key:&[u8],entry:&Entry)->Result<Projection>{
         self.checked(||project(&self.tx,[(key,Some(entry))]))
     }
-    fn visit_window(&self,cursor:Option<&[u8]>,limit:usize,mut visit:impl FnMut(&[u8],EntryMeta)->Result<()>)->Result<(Option<Vec<u8>>,usize)>{
+    fn visit_window_until(&self,cursor:Option<&[u8]>,limit:usize,mut visit:impl FnMut(&[u8],EntryMeta)->Result<bool>)->Result<(Option<Vec<u8>>,usize)>{
         self.checked(||visit_eviction_window(&self.tx,cursor,limit,|k,v|visit(k,metadata(k,v)?)))
     }
     fn stage(&self,quota:u64,changes:&Mutations)->Result<Stage>{self.checked(||mutate(quota,&self.tx,changes))}
@@ -833,16 +838,26 @@ mod tests {
                 let key=format!("{i:05}");table.insert(key.as_bytes(),b"12345678".as_slice())?;
             }}
             let mut first=Vec::new();
-            let (cursor,n)=visit_eviction_window(&tx,None,4096,|k,_|{first.push(k.to_vec());Ok(())})?;
+            let (cursor,n)=visit_eviction_window(&tx,None,4096,|k,_|{first.push(k.to_vec());Ok(true)})?;
             assert_eq!(n,4096);assert_eq!(cursor.as_deref(),Some(b"04095".as_slice()));
             {let mut table=tx.open_table(TABLE)?;table.remove(b"04095".as_slice())?;}
             let mut second=Vec::new();
-            let (_,n)=visit_eviction_window(&tx,cursor.as_deref(),4096,|k,_|{second.push(k.to_vec());Ok(())})?;
+            let (_,n)=visit_eviction_window(&tx,cursor.as_deref(),4096,|k,_|{second.push(k.to_vec());Ok(true)})?;
             assert_eq!(n,4096);assert_eq!(second[0],b"04096");assert_eq!(second[903],b"04999");assert_eq!(second[904],b"00000");
             let unique=second.iter().collect::<std::collections::BTreeSet<_>>();
             assert_eq!(unique.len(),second.len());
-            let (_,n)=visit_eviction_window(&tx,Some(b"04095"),6000,|_,_|Ok(()))?;
+            let (_,n)=visit_eviction_window(&tx,Some(b"04095"),6000,|_,_|Ok(true))?;
             assert_eq!(n,4999); // no duplicates after wrap
+            let mut stopped=Vec::new();
+            let (cursor,n)=visit_eviction_window(&tx,Some(b"04998"),4096,|k,_|{
+                stopped.push(k.to_vec());Ok(stopped.len()<2)
+            })?;
+            assert_eq!(stopped,vec![b"04999".to_vec(),b"00000".to_vec()]);
+            assert_eq!((cursor,n),(Some(b"00000".to_vec()),2));
+            let (cursor,n)=visit_eviction_window(&tx,None,4096,|_,_|Ok(false))?;
+            assert_eq!((cursor,n),(Some(b"00000".to_vec()),1));
+            let (cursor,n)=visit_eviction_window(&tx,None,0,|_,_|panic!("zero limit visited"))?;
+            assert_eq!((cursor,n),(None,0));
             Ok(())
         })();
         let _=std::fs::remove_file(path);result
