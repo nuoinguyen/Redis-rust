@@ -18,3 +18,18 @@ python3 -E -B tests/acceptance/runtime_local_acceptance.py validate --level L0 -
 ```
 
 Zero tolerance default; explicitly supply only approved tolerance. RAW_CONTENT_VALIDATED is not local acceptance: cleanup, live provenance, actual hardware and image loading must be separately verified. Synthetic tests exercise L0-L4 profile contracts, storage boundaries and malformed reports. No workload is executed in those tests. Future work: actual volume probe, bounded scheduler, per-case inventory and end-to-end local acceptance. RC-R01 workflow is redirected to develop for relevant changes; RC-R04 remains open pending local execution and orchestration.
+
+## Stage 2 — execute explicitly requested profiles
+
+On your own machine only, ensure Docker context is local and isolated (no running or stopped containers), actual backing filesystem is identified, and GitHub read access is available. Do not stop or delete other applications. For Docker Desktop, identify the host filesystem containing the VM disk image, not simply the repository directory. This runner does not establish hardware attestation or reserve physical disk blocks.
+
+```sh
+git worktree add --detach ../rustcache-frozen 35d710d4a53c34646289c64409b2dcb59369ce89
+python3 -E -B tests/acceptance/runtime_local_execution.py \
+  --candidate ../rustcache-frozen --host-path /actual/docker/backing/filesystem \
+  --output ../local-baseline-new --confirm-isolated-docker --max-level L0
+```
+
+Default is L0 only. After a successful baseline and checking actual space, use a new output with `--max-level L2` (or L3/L4 if eligible). A requested higher level never runs before the lower levels pass. Live pinned artifact verification is mandatory; optionally supply `--retained-evidence /independent/bundle`. The verified image is intentionally retained; no preexisting image/tag is overwritten or deleted. An architecture mismatch blocks execution unless explicitly permitted with `--allow-emulation`; results are not native performance evidence. Strict zero peak tolerance is default.
+
+Before each case, a bounded, network-disabled probe initializes a fresh anonymous volume using the frozen image and reads native disk telemetry from that volume. The probe deletes only known created container IDs and checks the inventory. The frozen workload rechecks its actual volume before writing. Host reserve is a conservative observation, not an OS reservation. Use no concurrent Docker activity; a Unix socket alone cannot prove daemon locality. Docker client timeouts, hard kill, host crash or a changed daemon can leave resources; fail closed, inspect manually, never prune unknown resources. The runner records raw log/hash, records/s, P99, memory peak and allocation, plus resource inventory. A profile PASS is only local workload/validation/cleanup for that profile; `PASS_REQUESTED_PROFILES` is not a full local acceptance or release approval. Resource skips stop progression with nonzero exit and a partial report. Regression tests are synthetic and do not run Docker.
