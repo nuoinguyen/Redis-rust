@@ -473,6 +473,16 @@ impl Backend for Disk {
         if !metadata(key,bytes)?.live(now){return Ok(None);}
         Ok(Some(Entry::decode(bytes)?))
     }
+    fn read_for_mutation(&self,key:&[u8],now:u64)->Result<(Option<EntryMeta>,Option<Entry>)>{
+        validate_key(key)?;
+        let tx=self.db.begin_read()?;
+        let table=tx.open_table(TABLE)?;
+        let Some(raw)=table.get(key)? else{return Ok((None,None));};
+        let bytes=raw.value();
+        let meta=metadata(key,bytes)?;
+        let live=if meta.live(now){Some(Entry::decode(bytes)?)}else{None};
+        Ok((Some(meta),live))
+    }
     fn read_meta(&self,key:&[u8])->Result<Option<EntryMeta>>{
         validate_key(key)?;
         let tx=self.db.begin_read()?;

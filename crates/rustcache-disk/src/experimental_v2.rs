@@ -308,11 +308,12 @@ fn read_payload(
     h:&redb::ReadOnlyTable<&'static [u8],&'static [u8]>,
     d:&redb::ReadOnlyTable<&'static [u8],&'static [u8]>,
     id:&[u8],chunk:usize,now:Option<u64>,remaining:&mut usize,scratch:&mut Option<PartKey>,
-)->Result<Option<(Vec<u8>,u64)>>{
+)->Result<(Option<EntryMeta>,Option<(Vec<u8>,u64)>)>{
     ensure!(id.len()<=4096,"key too large");
-    let Some(raw)=h.get(id)? else{return Ok(None);};
+    let Some(raw)=h.get(id)? else{return Ok((None,None));};
     let (expiry,len)=header(raw.value())?;
-    if expiry!=0&&now.is_some_and(|now|expiry<=now){return Ok(None);}
+    let meta=EntryMeta{expires_ms:(expiry!=0).then_some(expiry),logical_bytes:charge(id,len)};
+    if expiry!=0&&now.is_some_and(|now|expiry<=now){return Ok((Some(meta),None));}
     *remaining=remaining.checked_sub(len).ok_or_else(||anyhow::anyhow!("response too large"))?;
     let mut bytes=Vec::with_capacity(len);
     if len<=INLINE{bytes.extend_from_slice(&raw.value()[16..]);}
@@ -325,7 +326,7 @@ fn read_payload(
             bytes.extend_from_slice(v.value());
         }
     }
-    Ok(Some((bytes,expiry)))
+    Ok((Some(meta),Some((bytes,expiry))))
 }
 // GET returns the entry directly; no result Vec or duplicate-key map.
 fn read_single(db:&Database,chunk:usize,id:&[u8],now:Option<u64>)->Result<Option<Entry>>{
@@ -334,7 +335,7 @@ fn read_single(db:&Database,chunk:usize,id:&[u8],now:Option<u64>)->Result<Option
     let h=tx.open_table(HEAD)?;let d=tx.open_table(DATA)?;
     let mut remaining=MAX;
     let mut scratch=None;
-    Ok(read_payload(&h,&d,id,chunk,now,&mut remaining,&mut scratch)?
+    Ok(read_payload(&h,&d,id,chunk,now,&mut remaining,&mut scratch)?.1
         .map(|(bytes,expiry)|entry(bytes,expiry)))
 }
 fn read_snapshot<T:Clone>(db:&Database,chunk:usize,keys:&[&[u8]],now:Option<u64>,budget:usize,make:impl Fn(Vec<u8>,u64)->T)->Result<Vec<Option<T>>>{
@@ -352,7 +353,7 @@ fn read_snapshot<T:Clone>(db:&Database,chunk:usize,keys:&[&[u8]],now:Option<u64>
             remaining=remaining.checked_sub(len).ok_or_else(||anyhow::anyhow!("response too large"))?;
             out.push(out[index].clone());continue;
         }
-        let payload=read_payload(&h,&d,id,chunk,now,&mut remaining,&mut scratch)?;
+        let (_,payload)=read_payload(&h,&d,id,chunk,now,&mut remaining,&mut scratch)?;
         let charged=payload.as_ref().map_or(0,|(bytes,_)|bytes.len());
         let value=payload.map(|(bytes,expiry)|make(bytes,expiry));
         if dedup{seen.insert(id,(out.len(),charged));}
@@ -755,6 +756,13 @@ impl Backend for ExperimentalDisk{
     }
     fn read_live_many(&self,keys:&[&[u8]],now:u64,max_bytes:usize)->Result<Vec<Option<Entry>>>{
         read_snapshot(&self.db,self.chunk,keys,Some(now),max_bytes,entry)
+    }
+    fn read_for_mutation(&self,id:&[u8],now:u64)->Result<(Option<EntryMeta>,Option<Entry>)>{
+        let tx=self.db.begin_read()?;
+        let h=tx.open_table(HEAD)?;let d=tx.open_table(DATA)?;
+        let mut remaining=MAX;let mut scratch=None;
+        let (meta,payload)=read_payload(&h,&d,id,self.chunk,Some(now),&mut remaining,&mut scratch)?;
+        Ok((meta,payload.map(|(bytes,expiry)|entry(bytes,expiry))))
     }
     fn read_meta(&self,id:&[u8])->Result<Option<EntryMeta>>{
         ensure!(id.len()<=4096,"key too large");

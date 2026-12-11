@@ -341,6 +341,7 @@ impl<B:Backend> Store<B> {
         self.storage_failure_reason().is_none() && !self.pressure.under_pressure() && entry.live(now_ms()) &&
             (key.len().saturating_add(entry.value.len()).saturating_add(128) as u64)<=self.cache_entry_limit
     }
+    #[cfg(test)]
     fn promote(&self,key:&[u8],entry:&Arc<Entry>) {
         if let Some(cache)=&self.cache {
             let _gate=self.cache_admission.read().unwrap_or_else(|e|e.into_inner());
@@ -376,26 +377,6 @@ impl<B:Backend> Store<B> {
                 None=>cache.invalidate(&key)
             }
         }
-    }
-    fn read(&self,key:&[u8],live_at:Option<u64>) -> Result<Option<Arc<Entry>>> {
-        self.ensure_healthy()?;
-        if let Some(e)=self.cache.as_ref().and_then(|c| c.get(key)) {
-            self.metrics.hits.fetch_add(1,Ordering::Relaxed);
-            if e.live(now_ms()) {self.record_access(key);}
-            return Ok(Some(e));
-        }
-        self.metrics.misses.fetch_add(1,Ordering::Relaxed);
-        // Pure reads do not need to materialize an already-expired payload.
-        // Mutations still need to distinguish absent from expired storage rows.
-        let entry=match live_at {
-            Some(now)=>self.db.read_live(key,now)?,
-            None=>self.db.read(key)?,
-        }.map(Arc::new);
-        if let Some(e)=entry.as_ref().filter(|e|e.live(now_ms())) {
-            self.record_access(key);
-            self.promote(key,e);
-        }
-        Ok(entry)
     }
     // All changed entries, TTL index and logical quota are committed together.
     // Callers hold the affected shard locks until cache publication completes.
@@ -561,9 +542,26 @@ impl<B:Backend> Store<B> {
     }
     pub fn apply<T>(&self, key: &[u8], f: impl FnOnce(Option<&Entry>, u64) -> Result<Change<T>>) -> Result<T> {
         let _guard=self.lock_for_mutation([key])?;
-        let old=self.read(key,None)?; let now=now_ms();
-        let change=f(old.as_deref().filter(|e|e.live(now)),now)?;
-        let meta=old.as_ref().map(|e|EntryMeta{expires_ms:e.expires_ms,logical_bytes:e.size(key)});
+        self.ensure_healthy()?;
+        // Use one command time under the mutation lock for both the storage
+        // snapshot and callback. Retain expired metadata without allocating
+        // expired values, and borrow live cold values rather than an Arc.
+        let now=now_ms();
+        if let Some(old)=self.cache.as_ref().and_then(|c|c.get(key)){
+            self.metrics.hits.fetch_add(1,Ordering::Relaxed);
+            let live=old.live(now);
+            if live{self.record_access(key);}
+            let meta=EntryMeta{expires_ms:old.expires_ms,logical_bytes:old.size(key)};
+            let change=f(live.then_some(old.as_ref()),now)?;
+            return self.finish_change(key,Some(meta),now,change);
+        }
+        self.metrics.misses.fetch_add(1,Ordering::Relaxed);
+        let (meta,old)=self.db.read_for_mutation(key,now)?;
+        if let Some(entry)=old.as_ref(){
+            self.record_access(key);
+            self.promote_borrowed(key,entry);
+        }
+        let change=f(old.as_ref(),now)?;
         self.finish_change(key,meta,now,change)
     }
     // Both payload and metadata mutation paths share the same commit and
@@ -1191,6 +1189,54 @@ fn shard_failure_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->Result
     Ok(())
 }
 #[cfg(test)]
+fn expired_payload_mutation_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->Result<Store<B>>)->Result<()>{
+    let payload=Bytes::from(vec![42;4*1024*1024]);
+    let expired=Entry{value:payload.clone(),expires_ms:Some(1)};
+    let live=Entry{value:Bytes::from_static(b"41"),expires_ms:Some(now_ms()+600000)};
+    let tx=store.db.begin()?;
+    for key in [b"expired".as_slice(),b"replace"]{
+        assert_eq!(tx.stage_entry(store.quota,key,&expired)?,Stage::Applied);
+    }
+    assert_eq!(tx.stage_entry(store.quota,b"live",&live)?,Stage::Applied);
+    tx.commit()?;
+    let now=now_ms();
+    assert_eq!(store.db.read_for_mutation(b"missing",now)?.0,None);
+    let (meta,old)=store.db.read_for_mutation(b"expired",now)?;
+    assert_eq!(meta,Some(EntryMeta{expires_ms:Some(1),logical_bytes:expired.size(b"expired")}));
+    assert!(old.is_none());
+    let (meta,old)=store.db.read_for_mutation(b"live",now)?;
+    assert_eq!(meta,Some(EntryMeta{expires_ms:live.expires_ms,logical_bytes:live.size(b"live")}));
+    assert_eq!(old.unwrap().value,live.value);
+    let before=store.db.verify()?;
+    let attempts=store.metrics.commit_attempts.load(Ordering::Relaxed);
+    let result:Result<()>=store.apply(b"expired",|old,_|{
+        assert!(old.is_none());bail!("injected callback rejection")
+    });
+    assert!(result.is_err());assert_eq!(store.db.verify()?,before);
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),attempts);
+    store.apply(b"expired",|old,_|{assert!(old.is_none());Ok(Change::Keep(()))})?;
+    assert!(store.db.read_meta(b"expired")?.is_none());
+    store.apply(b"replace",|old,_|{
+        assert!(old.is_none());
+        Ok(Change::Put(Entry{value:Bytes::from_static(b"1"),expires_ms:None},()))
+    })?;
+    store.apply(b"live",|old,_|{
+        let old=old.unwrap();assert_eq!(old.value.as_ref(),b"41");
+        Ok(Change::Put(Entry{value:Bytes::from_static(b"42"),expires_ms:old.expires_ms},()))
+    })?;
+    let expected=store.db.verify()?;
+    assert_eq!(expected.entries,2);assert_eq!(expected.ttl_entries,1);
+    assert_eq!(expected.logical_bytes,(8+7+1+8+4+2) as u64);
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),attempts+3);
+    drop(store);
+    let reopened=reopen()?;
+    assert_eq!(reopened.db.verify()?,expected);
+    assert_eq!(reopened.db.read(b"replace")?.unwrap().value.as_ref(),b"1");
+    let actual=reopened.db.read(b"live")?.unwrap();
+    assert_eq!(actual.value.as_ref(),b"42");assert_eq!(actual.expires_ms,live.expires_ms);
+    Ok(())
+}
+#[cfg(test)]
 fn actual_commit_error_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->Result<Store<B>>,operation:u8,fault:u8)->Result<()>{
     // Warm the old values in L1, and seed a real expired record for cleanup.
     let expiry=now_ms()+600000;
@@ -1410,6 +1456,15 @@ mod v2_integration_tests{
         let(_root,path)=create("shard-panic")?;
         let open=||Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
         shard_failure_contract(open()?,open)
+    }
+    #[test]
+    fn v2_expired_mutation_snapshot_skips_payload()->Result<()>{
+        for hot in [0,1024*1024]{
+            let(_root,path)=create(&format!("expired-mutation-{hot}"))?;
+            let open=||Store::open_v2(path.to_str().unwrap(),8*1024*1024,hot,16*1024*1024,0,false);
+            expired_payload_mutation_contract(open()?,open)?;
+        }
+        Ok(())
     }
     #[test]
     fn v2_actual_commit_error_rolls_back_or_persists_and_fails_closed()->Result<()>{
@@ -1904,6 +1959,16 @@ mod integrity_tests {
         let open=||Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
         let result=(||->Result<()>{shard_failure_contract(open()?,open)})();
         let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn v1_expired_mutation_snapshot_skips_payload()->Result<()>{
+        for hot in [0,1024*1024]{
+            let path=std::env::temp_dir().join(format!("rustcache-expired-mutation-{}-{}-{hot}.redb",std::process::id(),now_ms()));
+            let open=||Store::open(path.to_str().unwrap(),8*1024*1024,hot,16*1024*1024,0,false);
+            let result=(||->Result<()>{expired_payload_mutation_contract(open()?,open)})();
+            let _=std::fs::remove_file(path);result?;
+        }
+        Ok(())
     }
     #[test]
     fn v1_actual_commit_error_rolls_back_or_persists_and_fails_closed()->Result<()>{

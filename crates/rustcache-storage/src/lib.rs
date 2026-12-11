@@ -103,6 +103,9 @@ pub trait Backend:Send+Sync {
     fn read(&self,key:&[u8])->Result<Option<Entry>>;
     /// Live-only read; inspect expiry before materializing the payload.
     fn read_live(&self,key:&[u8],now:u64)->Result<Option<Entry>>;
+    /// Mutation snapshot: retain metadata for physically present expired
+    /// rows, but materialize only a live value. Both describe one snapshot.
+    fn read_for_mutation(&self,key:&[u8],now:u64)->Result<(Option<EntryMeta>,Option<Entry>)>;
     /// Read metadata without copying or materializing the value.
     fn read_meta(&self,key:&[u8])->Result<Option<EntryMeta>>;
     /// One snapshot, ordered results, live entries only. Enforce cumulative
