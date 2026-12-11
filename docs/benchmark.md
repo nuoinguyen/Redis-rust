@@ -43,3 +43,8 @@ BB24 final: duplicate-key MGET now shares decoded payload allocations without ch
 ## BB28 dataset latency and payload patterns
 
 Scaled CI now uses deterministic SHAKE256 high-entropy 1 MiB values; default local repeat pattern remains for historical comparison. Measure P50/P95/P99/max per GET/SET (client command round trip, payload generation outside samples), and total phase duration (includes generation/checking). Exact logical bytes, post-restart effective configuration and zero error counters are verified. Optional page/L1 budgets are statically validated. Do not compare repeat vs SHAKE runs as identical workloads; no NVMe target verdict from shared CI. Evidence validator checks report completeness, exact SHA and case coverage, not timing targets.
+
+
+## Final C — opt-in redb page-cache telemetry
+
+Build with `cargo build --locked --release -p rustcache-server --features experimental-v2,page-cache-metrics` to enable redb 2.6.2's native cache metrics. INFO and Prometheus expose `page_cache_metrics_available` (0 or 1) and, only when available, `page_cache_evictions` / `rustcache_page_cache_evictions_total`. The count is backend cache eviction events since opening the database, not bytes, physical reads, hit ratio, RSS or OS filesystem cache. The existing TTL/page sensitivity experiment records phase deltas (null when unavailable); use the same instrumentation build for all comparison cases. The opt-in feature adds upstream atomic counters, so compare uninstrumented builds separately for performance acceptance. No default cache budget, storage layout or durability change. CI tests both backends with a working set larger than the configured cache. No physical benchmark result is claimed.

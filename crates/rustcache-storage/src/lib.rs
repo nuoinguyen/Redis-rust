@@ -84,6 +84,9 @@ pub trait Transaction:Sized {
 /// Backend capabilities. Read helpers use a single consistent snapshot.
 pub trait Backend:Send+Sync {
     type Tx:Transaction;
+    /// Optional backend cache-eviction counter, since this database was
+    /// opened. None means instrumentation is unavailable, not zero evictions.
+    fn page_cache_evictions(&self)->Option<u64>{None}
     fn begin(&self)->Result<Self::Tx>;
     /// Fresh write transaction with a staged expiry-only change. Validate
     /// expected metadata; preserve payload and logical quota. Drop aborts.

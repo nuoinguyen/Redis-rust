@@ -707,7 +707,7 @@ impl<B:Backend> Store<B> {
         let info=String::from_utf8(self.info()?)?;
         let mut out=String::new();
         for (key,kind,suffix) in [
-            ("storage_format_version","gauge",""),("storage_chunk_bytes","gauge",""),("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),("page_cache_configured_bytes","gauge",""),
+            ("storage_format_version","gauge",""),("storage_chunk_bytes","gauge",""),("logical_bytes","gauge",""),("logical_quota_bytes","gauge",""),("page_cache_configured_bytes","gauge",""),("page_cache_metrics_available","gauge",""),("page_cache_evictions","counter","_total"),
             ("physical_file_bytes","gauge",""),("physical_high_water_bytes","gauge",""),("disk_reserve_bytes","gauge",""),("disk_space_valid","gauge",""),("disk_available_bytes","gauge",""),("disk_total_bytes","gauge",""),("disk_reserve_rejections","counter","_total"),("disk_sample_errors","counter","_total"),
             ("active_request_slots","gauge",""),("active_request_peak","gauge",""),("request_slot_limit","gauge",""),("request_admission_rejections","counter","_total"),("response_timeouts","counter","_total"),("auth_failures","counter","_total"),("auth_limit_disconnects","counter","_total"),("planned_memory_mb","gauge",""),("memory_budget_mb","gauge",""),
             ("l1_entries","gauge",""),("l1_weighted_bytes","gauge",""),("l1_capacity_bytes","gauge",""),("l1_entry_limit_bytes","gauge",""),("l1_write_allocate","gauge",""),("l1_pressure_sweeps","counter","_total"),("l1_admission_skips","counter","_total"),
@@ -741,6 +741,9 @@ impl<B:Backend> Store<B> {
         let sample=self.storage_space().ok();
         output.push_str(&format!("disk_reserve_bytes:{}\r\ndisk_space_valid:{}\r\ndisk_available_bytes:{}\r\ndisk_total_bytes:{}\r\n",self.disk_reserve_bytes,sample.is_some() as u8,sample.map_or(0,|s|s.available_bytes),sample.map_or(0,|s|s.total_bytes)));
         output.push_str(&format!("storage_format_version:{}\r\nstorage_chunk_bytes:{}\r\npage_cache_configured_bytes:{}\r\n",self.storage_format,self.storage_chunk_bytes,self.page_cache_bytes));
+        let page_evictions=self.db.page_cache_evictions();
+        output.push_str(&format!("page_cache_metrics_available:{}\r\n",page_evictions.is_some() as u8));
+        if let Some(n)=page_evictions{output.push_str(&format!("page_cache_evictions:{n}\r\n"));}
         output.push_str(&self.pressure.info());
         output.push_str(&format!("l1_capacity_bytes:{}\r\nl1_entry_limit_bytes:{}\r\nl1_write_allocate:{}\r\n",self.cache_capacity,self.cache_entry_limit,self.cache_write_allocate as u8));
         output.push_str(&format!("lfu_tracking_bytes:{}\r\n",self.frequency.as_ref().map_or(0,Frequency::tracking_bytes)));
@@ -760,6 +763,38 @@ impl<B:Backend> Store<B> {
     }
 }
 
+#[cfg(test)]
+fn page_cache_telemetry_contract<B:Backend>(store:&Store<B>)->Result<()>{
+    let before=store.db.page_cache_evictions();
+    assert_eq!(before.is_some(),cfg!(feature="page-cache-metrics"));
+    let info=String::from_utf8(store.info()?)?;
+    assert!(info.contains(&format!("page_cache_metrics_available:{}\r\n",before.is_some() as u8)));
+    let metrics=store.prometheus()?;
+    assert!(metrics.contains(&format!("rustcache_page_cache_metrics_available {}\n",before.is_some() as u8)));
+    assert_eq!(metrics.contains("# TYPE rustcache_page_cache_evictions_total counter\n"),before.is_some());
+    // Force a working set larger than the 1 MiB configured page cache.
+    let payload=vec![42;512*1024];
+    for i in 0..16{
+        let key=format!("page:{i:02}");
+        store.mset(&[key.as_bytes(),payload.as_slice()])?;
+    }
+    for i in 0..16{
+        let key=format!("page:{i:02}");
+        assert_eq!(store.inspect(key.as_bytes(),|e,_|Ok(e.unwrap().value.len()))?,payload.len());
+    }
+    let after=store.db.page_cache_evictions();
+    if let Some(n)=before{
+        assert!(after.unwrap()>n,"expected evictions for oversized working set");
+        let info=String::from_utf8(store.info()?)?;
+        let observed=info.lines().find_map(|line|line.strip_prefix("page_cache_evictions:")).unwrap().parse::<u64>()?;
+        assert!(observed>=after.unwrap());
+    }else{
+        assert!(after.is_none());
+        assert!(!String::from_utf8(store.info()?)?.contains("page_cache_evictions:"));
+    }
+    assert_eq!(store.db.verify()?.entries,16);
+    Ok(())
+}
 #[cfg(test)]
 fn duplicate_mset_copy_contract<B:Backend>(store:&Store<B>)->Result<()>{
     use std::cell::Cell;
@@ -908,6 +943,12 @@ mod v2_integration_tests{
         let(_root,path)=create("borrowed-read-inline-shards")?;
         let mut store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false)?;
         hybrid_borrowed_read_and_inline_shards_contract(&mut store)
+    }
+    #[test]
+    fn v2_page_cache_telemetry()->Result<()>{
+        let(_root,path)=create("page-cache-telemetry")?;
+        let store=Store::open_v2(path.to_str().unwrap(),1024*1024,0,16*1024*1024,0,false)?;
+        page_cache_telemetry_contract(&store)
     }
     #[test]
     fn v2_disk_read_fast_path_preserves_snapshot_budget_and_metrics()->Result<()>{
@@ -1293,6 +1334,15 @@ mod integrity_tests {
         let result=(||->Result<()>{
             let mut store=Store::open(path.to_str().ok_or_else(||anyhow!("path"))?,8*1024*1024,1024*1024,16*1024*1024,0,false)?;
             hybrid_borrowed_read_and_inline_shards_contract(&mut store)
+        })();
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn v1_page_cache_telemetry()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-page-telemetry-{}-{}.redb",std::process::id(),now_ms()));
+        let result=(||->Result<()>{
+            let store=Store::open(path.to_str().unwrap(),1024*1024,0,16*1024*1024,0,false)?;
+            page_cache_telemetry_contract(&store)
         })();
         let _=std::fs::remove_file(path);result
     }

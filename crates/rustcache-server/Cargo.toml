@@ -25,3 +25,4 @@ libc = { workspace = true, optional = true }
 
 [features]
 experimental-v2 = ["rustcache-disk/experimental-v2", "rustcache-hybrid/experimental-v2", "dep:libc"]
+page-cache-metrics = ["rustcache-hybrid/page-cache-metrics"]

@@ -19,6 +19,8 @@ jobs:
       - run: cargo metadata --no-deps --format-version 1
       - run: cargo metadata --locked --format-version 1
       - run: cargo test --locked --workspace
+      - name: Opt-in page cache telemetry V1 and V2
+        run: cargo test --locked -p rustcache-hybrid --features experimental-v2,page-cache-metrics page_cache_telemetry
       - name: Experimental storage layout allocation probe
         run: cargo test --locked -p rustcache-disk --test allocation_layout_probe -- --nocapture
       - name: Experimental chunk lifecycle and quota probe

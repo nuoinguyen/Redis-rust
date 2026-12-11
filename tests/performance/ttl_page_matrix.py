@@ -28,6 +28,16 @@ def info(port):
     with connect(port) as c:
         return {k.decode():int(v) for k,v in (line.split(b':',1) for line in c.cmd('INFO').splitlines() if b':' in line) if v.isdigit()}
 
+def page_eviction_delta(before,after):
+    available=before['page_cache_metrics_available']
+    assert available in (0,1) and after['page_cache_metrics_available']==available
+    if not available:
+        assert 'page_cache_evictions' not in before and 'page_cache_evictions' not in after
+        return None
+    delta=after['page_cache_evictions']-before['page_cache_evictions']
+    assert delta>=0
+    return delta
+
 def rss_high_water(pid):
     try:
         for line in pathlib.Path(f'/proc/{pid}/status').read_text().splitlines():
@@ -84,6 +94,7 @@ def run(path,mode,page):
             assert after_ttl[metric]-before[metric]==ttl['operations'],metric
         for metric in ('l1_misses','l1_hits','l1_entries','logical_bytes','commit_errors','request_admission_rejections','response_timeouts'):
             assert after_ttl[metric]==before[metric],metric
+        ttl['page_cache_evictions']=page_eviction_delta(before,after_ttl)
         ttl['process_peak_rss_bytes']=rss_high_water(p.pid)
         def read_worker(w,c):
             lat=[]
@@ -102,6 +113,7 @@ def run(path,mode,page):
         misses=after_read['l1_misses']-after_ttl['l1_misses']
         assert hits+misses==reads['operations']
         assert all(after_read[k]==before[k] for k in ('commit_errors','request_admission_rejections','response_timeouts','logical_bytes'))
+        reads['page_cache_evictions']=page_eviction_delta(after_ttl,after_read)
         reads['l1_hit_ratio']=hits/reads['operations']
         reads['process_peak_rss_bytes']=rss_high_water(p.pid)
         with connect(port) as c:
@@ -114,7 +126,7 @@ def run(path,mode,page):
         assert 'integrity=ok' in result.stdout and f'entries={WORKERS*KEYS} ' in result.stdout and 'ttl_entries=0 ' in result.stdout,result.stdout
         st=path.stat()
         return {'mode':mode,'page_cache_mib':page,'configured_page_bytes':before['page_cache_configured_bytes'],
-                'planned_memory_mib':before['planned_memory_mb'],'ttl':ttl,'reads':reads,
+                'planned_memory_mib':before['planned_memory_mb'],'page_cache_metrics_available':bool(before['page_cache_metrics_available']),'ttl':ttl,'reads':reads,
                 'file_length_bytes':st.st_size,'allocated_file_bytes':st.st_blocks*512 if hasattr(st,'st_blocks') else None,
                 'logical_bytes':before['logical_bytes'],'verified_records':WORKERS*KEYS,'integrity':result.stdout.strip()}
     finally:

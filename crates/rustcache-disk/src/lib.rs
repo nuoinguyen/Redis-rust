@@ -325,6 +325,12 @@ impl Disk {
 }
 impl Backend for Disk {
     type Tx=DiskTransaction;
+    fn page_cache_evictions(&self)->Option<u64>{
+        #[cfg(feature="page-cache-metrics")]
+        {Some(self.db.cache_stats().evictions())}
+        #[cfg(not(feature="page-cache-metrics"))]
+        {None}
+    }
     fn begin(&self)->Result<Self::Tx>{Ok(DiskTransaction{tx:self.db.begin_write()?,failed:Cell::new(false)})}
     fn begin_expiry(&self,key:&[u8],expected:EntryMeta,expiry:Option<u64>)->Result<Self::Tx>{
         if expiry==Some(0){bail!("invalid expiry sentinel");}

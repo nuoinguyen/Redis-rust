@@ -699,6 +699,12 @@ fn meta(id:&[u8],raw:&[u8])->Result<EntryMeta>{
 }
 impl Backend for ExperimentalDisk{
     type Tx=ExperimentalTransaction;
+    fn page_cache_evictions(&self)->Option<u64>{
+        #[cfg(feature="page-cache-metrics")]
+        {Some(self.db.cache_stats().evictions())}
+        #[cfg(not(feature="page-cache-metrics"))]
+        {None}
+    }
     fn begin(&self)->Result<Self::Tx>{ExperimentalDisk::begin(self)}
     fn begin_expiry(&self,id:&[u8],expected:EntryMeta,expiry:Option<u64>)->Result<Self::Tx>{
         ensure!(expiry!=Some(0),"invalid expiry sentinel");
