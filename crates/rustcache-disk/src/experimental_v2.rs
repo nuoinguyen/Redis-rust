@@ -789,6 +789,10 @@ impl Backend for ExperimentalDisk{
         Ok((count,changes))
     }
     fn expiry_candidates(&self,now:u64,limit:usize)->Result<Vec<ExpiryCandidate>>{
+        // Keep direct backend callers under the same candidate bound as
+        // the transactional prune path, before allocating the key list.
+        ensure!(limit<=4096,"expiry batch too large");
+        if limit==0{return Ok(Vec::new());}
         let tx=self.db.begin_read()?;let t=tx.open_table(TTL)?;let mut out=Vec::new();
         for row in t.iter()?.take(limit){
             let(k,_)=row?;let raw=k.value();
@@ -937,6 +941,18 @@ fn ttl_cleanup_reuses_scratch_across_binary_keys_and_rolls_back()->Result<()>{
         ]);
         assert!(disk.apply(16*1024*1024,&changes)?);
         let before=disk.verify()?;
+        assert!(disk.expiry_candidates(100,4097).is_err());
+        assert!(disk.expiry_candidates(100,usize::MAX).is_err());
+        assert!(disk.expiry_candidates(100,0)?.is_empty());
+        assert_eq!(disk.expiry_candidates(100,4096)?.len(),3);
+        assert_eq!(disk.verify()?,before);
+        let oversized=vec![(100,Vec::new());4097];
+        let tx=disk.begin()?;
+        assert_eq!(Transaction::stage_entry(&tx,16*1024*1024,b"pending",&Entry{value:vec![42;chunk+1].into(),expires_ms:Some(100)})?,Stage::Applied);
+        assert!(Transaction::prune_expired(&tx,16*1024*1024,&oversized,100).is_err());
+        assert!(tx.commit().is_err());
+        assert!(Backend::read(&disk,b"pending")?.is_none());
+        assert_eq!(disk.verify()?,before);
         let candidates=disk.expiry_candidates(100,4)?;
         assert_eq!(candidates.len(),3);
         let tx=disk.begin()?;
