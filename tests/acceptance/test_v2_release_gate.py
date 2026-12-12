@@ -359,6 +359,21 @@ class GateTests(unittest.TestCase):
             with self.assertRaises(ValueError):native_executable_identity(bad)
         bad=copy.deepcopy(x);del bad['cases'][0]['started_executable_sha256']
         with self.assertRaises(KeyError):native_executable_identity(bad)
+    def test_full_scale_dataset_python_preserves_assertions(self):
+        import os, subprocess
+        from full_scale import dataset_python
+        with tempfile.TemporaryDirectory() as tmp:
+            env=dict(os.environ,PYTHONOPTIMIZE='1',PYTHONPATH=tmp)
+            # Run a real child; optimized Python would silently succeed.
+            result=subprocess.run([*dataset_python(),'-c',
+                'assert __debug__; assert False, "workload assertion sentinel"'],
+                env=env,capture_output=True,text=True,timeout=10)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn('AssertionError: workload assertion sentinel',result.stderr)
+            result=subprocess.run([*dataset_python(),'-c',
+                'import sys; assert sys.flags.ignore_environment; assert sys.flags.optimize == 0'],
+                env=env,capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stderr)
     def test_full_scale_rejects_image_mismatch_and_cleanup_failure(self):
         from unittest.mock import patch
         sha='a'*40;image_id='sha256:'+'b'*64
