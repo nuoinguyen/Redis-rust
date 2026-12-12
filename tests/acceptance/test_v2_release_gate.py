@@ -180,6 +180,18 @@ class GateTests(unittest.TestCase):
                 raw_path.write_text(json.dumps(dict(raw,operations=999)))
                 with self.assertRaises(ValueError):verify_soak_lineage(bound_path,raw_path,summary,sha,42,jobs)
                 with self.assertRaises(ValueError):bind_report(dict(raw,audit_run_id=42),summary,sha,42,'e'*64)
+    def test_collector_rejects_duplicate_and_nonstandard_json_evidence(self):
+        from collect_v2_evidence import strict_json
+        self.assertEqual(strict_json(b'{"findings":[{"id":"fixture"}],"complete":true}'),
+                         {'findings':[{'id':'fixture'}],'complete':True})
+        for raw in (b'{"complete":false,"complete":true}',
+                    b'{"findings":[{"disposition":"WAIVED","disposition":"PENDING_REVIEW"}]}',
+                    b'{"x":1,"x":1}'):
+            with self.assertRaisesRegex(ValueError,'duplicate evidence field'):
+                strict_json(raw)
+        for raw in (b'{"x":NaN}',b'{"x":Infinity}',b'{"x":-Infinity}'):
+            with self.assertRaisesRegex(ValueError,'invalid evidence constant'):
+                strict_json(raw)
     def test_collector_advisory_register_reconstructs_exact_scan(self):
         from unittest.mock import patch
         from collect_v2_evidence import verify_advisory_register
@@ -205,6 +217,9 @@ class GateTests(unittest.TestCase):
                     artifact.write_text(json.dumps(dict(expected,**changed)))
                     with self.assertRaisesRegex(ValueError,'reconstructed advisory register'):
                         verify_advisory_register(root,root,sha,jobs)
+                artifact.write_text(json.dumps(expected).replace('"disposition": "PENDING_REVIEW"', '"disposition": "WAIVED", "disposition": "PENDING_REVIEW"'))
+                with self.assertRaisesRegex(ValueError,'duplicate evidence field'):
+                    verify_advisory_register(root,root,sha,jobs)
                 artifact.write_text(json.dumps(expected))
                 failed=[dict(jobs[0],steps=[dict(steps[0],conclusion='failure')])]
                 with self.assertRaises(ValueError):verify_advisory_register(root,root,sha,failed)
