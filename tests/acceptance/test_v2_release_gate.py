@@ -129,6 +129,30 @@ class GateTests(unittest.TestCase):
             original=output.read_bytes()
             with self.assertRaises(ValueError):runner.run(sha,123,root,output)
             self.assertEqual(output.read_bytes(),original)
+    def test_soak_publication_never_replaces_existing_evidence(self):
+        import audited_soak as runner
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);output=root/'soak.json'
+            legacy=output.with_suffix('.binding.tmp')
+            legacy.write_bytes(b'other producer')
+            runner.publish(output,{'complete':True})
+            original=output.read_bytes()
+            with self.assertRaises(FileExistsError):runner.publish(output,{'complete':False})
+            self.assertEqual(output.read_bytes(),original)
+            self.assertEqual(legacy.read_bytes(),b'other producer')
+            output.unlink()
+            def concurrent(*args):
+                output.write_bytes(original)
+                raise ValueError('injected execution failure')
+            with patch.object(runner,'qualify',side_effect=concurrent):
+                with self.assertRaisesRegex(ValueError,'injected execution failure'):
+                    runner.run('a'*40,123,root,output)
+            self.assertEqual(output.read_bytes(),original)
+            failed=root/'serialization.json'
+            with self.assertRaises(ValueError):runner.publish(failed,{'value':float('nan')})
+            self.assertFalse(failed.exists())
+            self.assertEqual(sorted(p.name for p in root.iterdir()),['soak.binding.tmp','soak.json'])
     def test_soak_raw_lineage_rejects_modified_reports_and_failed_jobs(self):
         from unittest.mock import patch
         from collect_v2_evidence import verify_soak_lineage
