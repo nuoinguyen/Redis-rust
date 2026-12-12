@@ -1,5 +1,5 @@
 """Independent experimental V2 content gate. Never grants release authority."""
-import argparse, datetime, hashlib, json, math, pathlib, random, re
+import argparse, datetime, hashlib, json, math, pathlib, random, re, tempfile
 import dependency_audit as rustsec
 import image_audit as trivy
 from evidence import require,equal,latency,accounting,matrix,validate_dataset,validate_ack,validate_mixed,MIB
@@ -257,31 +257,50 @@ def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,toler
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA')
     require(type(tolerance) is int and 0<=tolerance<=4*MIB and tolerance%MIB==0,'invalid tolerance')
     gates={}
+    errors=(OSError,ValueError,TypeError,KeyError,IndexError,OverflowError,StopIteration,AttributeError,AssertionError)
     def gate(name,paths,check):
         if not paths or any(p is None or not p.is_file() for p in paths):
             gates[name]={'status':'NOT_RUN'};return None
         try:
-            result=check()
-            gates[name]={'status':'PASS','sha256':{str(p):sha256(p) for p in paths}}
+            # Validators and reported digests must use the same private copies.
+            with tempfile.TemporaryDirectory(prefix='rustcache-gate-') as tmp:
+                snapshots=[];hashes={}
+                for path in paths:
+                    data=path.read_bytes()
+                    snapshot=pathlib.Path(tmp)/path.name
+                    with snapshot.open('xb') as out:out.write(data)
+                    snapshots.append(snapshot)
+                    hashes[str(path)]=hashlib.sha256(data).hexdigest()
+                result=check(snapshots)
+            gates[name]={'status':'PASS','sha256':hashes}
             return result
-        except (OSError,ValueError,TypeError,KeyError,IndexError,OverflowError,StopIteration,AttributeError,AssertionError) as exc:
+        except errors as exc:
             gates[name]={'status':'FAIL','error':str(exc)};return None
+    def link_gate(name,left,left_path,left_value,right_path,right_value):
+        try:
+            match_soak_image(left_value,right_value)
+            # Bind identity to the snapshots already checked, never re-read inputs.
+            gates[name]={'status':'PASS','sha256':{
+                str(left_path):gates[left]['sha256'][str(left_path)],
+                str(right_path):gates['image_scan_content']['sha256'][str(right_path)]}}
+        except errors as exc:
+            gates[name]={'status':'FAIL','error':str(exc)}
     for name,filename,check in [('runtime','v2-runtime-results.json',runtime),
                                 ('hardened_runtime','v2-hardened-runtime-results.json',hardened),
                                 ('scaled_memory','v2-dataset-stress-results.json',dataset),
                                 ('ambiguous_ack','v2-ambiguous-ack-results.json',ack),
                                 ('mixed_recovery','v2-mixed-stress-results.json',lambda x:mixed(x,15))]:
         path=development/filename
-        gate(name,[path],lambda path=path,check=check:check(load(path,sha)))
+        gate(name,[path],lambda files,check=check:check(load(files[0],sha)))
     scaled=all(g['status']=='PASS' for g in gates.values())
-    soak_result=gate('soak_30min',[soak],lambda:mixed(load(soak,sha),1800))
-    full_result=gate('dataset_20gib',[full/'dataset-stress-results.json',full/'full-scale-acceptance.json'] if full else [],lambda:full_scale(full,sha,tolerance))
-    rows=gate('nvme',[nvme],lambda:hardware(read_json(nvme),sha))
+    soak_result=gate('soak_30min',[soak],lambda files:mixed(load(files[0],sha),1800))
+    full_result=gate('dataset_20gib',[full/'dataset-stress-results.json',full/'full-scale-acceptance.json'] if full else [],lambda files:full_scale(files[0].parent,sha,tolerance))
+    rows=gate('nvme',[nvme],lambda files:hardware(read_json(files[0]),sha))
     if targets is None:gates['performance_targets']={'status':'PENDING'}
     elif rows is None:gates['performance_targets']={'status':'BLOCKED'}
-    else:gate('performance_targets',[targets],lambda:policy(read_json(targets),rows,sha))
-    dep=gate('rustsec_content',[dependency/'summary.json',dependency/'audit.json'] if dependency else [],lambda:dependency_security(dependency,sha))
-    img=gate('image_scan_content',[image/'summary.json',image/'scan.json',image/'Dockerfile.effective',image/'hardened-runtime-results.json'] if image else [],lambda:image_security(image,sha))
+    else:gate('performance_targets',[targets],lambda files:policy(read_json(files[0]),rows,sha))
+    dep=gate('rustsec_content',[dependency/'summary.json',dependency/'audit.json'] if dependency else [],lambda files:dependency_security(files[0].parent,sha))
+    img=gate('image_scan_content',[image/'summary.json',image/'scan.json',image/'Dockerfile.effective',image/'hardened-runtime-results.json'] if image else [],lambda files:image_security(files[0].parent,sha))
     for name,result in [('rustsec_content',dep),('image_scan_content',img)]:
         if result is not None and result['status']!='PASS':
             gates[name]['status']='REVIEW_REQUIRED'
@@ -289,10 +308,10 @@ def consolidate(sha,development,soak=None,full=None,nvme=None,targets=None,toler
         gates['audit_lock_consistency']={'status':'PASS' if dep['lock_sha256']==img['lock_sha256'] else 'FAIL'}
     else:gates['audit_lock_consistency']={'status':'BLOCKED'}
     if soak_result is not None and img is not None:
-        gate('audited_soak_identity',[soak,image/'summary.json'],lambda:match_soak_image(soak_result,img))
+        link_gate('audited_soak_identity','soak_30min',soak,soak_result,image/'summary.json',img)
     else:gates['audited_soak_identity']={'status':'BLOCKED'}
     if full_result is not None and img is not None:
-        gate('audited_full_scale_identity',[full/'full-scale-acceptance.json',image/'summary.json'],lambda:match_soak_image(full_result,img))
+        link_gate('audited_full_scale_identity','dataset_20gib',full/'full-scale-acceptance.json',full_result,image/'summary.json',img)
     else:gates['audited_full_scale_identity']={'status':'BLOCKED'}
     return {'candidate_sha':sha,'storage_format':'v2','gates':gates,'scaled_evidence_complete':scaled,
             'technical_content_complete':all(g['status']=='PASS' for g in gates.values()),
