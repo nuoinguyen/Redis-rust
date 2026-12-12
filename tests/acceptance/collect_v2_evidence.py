@@ -64,6 +64,24 @@ def verify_runtime_inventory(image,dest,sha,jobs):
             'observed_cargo_packages':build['unique_packages'],
             'scope':'inventory reproducibility only; incomplete SBOM, not security approval'}
 
+def verify_advisory_register(image,dest,sha,jobs):
+    from runtime_candidate_security_register import register
+    from v2_release_gate import image_security
+    # A completed scan may legitimately report REVIEW_REQUIRED. The
+    # advisory register must nevertheless cover the exact scan, without
+    # altered dispositions, missing rows or implied human approval.
+    completed_job_steps(jobs,'image',('Build exact-candidate advisory review register',),('success','failure'))
+    raw=(dest/'v2-advisory-register.json').read_bytes()
+    observed=json.loads(raw)
+    summary=image_security(image,sha)
+    expected=register((image/'scan.json').read_bytes(),summary,sha)
+    equal(json.dumps(observed,sort_keys=True,allow_nan=False),
+          json.dumps(expected,sort_keys=True,allow_nan=False),'reconstructed advisory register')
+    return {'status':'PASS','register_sha256':hashlib.sha256(raw).hexdigest(),
+            'image_id':expected['image_id'],'scan_sha256':expected['scan_sha256'],
+            'findings_count':expected['findings_count'],'security_approval':'PENDING',
+            'scope':'advisory inventory provenance only; not security approval'}
+
 def successful_job(jobs,name,required_steps):
     rows=[j for j in jobs if j['name']==name]
     require(len(rows)==1,'missing or duplicate job: '+name)
@@ -224,6 +242,13 @@ def run(repo,sha,security_run,output):
         inventory={'status':'FAIL','error':str(e)}
     report['gates']['runtime_inventory_provenance']=inventory
     if inventory['status']!='PASS':report['technical_content_complete']=False
+    dest=output/'advisory-register'
+    download(repo,security_run,'v2-advisory-review-register',dest,issues)
+    try:
+        advisory=verify_advisory_register(image,dest,sha,security_attempt_jobs)
+    except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError,StopIteration,OverflowError,subprocess.SubprocessError) as e:
+        advisory={'status':'FAIL','error':str(e)}
+    report['gates']['advisory_register_provenance']=advisory
     # Independently bind both reports to actual checked-out runtime inputs.
     inputs={'status':'NOT_RUN'};security_jobs={'status':'NOT_RUN'}
     try:
