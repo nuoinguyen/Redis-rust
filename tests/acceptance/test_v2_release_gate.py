@@ -396,6 +396,34 @@ class GateTests(unittest.TestCase):
                 bad=dict(w);del bad['audited_archive_sha256']
                 wrapper.write_text(json.dumps(bad))
                 with self.assertRaises(KeyError):full_scale(root,sha,0)
+    def test_full_scale_validates_the_hashed_snapshot(self):
+        from unittest.mock import patch
+        sha='a'*40;image_id='sha256:'+'b'*64
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);raw=root/'dataset-stress-results.json'
+            wrapper=root/'full-scale-acceptance.json'
+            result={'complete':True}
+            x={'sha':sha,'image_id':image_id,'image_revision':sha}
+            raw.write_text(json.dumps(x))
+            w={'candidate_sha':sha,'complete':True,'storage_format':'v2','image_id':image_id,
+               'dataset_sha256':sha256(raw),'dataset_evidence':result,
+               'audited_archive_sha256':'c'*64,'audited_scan_sha256':'d'*64}
+            wrapper.write_text(json.dumps(w))
+            original=pathlib.Path.read_bytes
+            reads=[]
+            def changing_read(path):
+                data=original(path)
+                if path==raw:
+                    reads.append(path)
+                    # Simulate a replacement after the first read.
+                    if len(reads)==1:raw.write_text(json.dumps(dict(x,image_revision='f'*40)))
+                return data
+            with patch.object(pathlib.Path,'read_bytes',changing_read),patch('v2_release_gate.validate_report',return_value=result) as validate:
+                self.assertEqual(full_scale(root,sha,0),w)
+                self.assertEqual(len(reads),1)
+                validate.assert_called_once_with(x,sha,0,'v2')
+            # The next verification must reject the changed bytes.
+            with self.assertRaises(ValueError):full_scale(root,sha,0)
     def test_same_audited_image_soak_binding(self):
         image={'image_id':'sha256:'+'a'*64,'image_archive_sha256':'b'*64,'scan_sha256':'c'*64}
         soak={'image_id':image['image_id'],'audited_archive_sha256':'b'*64,'audited_scan_sha256':'c'*64}
