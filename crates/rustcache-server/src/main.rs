@@ -116,6 +116,18 @@ fn unexpected_worker_exit(name:&str,result:std::result::Result<(),tokio::task::J
     }
 }
 
+// Non-cooperative service workers are deliberately cancelled during
+// shutdown. A previously completed worker or panic is NOT cancellation.
+// Check the join result even when abort races a natural exit.
+async fn stop_service_worker(name:&str,task:Option<tokio::task::JoinHandle<()>>)->Result<()>{
+    let Some(task)=task else{return Ok(());};
+    task.abort();
+    match task.await{
+        Err(e) if e.is_cancelled()=>Ok(()),
+        result=>Err(unexpected_worker_exit(name,result)),
+    }
+}
+
 // Own the connection slot and its accounting together. Construct before
 // spawning so even cancellation before the task's first poll is counted.
 struct ConnectionLease<B:Backend>{
@@ -197,10 +209,11 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
                             eprintln!("memory pressure invalidation failed: {err}");
                         }
                         eprintln!("memory sampling task failed; restart required: {e}");
-                        break;
+                        return Err("memory sampling task failed");
                     }
                 }
             }
+            Ok(())
         }))
     }else{None};
     let work=Arc::new(Semaphore::new(max_work)); let slots=Arc::new(Semaphore::new(max_conn));
@@ -220,7 +233,6 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
         if let Some(reason)=store.storage_failure_reason(){break Err(anyhow::anyhow!("{reason}; restart and verify database"));}
         tokio::select! {
             biased;
-            _=&mut shutdown=>break Ok(()),
             reason=&mut storage_failure=>break Err(anyhow::anyhow!("{reason}; restart and verify database")),
             // A configured worker is part of the service contract. A
             // completed handle is consumed exactly once; shutdown must not
@@ -232,9 +244,18 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
                     Err(e)=>e.context("group commit worker failed"),
                 });
             }
-            r=wait_worker(&mut pressure_task)=>{pressure_task=None;break Err(unexpected_worker_exit("memory pressure",r));}
+            r=wait_worker(&mut pressure_task)=>{
+                pressure_task=None;
+                break Err(match group_worker_result(r){
+                    Ok(())=>unexpected_worker_exit("memory pressure",Ok(())),
+                    Err(e)=>e.context("memory pressure worker failed"),
+                });
+            }
             r=wait_worker(&mut metrics_task)=>{metrics_task=None;break Err(unexpected_worker_exit("monitoring",r));}
             r=wait_worker(&mut cleaner)=>{cleaner=None;break Err(unexpected_worker_exit("TTL cleanup",r));}
+            // Do not turn a simultaneously ready fatal worker exit into
+            // a successful operator shutdown.
+            _=&mut shutdown=>break Ok(()),
             result=clients.join_next(), if !clients.is_empty()=>{
                 if let Some(Err(e))=result{eprintln!("client task failed: {e}");}
             }
@@ -252,8 +273,8 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     // Publish shutdown before waiting for any work. Idle clients wake up;
     // admitted commands may finish, but buffered new frames are discarded.
     stop.send_replace(true);
-    if let Some(task)=metrics_task {task.abort(); let _=task.await;}
-    if let Some(task)=cleaner {task.abort();let _=task.await;}
+    let monitoring_result=stop_service_worker("monitoring",metrics_task).await;
+    let cleaner_result=stop_service_worker("TTL cleanup",cleaner).await;
     if timeout(Duration::from_secs(5),async {while clients.join_next().await.is_some() {}}).await.is_err() {clients.abort_all(); while clients.join_next().await.is_some() {}}
     // Closing the last sender drains admitted writes before exiting.
     drop(group);
@@ -264,11 +285,13 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     let _drained=work.acquire_many(max_work as u32).await.context("drain storage workers")?;
     // Pressure sampling has no shared work permit: stop cooperatively and
     // join after its current blocking sample/invalidation has finished.
-    let pressure_result=if let Some(task)=pressure_task {task.await.map_err(anyhow::Error::from)}else{Ok(())};
+    let pressure_result=if let Some(task)=pressure_task {group_worker_result(task.await)}else{Ok(())};
     // Preserve the original service failure even if draining also fails.
     accept_result?;
     group_result?;
     pressure_result?;
+    monitoring_result?;
+    cleaner_result?;
     if let Some(reason)=store.storage_failure_reason(){bail!("{reason} at shutdown; verify database before restart");}
     Ok(())
 }
@@ -290,6 +313,25 @@ mod lifecycle_tests{
         let result=wait_worker(&mut failed).await;
         assert!(result.as_ref().err().is_some_and(|e|e.is_panic()));
         assert!(unexpected_worker_exit("TTL cleanup",result).to_string().contains("TTL cleanup worker failed"));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn shutdown_distinguishes_cancelled_workers_from_completed_failures()->Result<()>{
+        stop_service_worker("disabled",None).await?;
+        let running=tokio::spawn(std::future::pending::<()>());
+        stop_service_worker("monitoring",Some(running)).await?;
+        let normal=tokio::spawn(async{});
+        timeout(Duration::from_secs(2),async{
+            while !normal.is_finished(){tokio::task::yield_now().await;}
+        }).await?;
+        assert!(stop_service_worker("TTL cleanup",Some(normal)).await.unwrap_err().to_string().contains("exited unexpectedly"));
+        let panic=tokio::spawn(async{panic!("injected worker failure")});
+        timeout(Duration::from_secs(2),async{
+            while !panic.is_finished(){tokio::task::yield_now().await;}
+        }).await?;
+        assert!(stop_service_worker("monitoring",Some(panic)).await.unwrap_err().to_string().contains("worker failed"));
+        let pressure=tokio::spawn(async{Err("memory sampling task failed")});
+        assert!(group_worker_result(pressure.await).unwrap_err().to_string().contains("memory sampling task failed"));
         Ok(())
     }
     #[tokio::test]
