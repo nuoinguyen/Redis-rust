@@ -1,5 +1,5 @@
 """Soak the retained audited image, without rebuilding or accepting findings."""
-import argparse,json,os,pathlib,subprocess
+import argparse,json,os,pathlib,subprocess,tempfile
 import image_audit as trivy
 from v2_release_gate import image_security,mixed,require,equal
 ROOT=pathlib.Path(__file__).resolve().parents[2]
@@ -13,12 +13,15 @@ def qualify(sha,audit_run,audit):
     return summary,archive
 
 def publish(output,report):
-    tmp=output.with_suffix('.binding.tmp')
-    try:
-        with tmp.open('x') as out:json.dump(report,out,indent=2,allow_nan=False);out.write('\n')
-        tmp.replace(output)
-    finally:
-        tmp.unlink(missing_ok=True)
+    # Private staging on the same filesystem. An existing evidence file
+    # (including a symlink) must never be overwritten, even on a race.
+    with tempfile.TemporaryDirectory(prefix='.soak-binding-',dir=output.parent) as directory:
+        tmp=pathlib.Path(directory)/'report.json'
+        with tmp.open('x') as out:
+            json.dump(report,out,indent=2,allow_nan=False)
+            out.write('\n')
+            out.flush();os.fsync(out.fileno())
+        os.link(tmp,output,follow_symlinks=False)
 
 def bind_report(report,summary,sha,audit_run,raw_sha256):
     equal(report['sha'],sha,'soak SHA')
@@ -38,7 +41,12 @@ def run(sha,audit_run,audit,output):
         summary,archive=qualify(sha,audit_run,audit)
         execute(sha,audit_run,summary,archive,raw,output)
     except Exception as exc:
-        publish(output,{'sha':sha,'storage_format':'v2','complete':False,'audit_run_id':audit_run,'error':str(exc)})
+        try:
+            publish(output,{'sha':sha,'storage_format':'v2','complete':False,'audit_run_id':audit_run,'error':str(exc)})
+        except FileExistsError:
+            # A concurrent producer owns that path. Preserve its evidence
+            # and propagate the original failure, not a second write error.
+            pass
         raise
 
 def execute(sha,audit_run,summary,archive,raw,output):
