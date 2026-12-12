@@ -29,6 +29,15 @@ fn relative_expiry(now:u64,n:i64,multiplier:i64)->Result<i64>{
     n.checked_mul(multiplier).and_then(|d|base.checked_add(d))
         .ok_or_else(||anyhow!("invalid expire time"))
 }
+// Persisted storage timestamps are unsigned. Normal command writes are
+// bounded to i64::MAX, but restored or directly staged metadata may be
+// larger. Round TTL without addition overflow and never wrap a PTTL
+// into a negative RESP integer (which could look like a missing key).
+fn remaining_ttl(expiry:u64,now:u64,seconds:bool)->Result<i64>{
+    let d=expiry.saturating_sub(now);
+    let remaining=if seconds{d/1000+u64::from(d%1000>=500)}else{d};
+    i64::try_from(remaining).map_err(|_|anyhow!("remaining expire time out of range"))
+}
 fn counter_delta(cmd:&[u8],n:i64)->Result<i64>{
     if matches!(cmd,b"DECR"|b"DECRBY"){
         n.checked_neg().ok_or_else(||anyhow!("decrement would overflow"))
@@ -122,7 +131,7 @@ fn execute_inner(store: &impl Engine, args: &[Bytes]) -> Result<Reply> {
                         None=>-2,
                         Some(e)=>match e.expires_ms {
                             None=>-1,
-                            Some(t)=>{let d=t.saturating_sub(now);if cmd==b"TTL" {((d+500)/1000) as i64} else {d as i64}}
+                            Some(t)=>remaining_ttl(t,now,cmd==b"TTL")?
                         }
                     };
                     Reply::Integer(n)
@@ -241,6 +250,23 @@ mod parser_tests{
         assert_eq!(counter_delta(b"DECRBY",-i64::MAX).unwrap(),i64::MAX);
         assert_eq!(counter_delta(b"INCRBY",i64::MIN).unwrap(),i64::MIN);
         assert_eq!(counter_delta(b"DECR",1).unwrap(),-1);
+    }
+    #[test]
+    fn remaining_ttl_preserves_rounding_and_signed_reply_bounds(){
+        for (delta,rounded) in [(0,0),(1,0),(499,0),(500,1),(999,1),(1000,1),(1499,1),(1500,2)]{
+            assert_eq!(remaining_ttl(123+delta,123,true).unwrap(),rounded);
+            assert_eq!(remaining_ttl(123+delta,123,false).unwrap(),delta as i64);
+        }
+        assert_eq!(remaining_ttl(1,2,false).unwrap(),0);
+        assert_eq!(remaining_ttl(i64::MAX as u64,0,false).unwrap(),i64::MAX);
+        assert!(remaining_ttl(i64::MAX as u64+1,0,false).is_err());
+        assert_eq!(remaining_ttl(u64::MAX,0,true).unwrap(),18_446_744_073_709_552);
+        assert!(remaining_ttl(u64::MAX,0,false).is_err());
+        assert_eq!(remaining_ttl(u64::MAX,u64::MAX-1,false).unwrap(),1);
+        // Ordinary values match the prior rounding formula.
+        for d in 0..10_000u64{
+            assert_eq!(remaining_ttl(d,0,true).unwrap(),((d+500)/1000) as i64);
+        }
     }
     #[test]
     fn expiry_delta_preserves_overflow_and_positive_rules(){
