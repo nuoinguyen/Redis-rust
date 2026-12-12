@@ -220,7 +220,7 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     let mut metrics_task=if let Some(listener)=monitoring {
         Some(tokio::spawn(rustcache_metrics::serve(listener,{let store=store.clone(); Arc::new(move||store.prometheus())},{let store=store.clone();Arc::new(move||store.readiness())},work.clone())))
     } else {None};
-    let mut cleaner=Some(rustcache_expiration::start_cleaner({let store=store.clone();move |limit|store.cleanup_expired(limit)},work.clone(),Duration::from_millis(cleanup_ms),cleanup_batch));
+    let mut cleaner=Some(rustcache_expiration::start_cleaner_with_shutdown({let store=store.clone();move |limit|store.cleanup_expired(limit)},work.clone(),Duration::from_millis(cleanup_ms),cleanup_batch,stop_rx.clone()));
     let mut clients=tokio::task::JoinSet::new();
     eprintln!("rustcache listening on {addr} ({mode}, storage={format})");
     let shutdown = shutdown_signal();
@@ -252,7 +252,13 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
                 });
             }
             r=wait_worker(&mut metrics_task)=>{metrics_task=None;break Err(unexpected_worker_exit("monitoring",r));}
-            r=wait_worker(&mut cleaner)=>{cleaner=None;break Err(unexpected_worker_exit("TTL cleanup",r));}
+            r=wait_worker(&mut cleaner)=>{
+                cleaner=None;
+                break Err(match group_worker_result(r){
+                    Ok(())=>unexpected_worker_exit("TTL cleanup",Ok(())),
+                    Err(e)=>e.context("TTL cleanup worker failed"),
+                });
+            }
             // Do not turn a simultaneously ready fatal worker exit into
             // a successful operator shutdown.
             _=&mut shutdown=>break Ok(()),
@@ -274,7 +280,9 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
     // admitted commands may finish, but buffered new frames are discarded.
     stop.send_replace(true);
     let monitoring_result=stop_service_worker("monitoring",metrics_task).await;
-    let cleaner_result=stop_service_worker("TTL cleanup",cleaner).await;
+    // Unlike the HTTP listener, the cleaner owns a blocking transaction
+    // result. Join cooperatively so shutdown cannot hide a late panic.
+    let cleaner_result=if let Some(task)=cleaner{group_worker_result(task.await)}else{Ok(())};
     if timeout(Duration::from_secs(5),async {while clients.join_next().await.is_some() {}}).await.is_err() {clients.abort_all(); while clients.join_next().await.is_some() {}}
     // Closing the last sender drains admitted writes before exiting.
     drop(group);
