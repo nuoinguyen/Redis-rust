@@ -94,6 +94,12 @@ def consolidate(dataset=None,native=None,baseline=None,policy=None,policy_sha=No
         # The local plan's first 10x profile is L2. This is a planning
         # milestone only, not a new release or official full-scale threshold.
         gates['dataset']['completed_profiles']=achieved
+        # PASS_CONTENT only describes replayed raw rows. Make incomplete
+        # requested coverage explicit for standalone report consumers.
+        unexecuted=d['unexecuted_profiles']
+        gates['dataset']['unexecuted_profiles']=unexecuted
+        gates['dataset']['requested_profiles_status']=('BLOCKED_RESOURCE' if unexecuted else 'PASS_CONTENT')
+        gates['dataset']['requested_profile_count']=len(achieved)+len(unexecuted)
         gates['dataset']['local_10x_milestone']='RECORDED_CONTENT' if 'L2' in achieved else 'NOT_REACHED'
         if not achieved:gates['dataset']['status']='NOT_RUN'
     ab=None

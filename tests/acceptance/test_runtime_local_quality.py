@@ -60,6 +60,24 @@ class Tests(unittest.TestCase):
             bad=root/'b'/'r1-c1.json';bad.write_bytes(bad.read_bytes()+b' ')
             z=consolidate(native=root/'b')
             self.assertEqual(z['gates']['native']['status'],'FAIL')
+    def test_partial_dataset_coverage_never_implies_full_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            for levels,completed in ((['L0','L1'],['L0']),(['L0'],[])):
+                folder=root/str(len(levels));dataset_fixture(folder,levels,True)
+                x=consolidate(dataset=folder);gate=x['gates']['dataset']
+                self.assertEqual(gate['completed_profiles'],completed)
+                self.assertEqual(gate['requested_profile_count'],len(levels))
+                self.assertEqual(gate['requested_profiles_status'],'BLOCKED_RESOURCE')
+                self.assertEqual(gate['unexecuted_profiles'],[{'level':levels[-1],'status':'SKIPPED_RESOURCE'}])
+                self.assertEqual(gate['status'],'PASS_CONTENT' if completed else 'NOT_RUN')
+                self.assertFalse(x['local_acceptance_authorized'])
+                self.assertFalse(x['release_authorized'])
+            dataset_fixture(root/'complete',['L0'])
+            gate=consolidate(dataset=root/'complete')['gates']['dataset']
+            self.assertEqual(gate['requested_profiles_status'],'PASS_CONTENT')
+            self.assertEqual(gate['requested_profile_count'],1)
+            self.assertEqual(gate['unexecuted_profiles'],[])
     def test_zero_baseline_not_evaluable(self):
         p=policy_fixture()
         rows=[dict(zip(FIELDS,case),metrics={m:{'relative_change_percent':0} for m in METRICS.values()})
