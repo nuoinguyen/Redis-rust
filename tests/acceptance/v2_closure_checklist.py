@@ -4,7 +4,7 @@ from evidence import require
 FUNCTIONAL=('runtime','hardened_runtime','scaled_memory','ambiguous_ack','mixed_recovery')
 SECURITY=('rustsec_content','image_scan_content','audit_lock_consistency',
           'runtime_base_signature','runtime_inventory_provenance','candidate_input_identity',
-          'security_job_provenance')
+          'security_job_provenance','advisory_register_provenance')
 PHYSICAL=('soak_30min','soak_raw_provenance','audited_soak_identity',
           'dataset_20gib','audited_full_scale_identity','nvme','performance_targets')
 EXTERNAL=('ci_provenance','backup_enospc_ci_steps','controlled_v2_crash_ci_steps')
