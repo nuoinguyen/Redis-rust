@@ -205,14 +205,20 @@ def policy(x,rows,sha):
         alloc=number(target['max_allocated_to_payload_ratio'],'maximum allocation')
         require(min(low,high,alloc)>0,'positive targets')
         require(row['ops_per_sec']>=low and row['latency']['p99_ms']<=high and row['allocated_to_payload_ratio']<=alloc,'performance or allocation target failed')
+def bound_json(path,expected,label):
+    # Parse precisely the bytes whose digest was verified.
+    data=path.read_bytes()
+    equal(expected,hashlib.sha256(data).hexdigest(),label)
+    return json.loads(data)
+
 def dependency_security(root,sha):
     x=load(root/'summary.json',sha,'candidate_sha')
     digest(x['lock_sha256'],'lock digest')
     rustsec.validate_version(x['scanner_version'])
     require(re.fullmatch('[0-9a-f]{40}',x['advisory_db_revision']) is not None,'RustSec DB revision')
     integer(x['audit_unix_seconds'],'audit time',1)
-    equal(x['audit_sha256'],sha256(root/'audit.json'),'raw RustSec report hash')
-    result=rustsec.validate(read_json(root/'audit.json'),x['scanner_exit'])
+    raw=bound_json(root/'audit.json',x['audit_sha256'],'raw RustSec report hash')
+    result=rustsec.validate(raw,x['scanner_exit'])
     for k,v in result.items():equal(x[k],v,k)
     return x
 
@@ -233,11 +239,10 @@ def image_security(root,sha):
     checked=datetime.datetime.fromisoformat(x['database_checked_at'])
     require(checked.tzinfo is not None,'DB check timezone')
     ratio(x['database_age_seconds']+300,trivy.validate_db(x['database'],checked)+300,'DB age')
-    equal(x['runtime_regression_sha256'],sha256(root/'hardened-runtime-results.json'),'runtime evidence hash')
-    runtime=load(root/'hardened-runtime-results.json',sha)
+    runtime=bound_json(root/'hardened-runtime-results.json',x['runtime_regression_sha256'],'runtime evidence hash')
+    identity(runtime,sha)
     hardened(runtime);equal(runtime['image_id'],x['image_id'],'runtime scanned image')
-    equal(x['scan_sha256'],sha256(root/'scan.json'),'raw image report hash')
-    raw=read_json(root/'scan.json')
+    raw=bound_json(root/'scan.json',x['scan_sha256'],'raw image report hash')
     result=trivy.validate_scan(raw,x['image_id'],archive)
     for k,v in result.items():equal(x[k],v,k)
     equal(x['triage'],trivy.triage_findings(raw),'triage evidence')
