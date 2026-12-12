@@ -64,6 +64,31 @@ class GateTests(unittest.TestCase):
     def test_cross_format(self):
         for check in (dataset,ack,lambda x:mixed(x,15)):
             with self.assertRaises(ValueError):check({'storage_format':'v1'})
+    def test_security_bound_json_reads_once_and_rejects_replacement(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            original=pathlib.Path.read_bytes
+            for name in ('audit.json','scan.json','hardened-runtime-results.json'):
+                path=root/name
+                initial={'complete':True,'marker':name}
+                data=json.dumps(initial).encode()
+                path.write_bytes(data)
+                expected=hashlib.sha256(data).hexdigest()
+                reads=[]
+                def replacing_read(p):
+                    value=original(p)
+                    if p==path:
+                        reads.append(p)
+                        if len(reads)==1:
+                            p.write_bytes(json.dumps(dict(initial,complete=False)).encode())
+                    return value
+                with patch.object(pathlib.Path,'read_bytes',replacing_read):
+                    self.assertEqual(bound_json(path,expected,name),initial)
+                    self.assertEqual(reads,[path])
+                with self.assertRaises(ValueError):
+                    bound_json(path,expected,name)
+
     def test_security_content_and_tamper(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp);sha='a'*40
