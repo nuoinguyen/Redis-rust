@@ -144,9 +144,15 @@ def consolidate(sha,development,soak,full_scale,nvme,policy,tolerance):
     elif rows is None:
         gates['performance_targets']={'status':'BLOCKED','reason':'NVMe content gate not passed'}
     else:
-        result=gate('performance_targets',[policy],lambda:evaluate_policy(read_json(policy),rows,sha))
-        if result is not None:
-            gates['performance_targets']['policy_sha256']=sha256(policy)
+        def policy_snapshot():
+            data=policy.read_bytes()
+            result=evaluate_policy(json.loads(data),rows,sha)
+            return result,hashlib.sha256(data).hexdigest()
+        checked=gate('performance_targets',[policy],policy_snapshot)
+        if checked is not None:
+            result,policy_hash=checked
+            gates['performance_targets']['evidence']=result
+            gates['performance_targets']['policy_sha256']=policy_hash
             if not all(r['pass'] for r in result):gates['performance_targets']['status']='FAIL'
     # Storage allocation remains a separate decision: no invented threshold.
     report['storage_amplification_resolution']='PENDING_EXTERNAL_REVIEW'
