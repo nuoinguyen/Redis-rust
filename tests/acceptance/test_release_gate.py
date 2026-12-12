@@ -48,6 +48,42 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertFalse(all(r['pass'] for r in evaluate_policy(policy,rows,sha)))
         policy['targets'].pop()
         with self.assertRaises(ValueError):evaluate_policy(policy,rows,sha)
+    def test_full_scale_binds_both_snapshots(self):
+        from unittest.mock import patch
+        sha='a'*40
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            raw=root/'dataset-stress-results.json'
+            wrapper=root/'full-scale-acceptance.json'
+            dataset={'sha':sha,'complete':True}
+            result={'complete':True}
+            raw_bytes=json.dumps(dataset).encode()
+            raw.write_bytes(raw_bytes)
+            w={'candidate_sha':sha,'complete':True,'image_id':'sha256:'+'b'*64,
+               'dataset_sha256':hashlib.sha256(raw_bytes).hexdigest(),'dataset_evidence':result}
+            wrapper_bytes=json.dumps(w).encode()
+            wrapper.write_bytes(wrapper_bytes)
+            original=pathlib.Path.read_bytes
+            for changed in (raw,wrapper):
+                raw.write_bytes(raw_bytes)
+                wrapper.write_bytes(wrapper_bytes)
+                reads=[]
+                def changing_read(path):
+                    data=original(path)
+                    reads.append(path)
+                    if path==changed and reads.count(path)==1:
+                        if path==raw:
+                            raw.write_bytes(json.dumps(dict(dataset,complete=False)).encode())
+                        else:
+                            wrapper.write_bytes(json.dumps(dict(w,complete=False)).encode())
+                    return data
+                with patch.object(pathlib.Path,'read_bytes',changing_read),patch('release_gate.validate_report',return_value=result) as validate:
+                    self.assertEqual(full_scale_evidence(root,sha,0),
+                                     {'dataset':result,'report_sha256':hashlib.sha256(raw_bytes).hexdigest(),
+                                      'wrapper_sha256':hashlib.sha256(wrapper_bytes).hexdigest()})
+                    self.assertEqual(reads,[wrapper,raw])
+                    validate.assert_called_once_with(dataset,sha,0)
+                with self.assertRaises(ValueError):full_scale_evidence(root,sha,0)
     def test_missing_never_authorizes_release(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp)
