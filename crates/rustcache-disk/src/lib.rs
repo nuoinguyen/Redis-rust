@@ -338,8 +338,14 @@ fn report_storage(db:&Database,path:&str,phase:&str)->Result<()> {
 pub fn storage_stats(path:&str,page_cache:usize)->Result<()> {
     let db=Database::builder().set_cache_size(page_cache).open(path)?;
     reject_v2(&db)?;
+    // Match V2 offline inspection: statistics from an invalid schema,
+    // quota or TTL index must not be treated as successful evidence.
+    // This is a streaming integrity scan, not a cheap live metrics probe.
+    let integrity=verify_schema(&db)?;
     println!("maintenance_page_cache_configured_bytes={page_cache}");
-    report_storage(&db,path,"inspect")
+    report_storage(&db,path,"inspect")?;
+    println!("integrity=ok entries={} ttl_entries={} logical_bytes={}",integrity.entries,integrity.ttl_entries,integrity.logical_bytes);
+    Ok(())
 }
 
 // Maintenance is an offline operation on an existing file. redb owns its
@@ -610,6 +616,52 @@ impl Transaction for DiskTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v1_offline_stats_rejects_invalid_quota_and_expiry_evidence()->Result<()>{
+        let root=std::env::temp_dir().join(format!("rustcache-v1-stats-integrity-{}-{}",std::process::id(),rustcache_expiration::now_ms()));
+        std::fs::create_dir(&root)?;
+        let result=(||->Result<()>{
+            let path=root.join("db.redb");let name=path.to_str().unwrap();
+            let page=8*1024*1024;
+            let disk=Disk::open(name,page)?;
+            let entry=Entry{value:vec![42;1024].into(),expires_ms:Some(1000)};
+            let tx=disk.begin()?;
+            assert_eq!(tx.stage_entry(8*1024*1024,b"k",&entry)?,Stage::Applied);
+            tx.commit()?;
+            let expected=disk.verify()?;
+            drop(disk);
+            storage_stats(name,page)?;
+            for fault in 0..2{
+                let disk=Disk::open(name,page)?;
+                let tx=disk.db.begin_write()?;
+                if fault==0{
+                    tx.open_table(META)?.insert(USED,expected.logical_bytes+1)?;
+                }else{
+                    tx.open_table(EXPIRY)?.remove(expiry_key(1000,b"k").as_slice())?;
+                }
+                tx.commit()?;drop(disk);
+                let error=storage_stats(name,page).unwrap_err().to_string();
+                assert!(error.contains(if fault==0{"logical quota metadata mismatch"}else{"missing expiry index row"}),"{error}");
+                // Repair explicitly in this test fixture only. The stats
+                // operation must not silently change quota or expiry rows.
+                let disk=Disk::open(name,page)?;
+                assert!(disk.verify().is_err());
+                let tx=disk.db.begin_write()?;
+                if fault==0{
+                    tx.open_table(META)?.insert(USED,expected.logical_bytes)?;
+                }else{
+                    tx.open_table(EXPIRY)?.insert(expiry_key(1000,b"k").as_slice(),0u8)?;
+                }
+                tx.commit()?;
+                assert_eq!(disk.verify()?,expected);
+                assert_eq!(disk.read(b"k")?.unwrap().value,entry.value);
+                drop(disk);
+                storage_stats(name,page)?;
+            }
+            Ok(())
+        })();
+        let _=std::fs::remove_dir_all(root);result
+    }
     #[test]
     fn v1_compaction_fingerprint_detects_equal_size_changes_and_preserves_content()->Result<()>{
         let root=std::env::temp_dir().join(format!("rustcache-v1-content-{}-{}",std::process::id(),rustcache_expiration::now_ms()));
