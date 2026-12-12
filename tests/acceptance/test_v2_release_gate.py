@@ -180,6 +180,36 @@ class GateTests(unittest.TestCase):
                 raw_path.write_text(json.dumps(dict(raw,operations=999)))
                 with self.assertRaises(ValueError):verify_soak_lineage(bound_path,raw_path,summary,sha,42,jobs)
                 with self.assertRaises(ValueError):bind_report(dict(raw,audit_run_id=42),summary,sha,42,'e'*64)
+    def test_collector_advisory_register_reconstructs_exact_scan(self):
+        from unittest.mock import patch
+        from collect_v2_evidence import verify_advisory_register
+        sha='a'*40
+        expected={'candidate_sha':sha,'image_id':'sha256:'+'b'*64,
+                  'scan_sha256':'c'*64,'findings_count':1,
+                  'findings':[{'advisory':'CVE-fixture','disposition':'PENDING_REVIEW'}],
+                  'security_approval':'PENDING','release_authorized':False}
+        steps=[{'name':'Build exact-candidate advisory review register','status':'completed','conclusion':'success'}]
+        jobs=[{'name':'image','status':'completed','conclusion':'failure','steps':steps}]
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);raw=root/'scan.json';raw.write_bytes(b'fixture scan')
+            artifact=root/'v2-advisory-register.json'
+            artifact.write_text(json.dumps(expected))
+            with patch('v2_release_gate.image_security',return_value={'fixture':True}),patch('runtime_candidate_security_register.register',return_value=expected) as rebuild:
+                result=verify_advisory_register(root,root,sha,jobs)
+                rebuild.assert_called_once_with(b'fixture scan',{'fixture':True},sha)
+                self.assertEqual(result['status'],'PASS')
+                self.assertEqual(result['security_approval'],'PENDING')
+                for changed in ({'findings':[]},{'findings_count':0},{'release_authorized':True},
+                                {'security_approval':'APPROVED'},{'candidate_sha':'d'*40},
+                                {'findings':[{'advisory':'CVE-fixture','disposition':'WAIVED'}]}):
+                    artifact.write_text(json.dumps(dict(expected,**changed)))
+                    with self.assertRaisesRegex(ValueError,'reconstructed advisory register'):
+                        verify_advisory_register(root,root,sha,jobs)
+                artifact.write_text(json.dumps(expected))
+                failed=[dict(jobs[0],steps=[dict(steps[0],conclusion='failure')])]
+                with self.assertRaises(ValueError):verify_advisory_register(root,root,sha,failed)
+                artifact.unlink()
+                with self.assertRaises(FileNotFoundError):verify_advisory_register(root,root,sha,jobs)
     def test_collector_runtime_inventory_reconstruction(self):
         from unittest.mock import patch
         import json,hashlib
