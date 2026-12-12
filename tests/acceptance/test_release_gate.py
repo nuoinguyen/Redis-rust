@@ -48,6 +48,40 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertFalse(all(r['pass'] for r in evaluate_policy(policy,rows,sha)))
         policy['targets'].pop()
         with self.assertRaises(ValueError):evaluate_policy(policy,rows,sha)
+    def test_policy_digest_binds_validated_snapshot(self):
+        from unittest.mock import patch
+        sha,x=self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            nvme=root/'nvme.json';nvme.write_text(json.dumps(x))
+            policy=root/'policy.json'
+            p={'schema':1,'candidate_sha':sha,'policy_id':'test-only',
+               'targets':[{k:r[k] for k in ('engine','distribution','read_ratio','pipeline')}|
+                          {'min_ops_per_sec':1,'max_p99_ms':4} for r in x['cases']]}
+            data=json.dumps(p).encode()
+            policy.write_bytes(data)
+            changed=copy.deepcopy(p);changed['targets'][0]['max_p99_ms']=2
+            original=pathlib.Path.read_bytes
+            reads=[]
+            def replace_after_read(path):
+                value=original(path)
+                if path==policy:
+                    reads.append(path)
+                    if len(reads)==1:policy.write_text(json.dumps(changed))
+                return value
+            with patch.object(pathlib.Path,'read_bytes',replace_after_read):
+                report=consolidate(sha,root,root/'soak.json',root,nvme,policy,0)
+            gate=report['gates']['performance_targets']
+            self.assertEqual(reads,[policy])
+            self.assertEqual(gate['status'],'PASS')
+            self.assertEqual(gate['policy_sha256'],hashlib.sha256(data).hexdigest())
+            self.assertTrue(all(r['pass'] for r in gate['evidence']))
+            self.assertFalse(report['release_authorized'])
+            next_report=consolidate(sha,root,root/'soak.json',root,nvme,policy,0)
+            next_gate=next_report['gates']['performance_targets']
+            self.assertEqual(next_gate['status'],'FAIL')
+            self.assertEqual(next_gate['policy_sha256'],sha256(policy))
+            self.assertFalse(next_report['release_authorized'])
     def test_full_scale_binds_both_snapshots(self):
         from unittest.mock import patch
         sha='a'*40
