@@ -2,10 +2,34 @@ import fcntl,json,os,pathlib,sys,tempfile,time,unittest
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from support import BIN,Client,start,init_v2
-from offline_backup import backup,restore,hash_file
+from offline_backup import backup,restore,hash_file,verify
 SHA='a'*40
 FMT=os.getenv('RUSTCACHE_TEST_FORMAT','v1')
 class BackupTests(unittest.TestCase):
+    def test_checker_evidence_is_unambiguous_and_page_rejected_early(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);db=root/'db';binary=root/'checker'
+            db.write_bytes(b'fixture');binary.write_bytes(b'checker')
+            prefix='storage_format_version='+('2' if FMT=='v2' else '1')
+            output=prefix+' maintenance_page_cache_configured_bytes=8388608 integrity=ok entries=1 ttl_entries=0 logical_bytes=12'
+            with patch('offline_backup.subprocess.run') as run:
+                run.return_value=SimpleNamespace(stdout=output)
+                self.assertEqual(verify(binary,db,8,FMT),{'entries':1,'ttl_entries':0,'logical_bytes':12})
+                for extra in (' integrity=ok',' entries=1',' ttl_entries=9',' logical_bytes=13',
+                              ' storage_format_version=1',' maintenance_page_cache_configured_bytes=8388608'):
+                    run.return_value=SimpleNamespace(stdout=output+extra)
+                    with self.subTest(extra=extra),self.assertRaisesRegex(ValueError,'duplicate checker field'):
+                        verify(binary,db,8,FMT)
+                run.return_value=SimpleNamespace(stdout=output.replace(' entries=1',''))
+                with self.assertRaisesRegex(ValueError,'missing checker evidence field'):
+                    verify(binary,db,8,FMT)
+            with patch('offline_backup.copy_file') as copy:
+                for page in (True,0,513):
+                    with self.assertRaises(ValueError):backup(binary,db,root/'archive',page,SHA,FMT)
+                    with self.assertRaises(ValueError):restore(binary,root/'archive',root/'target',SHA,page,FMT)
+                copy.assert_not_called()
+            self.assertFalse((root/'archive').exists());self.assertFalse((root/'target').exists())
     def test_manifest_and_checker_identity_fail_before_publication(self):
         # Exercise the real copy/hash/publication path with a controlled
         # checker, without pretending the fixture is a valid redb database.
@@ -31,6 +55,10 @@ class BackupTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'duplicate manifest field'):
                     restore(checker,archive,root/'duplicate',SHA,8,FMT)
                 verify.assert_not_called()
+            manifest.write_bytes(b' '*65537)
+            with self.assertRaisesRegex(ValueError,'invalid manifest length'):
+                restore(checker,archive,root/'oversized',SHA,8,FMT)
+            self.assertFalse((root/'oversized').exists())
             manifest.write_text(json.dumps(m))
             def changed_checker(*args):
                 checker.write_bytes(b'checker version two')
