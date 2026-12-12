@@ -182,8 +182,10 @@ def full_scale(root,sha,tolerance):
     p=root/'dataset-stress-results.json';w=load(root/'full-scale-acceptance.json',sha,'candidate_sha')
     equal(w['storage_format'],'v2','wrapper format')
     require(re.fullmatch('sha256:[0-9a-f]{64}',w['image_id']) is not None,'image ID')
-    equal(w['dataset_sha256'],sha256(p),'dataset hash')
-    raw=read_json(p)
+    # Validate the same bytes whose digest is bound by the wrapper.
+    data=p.read_bytes()
+    equal(w['dataset_sha256'],hashlib.sha256(data).hexdigest(),'dataset hash')
+    raw=json.loads(data)
     equal(raw['image_id'],w['image_id'],'dataset image ID')
     equal(raw['image_revision'],sha,'dataset image revision')
     result=validate_report(raw,sha,tolerance,'v2')
