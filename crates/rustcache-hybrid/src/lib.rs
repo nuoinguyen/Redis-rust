@@ -763,6 +763,15 @@ impl<B:Backend> Store<B> {
     }
     pub fn mset(&self, pairs:&[impl AsRef<[u8]>]) -> Result<()> {
         if pairs.is_empty() || pairs.len()%2!=0 {bail!("invalid key/value pairs");}
+        self.ensure_healthy()?;
+        // Direct Engine callers must obey the same per-argument limits as
+        // RESP commands. Validate even superseded duplicates, before
+        // acquiring mutation locks or copying any retained payload.
+        for pair in pairs.chunks_exact(2){
+            if pair[0].as_ref().len()>4096 || pair[1].as_ref().len()>4*1024*1024{
+                bail!("key or value too large");
+            }
+        }
         let _guards=self.lock_for_mutation(pairs.chunks_exact(2).map(|p|p[0].as_ref()))?;
         if pairs.len()==2{
             return self.commit_entry(pairs[0].as_ref(),Entry{
@@ -1438,11 +1447,12 @@ fn duplicate_mset_copy_contract<B:Backend>(store:&Store<B>)->Result<()>{
         value:Bytes::from_static(b"before"),expires_ms:Some(now+60000)
     },())))?;
     store.mset(&pairs)?;
-    // Superseded payloads are never even accessed for copying.
-    assert_eq!(pairs[1].reads.get(),0);
-    assert_eq!(pairs[3].reads.get(),0);
-    assert_eq!(pairs[5].reads.get(),1);
-    assert_eq!(pairs[7].reads.get(),1);
+    // Superseded payloads are accessed only for length validation, not
+    // for copying. Final payloads are validated and copied once.
+    assert_eq!(pairs[1].reads.get(),1);
+    assert_eq!(pairs[3].reads.get(),1);
+    assert_eq!(pairs[5].reads.get(),2);
+    assert_eq!(pairs[7].reads.get(),2);
     let rows=store.mget(&[b"dup".as_slice(),b"other".as_slice(),b"dup".as_slice()])?;
     assert_eq!(rows[0].as_ref().unwrap().as_ref(),b"final");
     assert_eq!(rows[1].as_ref().unwrap().len(),0);
@@ -1452,12 +1462,29 @@ fn duplicate_mset_copy_contract<B:Backend>(store:&Store<B>)->Result<()>{
     assert_eq!(integrity.entries,2);
     assert_eq!(integrity.ttl_entries,0);
     assert_eq!(integrity.logical_bytes,29);
-    // A final oversized value must still reject the whole MSET. Earlier
+    let too_big=vec![8u8;4*1024*1024+1];
+    let too_long=vec![b'k';4097];
+    let commits=store.metrics.commit_attempts.load(Ordering::Relaxed);
+    let writers=store.metrics.writer_acquires.load(Ordering::Relaxed);
+    for invalid in [
+        vec![b"dup".as_slice(),too_big.as_slice(),b"dup".as_slice(),b"valid".as_slice()],
+        vec![b"dup".as_slice(),too_big.as_slice()],
+        vec![too_long.as_slice(),b"x".as_slice(),b"other".as_slice(),b"new".as_slice()],
+    ]{
+        assert!(store.mset(&invalid).unwrap_err().to_string().contains("key or value too large"));
+        assert_eq!(store.db.verify()?,integrity);
+        assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits);
+        assert_eq!(store.metrics.writer_acquires.load(Ordering::Relaxed),writers);
+        assert_eq!(store.mget(&[b"dup".as_slice(),b"other".as_slice()])?,vec![Some(Bytes::from_static(b"final")),Some(Bytes::new())]);
+    }
+    // A final value above the quota must still reject the whole MSET. Earlier
     // duplicates do not change the quota decision or the committed payload.
     let rejected=[b"other".as_slice(),b"new".as_slice(),b"dup".as_slice(),b"tiny".as_slice(),b"dup".as_slice(),large.as_slice()];
     assert!(store.mset(&rejected).is_err());
     assert_eq!(store.db.verify()?,integrity);
     assert_eq!(store.mget(&[b"dup".as_slice(),b"other".as_slice()])?,vec![Some(Bytes::from_static(b"final")),Some(Bytes::new())]);
+    store.mset(&[b"dup".as_slice(),b"recovered".as_slice()])?;
+    assert_eq!(store.db.read(b"dup")?.unwrap().value.as_ref(),b"recovered");
     Ok(())
 }
 #[cfg(test)]
