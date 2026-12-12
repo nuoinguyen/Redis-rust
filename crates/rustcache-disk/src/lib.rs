@@ -55,6 +55,7 @@ fn open(path:&str,page_cache:usize)->Result<Database>{
     // or the original entries-only V1 schema may be initialized.
     let (entries,expiry,meta)={
         let tx=db.begin_read()?;
+        anyhow::ensure!(tx.list_multimap_tables()?.next().is_none(),"unrecognized V1 multimap table");
         let mut flags=(false,false,false);
         for table in tx.list_tables()?{
             match table.name(){
@@ -276,6 +277,7 @@ fn verify_content(db:&Database,seeds:Option<&[std::collections::hash_map::Random
     let mut hashes=seeds.map(|s|[s[0].build_hasher(),s[1].build_hasher()]);
     if let Some(hashes)=&mut hashes{for hash in hashes{1u8.hash(hash);}}
     let tx=db.begin_read()?;
+    anyhow::ensure!(tx.list_multimap_tables()?.next().is_none(),"unrecognized V1 multimap table");
     for table in tx.list_tables()?{
         anyhow::ensure!(matches!(table.name(),"entries_v1"|"expiry_v1"|"meta_v1"),"unrecognized V1 database table");
     }
@@ -731,6 +733,42 @@ mod tests {
                 let tx=db.begin_read()?;
                 if mode==0{assert_eq!(tx.open_table(EXTRA)?.get("marker")?.unwrap().value(),9);}
                 else{assert_eq!(tx.open_table(META)?.get("unexpected_metadata")?.unwrap().value(),9);}
+            }
+            Ok(())
+        })();
+        let _=std::fs::remove_dir_all(root);result
+    }
+    #[test]
+    fn v1_rejects_foreign_multimaps_without_initializing_or_repairing()->Result<()>{
+        const EXTRA:redb::MultimapTableDefinition<&str,u64>=redb::MultimapTableDefinition::new("foreign_multimap");
+        let root=std::env::temp_dir().join(format!("rustcache-v1-multimap-{}-{}",std::process::id(),rustcache_expiration::now_ms()));
+        std::fs::create_dir(&root)?;
+        let result=(||->Result<()>{
+            let page=8*1024*1024;
+            for initialized in [false,true]{
+                let path=root.join(format!("{initialized}.redb"));let name=path.to_str().unwrap();
+                if initialized{
+                    let disk=Disk::open(name,page)?;
+                    let tx=disk.db.begin_write()?;
+                    tx.open_multimap_table(EXTRA)?.insert("marker",9u64)?;
+                    tx.commit()?;
+                    assert!(disk.verify().unwrap_err().to_string().contains("unrecognized V1 multimap table"));
+                }else{
+                    let db=Database::create(&path)?;
+                    let tx=db.begin_write()?;
+                    tx.open_multimap_table(EXTRA)?.insert("marker",9u64)?;
+                    tx.commit()?;
+                }
+                assert!(Disk::open(name,page).err().unwrap().to_string().contains("unrecognized V1 multimap table"));
+                assert!(storage_stats(name,page).unwrap_err().to_string().contains("unrecognized V1 multimap table"));
+                assert!(maintenance(name,true,page).unwrap_err().to_string().contains("unrecognized V1 multimap table"));
+                let db=Database::open(&path)?;
+                let tx=db.begin_read()?;
+                assert_eq!(tx.list_tables()?.count(),if initialized{3}else{0});
+                assert_eq!(tx.list_multimap_tables()?.count(),1);
+                let t=tx.open_multimap_table(EXTRA)?;
+                use redb::ReadableMultimapTable;
+                assert_eq!(t.get("marker")?.next().unwrap()?.value(),9);
             }
             Ok(())
         })();
