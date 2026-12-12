@@ -536,6 +536,10 @@ impl Backend for Disk {
         Ok((count,changes))
     }
     fn expiry_candidates(&self,now:u64,limit:usize)->Result<Vec<ExpiryCandidate>> {
+        // Enforce the same bound as the write adapter before reading or
+        // allocating candidate keys, including direct backend callers.
+        anyhow::ensure!(limit<=4096,"expiry batch too large");
+        if limit==0{return Ok(Vec::new());}
         let tx=self.db.begin_read()?;let table=tx.open_table(EXPIRY)?;let mut keys=Vec::new();
         for row in table.iter()?.take(limit) {
             let (key,_)=row?;let raw=key.value();
@@ -1062,6 +1066,20 @@ mod tests {
             ]);
             let tx=db.begin()?;assert_eq!(tx.stage(8*1024*1024,&changes)?,Stage::Applied);tx.commit()?;
             let before=db.verify()?;
+            assert!(db.expiry_candidates(100,4097).is_err());
+            assert!(db.expiry_candidates(100,usize::MAX).is_err());
+            assert!(db.expiry_candidates(100,0)?.is_empty());
+            assert_eq!(db.expiry_candidates(100,4096)?.len(),2);
+            assert_eq!(db.verify()?,before);
+            // Oversized prune must poison its writer even when a caller
+            // staged another change before submitting the invalid batch.
+            let oversized=vec![(100,b"a".to_vec());4097];
+            let tx=db.begin()?;
+            assert_eq!(tx.stage_entry(8*1024*1024,b"pending",&make(5,0)?)?,Stage::Applied);
+            assert!(tx.prune_expired(8*1024*1024,&oversized,100).is_err());
+            assert!(tx.commit().is_err());
+            assert!(db.read(b"pending")?.is_none());
+            assert_eq!(db.verify()?,before);
             let tx=db.db.begin_write()?;
             {let mut i=tx.open_table(EXPIRY)?;i.insert(expiry_key(100,b"renewed").as_slice(),0u8)?;}
             tx.commit()?;
