@@ -2,10 +2,44 @@ import fcntl,json,os,pathlib,sys,tempfile,time,unittest
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from support import BIN,Client,start,init_v2
-from offline_backup import backup,restore,hash_file,verify
+from offline_backup import backup,restore,hash_file,verify,snapshot_blocks
 SHA='a'*40
 FMT=os.getenv('RUSTCACHE_TEST_FORMAT','v1')
 class BackupTests(unittest.TestCase):
+    def test_snapshot_reads_only_original_length_and_detects_size_changes(self):
+        import io
+        class Recording(io.BytesIO):
+            def __init__(self,data):
+                super().__init__(data);self.requests=[]
+            def read(self,size=-1):
+                self.requests.append(size)
+                return super().read(size)
+        growing=Recording(b'original'+b'x'*100)
+        with self.assertRaisesRegex(ValueError,'file grew during snapshot'):
+            list(snapshot_blocks(growing,8))
+        self.assertEqual(growing.requests,[8,1])
+        self.assertEqual(growing.tell(),9)
+        with self.assertRaisesRegex(ValueError,'file truncated during snapshot'):
+            list(snapshot_blocks(Recording(b'short'),8))
+        self.assertEqual(list(snapshot_blocks(Recording(b'original'),8)),[b'original'])
+        self.assertEqual(list(snapshot_blocks(Recording(b''),0)),[])
+        # Exercise real backup with a source that changes after its initial
+        # stat. No partial archive or manifest may be published.
+        import offline_backup
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);source=root/'source';checker=root/'checker';archive=root/'backup'
+            source.write_bytes(b'original');checker.write_bytes(b'checker')
+            real=offline_backup.snapshot_blocks
+            def changed(src,size):
+                if os.fstat(src.fileno()).st_ino==source.stat().st_ino:
+                    with source.open('ab') as out:out.write(b'changed')
+                yield from real(src,size)
+            with patch('offline_backup.snapshot_blocks',side_effect=changed),patch('offline_backup.verify') as verify_mock:
+                with self.assertRaisesRegex(ValueError,'file grew during snapshot'):
+                    backup(checker,source,archive,8,SHA,FMT)
+                verify_mock.assert_not_called()
+            self.assertFalse(archive.exists())
+            self.assertEqual(source.read_bytes(),b'originalchanged')
     def test_checker_evidence_is_unambiguous_and_page_rejected_early(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp:
