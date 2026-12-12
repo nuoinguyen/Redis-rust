@@ -46,11 +46,21 @@ def source_file(path,lock=False):
             try:fcntl.flock(src.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError as e:raise ValueError('source is locked; stop all database writers') from e
         yield src
+def snapshot_blocks(src,size):
+    # Read at most the original logical length. A non-cooperating writer
+    # must not turn hashing/copying into an unbounded read of appended data.
+    remaining=size
+    while remaining:
+        block=src.read(min(CHUNK,remaining))
+        require(0<len(block)<=remaining,'file truncated during snapshot')
+        remaining-=len(block)
+        yield block
+    require(not src.read(1),'file grew during snapshot')
 def hash_file(path):
     h=hashlib.sha256()
     with source_file(path) as src:
         before=identity(os.fstat(src.fileno()))
-        while block:=src.read(CHUNK):h.update(block)
+        for block in snapshot_blocks(src,before[2]):h.update(block)
         require(identity(os.fstat(src.fileno()))==before,'file changed during hashing')
         require(identity(os.stat(path,follow_symlinks=False))==before,'file path changed during hashing')
     return h.hexdigest()
@@ -62,7 +72,7 @@ def copy_file(source,dest,lock=False):
         # Use a sparse destination for all-zero chunks; retain logical bytes.
         fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
         with os.fdopen(fd,'wb') as out:
-            while block:=src.read(CHUNK):
+            for block in snapshot_blocks(src,before[2]):
                 h.update(block);count+=len(block)
                 if block.count(0)==len(block):out.seek(len(block),os.SEEK_CUR)
                 else:out.write(block)
