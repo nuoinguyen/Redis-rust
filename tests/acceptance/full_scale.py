@@ -4,7 +4,7 @@ Requires a dedicated Linux Docker host, cgroup v2, and >=100 GiB + 256 MiB
 free on the Docker volume filesystem. Never targets an existing cache.
 Host inventory is observational; this is not an NVMe latency acceptance.
 """
-import argparse, hashlib, json, math, os, pathlib, re, subprocess, tempfile, uuid
+import argparse, hashlib, json, math, os, pathlib, re, subprocess, sys, tempfile, uuid
 from evidence import MIB, accounting, equal, latency, require
 
 DATASET=20480
@@ -70,6 +70,10 @@ def command(args,*,cwd=None,timeout=60):
 def optional(args):
     try:return command(args)
     except (OSError,subprocess.SubprocessError):return None
+def dataset_python():
+    # The dataset workload uses assert for payload and resource checks.
+    # Never inherit PYTHONOPTIMIZE or PYTHONPATH into its interpreter.
+    return [sys.executable,'-E','-B']
 def run(args):
     sha=args.sha
     storage_format=args.storage_format
@@ -134,7 +138,7 @@ def run(args):
             with (output/'dataset.log').open('w') as log:
                 # Old V1 candidate runners need not support newer flags.
                 flags=['--storage-format','v2','--require-image-revision'] if storage_format=='v2' else []
-                subprocess.run(['python3','tests/dataset_stress.py','--image',image['Id'],*flags,
+                subprocess.run([*dataset_python(),'tests/dataset_stress.py','--image',image['Id'],*flags,
                     '--dataset-mib',str(DATASET),'--memory-mib',str(MEMORY),'--clients',str(CLIENTS),
                     '--payload-pattern','shake256','--page-cache-mib',str(PAGE),'--hot-cache-mib',str(HOT),
                     '--max-peak-overshoot-mib',str(args.peak_tolerance_mib),'--output',str(raw)],
