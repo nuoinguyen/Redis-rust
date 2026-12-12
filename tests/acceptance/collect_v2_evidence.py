@@ -8,8 +8,20 @@ DEVELOPMENT=('v2-runtime-evidence','v2-hardened-runtime-evidence',
              'v2-dataset-stress-evidence','v2-ambiguous-ack-evidence','v2-mixed-stress-evidence')
 STEPS=('V2 offline backup and restore','V2 isolated filesystem ENOSPC recovery',
        'Validate exact-SHA V2 scaled evidence')
+def strict_json(raw):
+    # Never normalize conflicting duplicate keys into apparently valid
+    # evidence. Reject non-standard numeric constants before comparison.
+    def unique(pairs):
+        result={}
+        for key,value in pairs:
+            require(key not in result,'duplicate evidence field: '+key)
+            result[key]=value
+        return result
+    def invalid_constant(value):
+        raise ValueError('invalid evidence constant: '+value)
+    return json.loads(raw,object_pairs_hook=unique,parse_constant=invalid_constant)
 def api(repo,suffix):
-    return json.loads(command(['gh','api',f'repos/{repo}/actions/{suffix}']))
+    return strict_json(command(['gh','api',f'repos/{repo}/actions/{suffix}']))
 def run_identity(run,repo,sha,path):
     equal(run['head_sha'],sha,'run SHA')
     equal(run['head_repository']['full_name'],repo,'source repository')
@@ -49,7 +61,7 @@ def verify_runtime_inventory(image,dest,sha,jobs):
     # Inventory still needs a successful named step in that completed job.
     completed_job_steps(jobs,'image',('Qualify retained archive for isolated soak',
                         'Distroless experiment image inventory'),('success','failure'))
-    observed=json.loads((dest/'runtime-experiment.json').read_bytes())
+    observed=strict_json((dest/'runtime-experiment.json').read_bytes())
     actual_sbom=(dest/'runtime-sbom.cdx.json').read_bytes()
     expected,expected_sbom=generate(image,sha)
     equal(json.dumps(observed,sort_keys=True,allow_nan=False),
@@ -72,7 +84,7 @@ def verify_advisory_register(image,dest,sha,jobs):
     # altered dispositions, missing rows or implied human approval.
     completed_job_steps(jobs,'image',('Build exact-candidate advisory review register',),('success','failure'))
     raw=(dest/'v2-advisory-register.json').read_bytes()
-    observed=json.loads(raw)
+    observed=strict_json(raw)
     summary=image_security(image,sha)
     expected=register((image/'scan.json').read_bytes(),summary,sha)
     equal(json.dumps(observed,sort_keys=True,allow_nan=False),
@@ -114,8 +126,8 @@ def audit_job_observation(jobs,name,step,content_status):
 def verify_soak_lineage(bound_path,raw_path,summary,sha,run,jobs):
     successful_job(jobs,'audited-soak',('Run isolated soak on retained scanned image',))
     raw=raw_path.read_bytes()
-    bound=json.loads(bound_path.read_bytes())
-    expected=bind_report(json.loads(raw),summary,sha,run,hashlib.sha256(raw).hexdigest())
+    bound=strict_json(bound_path.read_bytes())
+    expected=bind_report(strict_json(raw),summary,sha,run,hashlib.sha256(raw).hexdigest())
     # Canonical JSON comparison also distinguishes bool from int and rejects
     # non-finite values. No bound field may silently replace a raw field.
     equal(json.dumps(bound,sort_keys=True,allow_nan=False),
@@ -201,7 +213,7 @@ def run(repo,sha,security_run,output):
     if soak_path.is_file():
         try:
             raw_path=soak/'v2-soak-results.raw.json'
-            summary=json.loads((image/'summary.json').read_bytes())
+            summary=strict_json((image/'summary.json').read_bytes())
             verify_soak_lineage(soak_path,raw_path,summary,sha,security_run,security_attempt_jobs)
             lineage={'status':'PASS','raw_sha256':hashlib.sha256(raw_path.read_bytes()).hexdigest()}
         except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError) as e:
@@ -218,7 +230,7 @@ def run(repo,sha,security_run,output):
     download(repo,security_run,'v2-runtime-signature',dest,issues)
     try:
         successful_job(security_attempt_jobs,'runtime-signature',('Verify exact Distroless upstream signature',))
-        sig=json.loads((dest/'runtime-signature.json').read_bytes())
+        sig=strict_json((dest/'runtime-signature.json').read_bytes())
         raw=(dest/'verified-signatures.json').read_bytes()
         recipe=(image/'Dockerfile.effective').read_text()
         reference=pinned_nondebug_inputs(recipe)['runtime']
@@ -228,7 +240,7 @@ def run(repo,sha,security_run,output):
         equal(sig['identity'],IDENTITY,'signature identity')
         equal(sig['issuer'],ISSUER,'signature issuer')
         equal(sig['signature_output_sha256'],hashlib.sha256(raw).hexdigest(),'signature artifact digest')
-        equal(sig['verified_signatures'],validate_claims(json.loads(raw),reference),'signature count')
+        equal(sig['verified_signatures'],validate_claims(strict_json(raw),reference),'signature count')
         signature={'status':'PASS','reference':reference,'scope':'upstream runtime only; trusted CI verification'}
     except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError) as e:
         signature={'status':'FAIL','error':str(e)}
@@ -252,8 +264,8 @@ def run(repo,sha,security_run,output):
     # Independently bind both reports to actual checked-out runtime inputs.
     inputs={'status':'NOT_RUN'};security_jobs={'status':'NOT_RUN'}
     try:
-        dep=json.loads((dependency/'summary.json').read_bytes())
-        img=json.loads((image/'summary.json').read_bytes())
+        dep=strict_json((dependency/'summary.json').read_bytes())
+        img=strict_json((image/'summary.json').read_bytes())
         equal(dep['lock_sha256'],lock_hash,'candidate RustSec lockfile')
         equal(img['lock_sha256'],lock_hash,'candidate image lockfile')
         equal(img['dockerfile_sha256'],recipe_hash,'candidate image recipe')
