@@ -43,6 +43,11 @@ impl<B:Backend+'static> Group<B> {
     }
     pub async fn submit(&self,args:Vec<Bytes>)->Reply {
         if !Self::eligible(&args){return Reply::Error("ERR invalid grouped SET".into());}
+        // Do not reserve queue space or copy payload once a fatal storage
+        // state is observed. A concurrent transition is rechecked at dispatch.
+        if let Some(reason)=self.store.storage_failure_reason(){
+            return Reply::Error(format!("ERR group SET not admitted: {reason}; restart and verify database"));
+        }
         // Reserve before enqueue and retain through commit, even if a client
         // cancels its response future. Charge one byte for empty key/value.
         let charge=(args[1].len()+args[2].len()).max(1) as u32;
@@ -94,6 +99,15 @@ async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Reques
     loop {
         let first=match pending.take(){Some(r)=>r,None=>match rx.recv().await{Some(r)=>r,None=>break}};
         let group=collect(first,&mut rx,&mut pending,collection).await;
+        // An admitted request is not yet a transaction. If the store has
+        // failed while collecting, this batch is known not to have executed.
+        // Drop remaining queued work by closing the receiver on return.
+        if let Some(reason)=store.storage_failure_reason(){
+            for r in group{
+                let _=r.reply.send(Reply::Error(format!("ERR group SET not executed: {reason}; restart and verify database")));
+            }
+            return Err(reason);
+        }
         let mut writes=Vec::with_capacity(group.len());
         let mut replies=Vec::with_capacity(group.len());
         let mut permits=Vec::with_capacity(group.len());
@@ -113,6 +127,9 @@ async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Reques
                 for (reply,accepted) in replies.into_iter().zip(results) {
                     let _=reply.send(if accepted {Reply::Simple("OK".into())} else {Reply::Error("ERR logical disk quota exceeded".into())});
                 }
+                // Preserve known durable outcomes for this completed batch,
+                // but do not dispatch later work after a concurrent fatal latch.
+                if let Some(reason)=store.storage_failure_reason(){return Err(reason);}
             }
             Ok(Err(e))=>{
                 let msg=format!("ERR group commit failed: {e}");
@@ -174,6 +191,51 @@ mod tests{
             assert_eq!(budget.available_permits(),ADMITTED_BYTES);
             assert!(matches!(group.submit(args()).await,Reply::Error(s) if s.contains("queue full or closed")));
             assert_eq!(budget.available_permits(),ADMITTED_BYTES);
+            Ok(())
+        }.await;
+        let _=std::fs::remove_file(path);result
+    }
+    #[tokio::test]
+    async fn fatal_storage_rejects_new_and_queued_group_writes()->Result<(),Box<dyn std::error::Error>>{
+        use std::time::{SystemTime,UNIX_EPOCH};
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path=std::env::temp_dir().join(format!("rustcache-group-fatal-{}-{stamp}.redb",std::process::id()));
+        let result:Result<(),Box<dyn std::error::Error>>=async{
+            let open=||Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,8*1024*1024,0,false);
+            let store=Arc::new(open()?);
+            store.mset(&[b"anchor".as_slice(),b"old".as_slice()])?;
+            let budget=Arc::new(Semaphore::new(ADMITTED_BYTES));
+            let (tx,rx)=mpsc::channel(QUEUE);
+            let group=Group{tx,budget:budget.clone(),store:store.clone()};
+            let mut replies=Vec::new();
+            for key in [b"anchor".as_slice(),b"new-key".as_slice()]{
+                let (reply,response)=oneshot::channel();
+                let value=Bytes::from_static(b"new");
+                let permit=budget.clone().try_acquire_many_owned((key.len()+value.len()) as u32)?;
+                group.tx.try_send(Request{key:key.to_vec(),value,reply,enqueued:Instant::now(),permit}).ok().unwrap();
+                replies.push(response);
+            }
+            let fault=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                let _:Result<(),_>=store.apply(b"fault",|_,_|panic!("injected shard panic before dispatch"));
+            }));
+            assert!(fault.is_err());
+            assert_eq!(store.storage_failure_reason(),Some("storage_shard_failed"));
+            let before=budget.available_permits();
+            let args=vec![Bytes::from_static(b"SET"),Bytes::from_static(b"late"),Bytes::from_static(b"new")];
+            assert!(matches!(group.submit(args).await,Reply::Error(s) if s.contains("not admitted")));
+            assert_eq!(budget.available_permits(),before);
+            let outcome=tokio::time::timeout(Duration::from_secs(2),run(store.clone(),rx,Collection::Adaptive)).await?;
+            assert_eq!(outcome,Err("storage_shard_failed"));
+            for response in replies{
+                assert!(matches!(response.await?,Reply::Error(s) if s.contains("not executed")));
+            }
+            assert_eq!(budget.available_permits(),ADMITTED_BYTES);
+            drop(group);drop(store);
+            let reopened=open()?;
+            assert_eq!(reopened.inspect(b"anchor",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
+            assert!(reopened.inspect(b"new-key",|e,_|Ok(e.is_none()))?);
+            assert!(reopened.inspect(b"late",|e,_|Ok(e.is_none()))?);
+            reopened.mset(&[b"anchor".as_slice(),b"recovered".as_slice()])?;
             Ok(())
         }.await;
         let _=std::fs::remove_file(path);result
