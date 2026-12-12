@@ -121,10 +121,12 @@ def backup(binary,source,directory,page,sha,storage_format='v1'):
     validate_page(page)
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
     binary=binary.resolve(strict=True);source=source.absolute();directory=directory.absolute()
-    # Exclusive new directory. Manifest written last, incomplete backups
-    # cannot be accepted. Never delete a pre-existing directory.
+    # Exclusive new directory. The manifest is published atomically last.
+    # Never delete a pre-existing directory or a potentially visible backup.
     checker_digest=hash_file(binary)
     directory.mkdir(mode=0o700)
+    manifest_path=directory/'manifest.json'
+    staged_manifest=directory/'.manifest.tmp'
     try:
         dest=directory/'database.redb'
         copied=copy_file(source,dest,True)
@@ -137,10 +139,22 @@ def backup(binary,source,directory,page,sha,storage_format='v1'):
                   'binary_sha256':checker_digest,'integrity':summary,'page_cache_mib':page,
                   'created_unix_seconds':int(time.time())}
         validate_manifest(manifest,sha,storage_format)
-        write_manifest(directory/'manifest.json',manifest)
+        write_manifest(staged_manifest,manifest)
+        # Make the verified data and staged manifest directory entries
+        # durable before exposing the completion marker. Never expose
+        # partially serialized JSON or replace an existing marker.
+        sync_dir(directory)
+        os.link(staged_manifest,manifest_path,follow_symlinks=False)
+        staged_manifest.unlink()
         sync_dir(directory);sync_dir(directory.parent)
         return manifest
-    except BaseException:
+    except BaseException as exc:
+        # A visible marker may already have been consumed by a restore.
+        # Preserve the archive on ambiguous publication/durability errors
+        # (including interruption immediately after linking). Inspect and
+        # verify it before use; never retry by overwriting the directory.
+        if os.path.lexists(manifest_path):
+            raise RuntimeError('backup manifest present; publication or directory durability uncertain; verify archive before use') from exc
         shutil.rmtree(directory);raise
 def restore(binary,directory,dest,sha,page,storage_format='v1'):
     require(storage_format in ('v1','v2'),'invalid storage format')
