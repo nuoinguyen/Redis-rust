@@ -9,6 +9,47 @@ class GateTests(unittest.TestCase):
             self.assertEqual(r['gates']['runtime']['status'],'NOT_RUN')
             (root/'v2-runtime-results.json').write_text(json.dumps({'sha':'b'*40,'complete':True}))
             self.assertEqual(consolidate(sha,root)['gates']['runtime']['status'],'FAIL')
+    def test_consolidate_hashes_validated_snapshot_and_reuses_identity(self):
+        from unittest.mock import patch
+        sha='a'*40
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            runtime=root/'v2-runtime-results.json'
+            soak=root/'soak.json'
+            image=root/'image';image.mkdir()
+            summary=image/'summary.json'
+            image_id='sha256:'+'b'*64
+            initial={'sha':sha,'complete':True,'image_id':image_id,
+                     'audited_archive_sha256':'c'*64,'audited_scan_sha256':'d'*64}
+            img={'status':'PASS','image_id':image_id,'image_archive_sha256':'c'*64,
+                 'scan_sha256':'d'*64}
+            for path,obj in ((runtime,initial),(soak,initial),(summary,img)):
+                path.write_text(json.dumps(obj))
+            for name in ('scan.json','Dockerfile.effective','hardened-runtime-results.json'):
+                (image/name).write_text('{}')
+            hashes={str(p):sha256(p) for p in (runtime,soak,summary)}
+            def validate_runtime(x):
+                self.assertEqual(x,initial)
+                runtime.write_text('{}')
+                return x
+            def validate_image(path,candidate):
+                self.assertNotEqual(path,image)
+                value=read_json(path/'summary.json')
+                self.assertEqual(value,img)
+                summary.write_text('{}')
+                soak.write_text('{}')
+                return value
+            with patch('v2_release_gate.runtime',side_effect=validate_runtime),patch('v2_release_gate.mixed',side_effect=lambda x,n:x),patch('v2_release_gate.image_security',side_effect=validate_image):
+                r=consolidate(sha,root,soak=soak,image=image)
+            gates=r['gates']
+            self.assertEqual(gates['runtime']['sha256'],{str(runtime):hashes[str(runtime)]})
+            self.assertEqual(gates['audited_soak_identity'],{'status':'PASS','sha256':{
+                str(soak):hashes[str(soak)],str(summary):hashes[str(summary)]}})
+            self.assertNotEqual(sha256(runtime),hashes[str(runtime)])
+            self.assertNotEqual(sha256(soak),hashes[str(soak)])
+            self.assertNotEqual(sha256(summary),hashes[str(summary)])
+            self.assertFalse(r['release_authorized'])
+
     def test_row_and_layout(self):
         c=counts(2,64,64,'uniform',.50)
         def lat(n):return {'count':n,'p50_ms':1,'p95_ms':2,'p99_ms':3,'max_ms':4}
