@@ -112,6 +112,48 @@ class BackupTests(unittest.TestCase):
             self.assertEqual((root/'published').read_bytes(),source.read_bytes())
             with self.assertRaisesRegex(ValueError,'destination already exists'):
                 restore(checker,archive,root/'published',SHA,8,FMT)
+    def test_backup_manifest_publication_and_sync_failure_contract(self):
+        import offline_backup
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp);source=root/'source';checker=root/'checker'
+            source.write_bytes(b'fixture data');checker.write_bytes(b'checker')
+            summary={'entries':1,'ttl_entries':0,'logical_bytes':12}
+            real_sync=offline_backup.sync_dir
+            for failure in (1,2,3,None):
+                archive=root/f'backup-{failure}';manifest=archive/'manifest.json'
+                calls=[]
+                def checkpoint(path):
+                    calls.append(path)
+                    if len(calls)==1:
+                        self.assertFalse(manifest.exists())
+                        self.assertTrue((archive/'.manifest.tmp').is_file())
+                    else:
+                        self.assertTrue(json.loads(manifest.read_text())['complete'])
+                        self.assertFalse((archive/'.manifest.tmp').exists())
+                    if len(calls)==failure:raise OSError('injected directory fsync failure')
+                    real_sync(path)
+                with patch('offline_backup.verify',return_value=summary),patch('offline_backup.sync_dir',side_effect=checkpoint):
+                    if failure==1:
+                        with self.assertRaisesRegex(OSError,'injected directory fsync failure'):
+                            backup(checker,source,archive,8,SHA,FMT)
+                    elif failure is not None:
+                        with self.assertRaisesRegex(RuntimeError,'directory durability uncertain'):
+                            backup(checker,source,archive,8,SHA,FMT)
+                    else:
+                        self.assertTrue(backup(checker,source,archive,8,SHA,FMT)['complete'])
+                if failure==1:
+                    self.assertFalse(archive.exists())
+                    continue
+                self.assertTrue(manifest.is_file())
+                self.assertEqual((archive/'database.redb').read_bytes(),source.read_bytes())
+                with self.assertRaises(FileExistsError):
+                    backup(checker,source,archive,8,SHA,FMT)
+                target=root/f'restored-{failure}'
+                with patch('offline_backup.verify',return_value=summary):
+                    result=restore(checker,archive,target,SHA,8,FMT)
+                self.assertTrue(result['complete'])
+                self.assertEqual(target.read_bytes(),source.read_bytes())
+            self.assertEqual(source.read_bytes(),b'fixture data')
     def test_real_binary_backup_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp);source=root/'source.redb';target=root/'restored.redb';archive=root/'backup'
