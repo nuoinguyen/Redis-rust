@@ -104,14 +104,18 @@ def evaluate_policy(policy,rows,sha):
 
 def full_scale_evidence(root,sha,tolerance):
     path=root/'dataset-stress-results.json'
-    wrapper=read_json(root/'full-scale-acceptance.json')
+    # Parse, validate and report digests from the same byte snapshots.
+    wrapper_bytes=(root/'full-scale-acceptance.json').read_bytes()
+    wrapper=json.loads(wrapper_bytes)
     equal(wrapper['candidate_sha'],sha,'full-scale wrapper SHA');equal(wrapper['complete'],True,'full-scale completeness')
     require('error' not in wrapper and 'cleanup_errors' not in wrapper,'full-scale runner failure')
     require(re.fullmatch('sha256:[0-9a-f]{64}',wrapper['image_id']) is not None,'image ID')
-    equal(wrapper['dataset_sha256'],sha256(path),'dataset artifact hash')
-    result=validate_report(read_json(path),sha,tolerance)
+    dataset_bytes=path.read_bytes()
+    dataset_hash=hashlib.sha256(dataset_bytes).hexdigest()
+    equal(wrapper['dataset_sha256'],dataset_hash,'dataset artifact hash')
+    result=validate_report(json.loads(dataset_bytes),sha,tolerance)
     equal(wrapper['dataset_evidence'],result,'wrapper dataset result')
-    return {'dataset':result,'report_sha256':sha256(path),'wrapper_sha256':sha256(root/'full-scale-acceptance.json')}
+    return {'dataset':result,'report_sha256':dataset_hash,'wrapper_sha256':hashlib.sha256(wrapper_bytes).hexdigest()}
 
 def consolidate(sha,development,soak,full_scale,nvme,policy,tolerance):
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
