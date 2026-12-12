@@ -111,6 +111,11 @@ pub async fn connection_with_shutdown<B:Backend+'static>(socket:TcpStream,store:
 fn stopping(stop:&Option<watch::Receiver<bool>>)->bool{
     stop.as_ref().is_some_and(|s|*s.borrow()||s.has_changed().is_err())
 }
+// An incomplete frame must not become executable after its absolute
+// deadline just because the socket and timer are both ready in one poll.
+fn frame_expired(start:Option<Instant>,limit:Duration,now:Instant)->bool{
+    start.is_some_and(|start|now>=start+limit)
+}
 async fn wait_for_stop(stop:&mut Option<watch::Receiver<bool>>){
     match stop{
         Some(s)=>{let _=s.wait_for(|v|*v).await;}
@@ -136,9 +141,21 @@ async fn connection_with_auth_timeout<B:Backend+'static>(mut socket: TcpStream, 
     loop {
         if stopping(&stop){return Ok(());}
         if auth_deadline.is_some_and(|d|Instant::now()>=d){store.note_auth_timeout();return Ok(());}
+        // timeout_at bounds waiting for input; enforce the deadline again
+        // before decoding bytes returned by a ready socket at the boundary.
+        if frame_expired(frame_started,frame_timeout,Instant::now()){
+            bail!("incomplete frame deadline exceeded");
+        }
         let before_decode=buffer.len();
         let (args,consumed) = match decoder.decode_shared(&mut buffer) {
-            Ok(Some(a)) => {frame_started=None;(a,before_decode-buffer.len())},
+            Ok(Some(a)) => {
+                // Parsing a large frame also consumes time. Do not dispatch
+                // it if its tracked receive deadline expired during decode.
+                if frame_expired(frame_started,frame_timeout,Instant::now()){
+                    bail!("incomplete frame deadline exceeded");
+                }
+                frame_started=None;(a,before_decode-buffer.len())
+            },
             Ok(None) => {
                 if buffer.len() >= MAX_FRAME { bail!("frame limit exceeded"); }
                 let limit = (MAX_FRAME-buffer.len()).min(input.len());
@@ -420,6 +437,48 @@ mod tests {
             assert_eq!(budget.slots.available_permits(),1);
             let mut byte=[0;1];assert_eq!(timeout(Duration::from_secs(2),client.read(&mut byte)).await??,0);
             assert!(store.inspect(b"k",|e,_|Ok(e.is_none()))?);
+            Ok(())
+        }.await;
+        let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn frame_deadline_rejects_at_boundary_even_with_ready_bytes(){
+        let start=Instant::now();
+        let limit=Duration::from_millis(100);
+        assert!(!frame_expired(None,limit,start+Duration::from_secs(1)));
+        assert!(!frame_expired(Some(start),limit,start+Duration::from_millis(99)));
+        assert!(frame_expired(Some(start),limit,start+limit));
+        assert!(frame_expired(Some(start),limit,start+Duration::from_millis(101)));
+        // Complete frames buffered behind a prior reply have no inherited
+        // deadline; the next incomplete frame starts its own interval.
+        assert!(!frame_expired(None,limit,start+limit));
+    }
+    #[tokio::test]
+    async fn incomplete_write_deadline_releases_lease_and_preserves_database()->Result<()>{
+        use tokio::net::TcpListener;
+        use std::time::{SystemTime,UNIX_EPOCH};
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path=std::env::temp_dir().join(format!("rustcache-frame-deadline-{}-{stamp}.redb",std::process::id()));
+        let result=async{
+            let open=||Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,1024*1024,0,false);
+            let store=Arc::new(open()?);
+            store.mset(&[b"k".as_slice(),b"old".as_slice()])?;
+            let budget=Arc::new(RequestBudget::new(store.clone(),1));
+            let listener=TcpListener::bind("127.0.0.1:0").await?;
+            let mut client=TcpStream::connect(listener.local_addr()?).await?;
+            let (socket,_)=listener.accept().await?;
+            let task=tokio::spawn(connection(socket,store.clone(),Arc::new(Semaphore::new(1)),None,Duration::from_millis(100),Duration::from_secs(2),None,budget.clone(),5));
+            client.write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3\r\nne").await?;
+            // The write remains incomplete until the absolute deadline.
+            assert!(timeout(Duration::from_secs(3),task).await??.is_err());
+            assert_eq!(budget.slots.available_permits(),1);
+            let mut byte=[0;1];
+            assert_eq!(timeout(Duration::from_secs(2),client.read(&mut byte)).await??,0);
+            assert_eq!(store.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
+            drop(budget);drop(store);
+            let reopened=open()?;
+            assert_eq!(reopened.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
+            reopened.mset(&[b"k".as_slice(),b"recovered".as_slice()])?;
             Ok(())
         }.await;
         let _=std::fs::remove_file(path);result
