@@ -1,0 +1,1 @@
+"""RustCache compatibility tests."""

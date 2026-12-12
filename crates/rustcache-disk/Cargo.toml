@@ -1,0 +1,18 @@
+[package]
+name = "rustcache-disk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+redb.workspace = true
+rustcache-storage.workspace = true
+rustcache-expiration.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[features]
+experimental-v2 = []
+page-cache-metrics = ["redb/cache_metrics"]

@@ -1,0 +1,40 @@
+# Development acceptance profile. Hard process + page-cache limit is enforced
+# by Docker on Linux, not by RustCache's weighted cache.
+services:
+  rustcache:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpus: 4
+    pids_limit: 128
+    ports:
+      - "127.0.0.1:6380:6380"
+    environment:
+      RUSTCACHE_PASSWORD: "${RUSTCACHE_PASSWORD:?set RUSTCACHE_PASSWORD}"
+      RUSTCACHE_METRICS_ADDR: "127.0.0.1:8081"
+      RUSTCACHE_MODE: hybrid
+      RUSTCACHE_HOT_CACHE_MB: "128"
+      RUSTCACHE_PAGE_CACHE_MB: "64"
+      RUSTCACHE_MAX_CONNECTIONS: "32"
+      RUSTCACHE_MAX_WORK: "8"
+      RUSTCACHE_CONNECTION_BUDGET_MB: "1024"
+      RUSTCACHE_LOGICAL_QUOTA_MB: "20480"
+      RUSTCACHE_DISK_EVICTION: noeviction
+    volumes:
+      - rustcache-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Readiness is local to the container; no new host port or restart policy.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rustcache", "--healthcheck", "ready", "127.0.0.1:8081"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    stop_grace_period: 30s
+volumes:
+  rustcache-data:

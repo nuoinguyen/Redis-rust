@@ -1,0 +1,273 @@
+name: Rust MVP CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m compileall -q tests benches
+      - run: python3 -B tests/compatibility/test_resp_decoder.py
+      - run: python3 tests/acceptance/test_evidence.py
+      - run: python3 tests/acceptance/test_storage_evidence.py
+      - run: python3 tests/acceptance/test_release_gate.py
+      - run: python3 tests/acceptance/test_v2_release_gate.py
+      - run: python3 tests/acceptance/test_dependency_audit.py
+      - run: python3 tests/acceptance/test_image_audit.py
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo metadata --no-deps --format-version 1
+      - run: cargo metadata --locked --format-version 1
+      - run: cargo test --locked --workspace
+      - name: Opt-in page cache telemetry V1 and V2
+        run: cargo test --locked -p rustcache-hybrid --features experimental-v2,page-cache-metrics page_cache_telemetry
+      - name: Experimental storage layout allocation probe
+        run: cargo test --locked -p rustcache-disk --test allocation_layout_probe -- --nocapture
+      - name: Experimental chunk lifecycle and quota probe
+        run: cargo test --locked -p rustcache-disk --features experimental-v2 experimental_v2::tests -- --nocapture
+      - name: Experimental V2 hybrid cache memory and admission contract
+        run: cargo test --locked -p rustcache-hybrid --features experimental-v2 v2_integration_tests -- --nocapture
+      - name: V2 fixed-scope native telemetry unit tests
+        run: cargo test --locked -p rustcache-server --features experimental-v2 runtime_probe::tests
+      - name: Controlled transaction crash boundary evidence
+        run: cargo test --locked -p rustcache-disk --test crash_boundary -- --nocapture
+      - name: Controlled V2 transaction crash boundary evidence
+        timeout-minutes: 5
+        run: cargo test --locked -p rustcache-disk --features experimental-v2 --test crash_boundary_v2 -- --nocapture
+      - run: cargo build --locked
+      - name: Offline backup and restore regression
+        timeout-minutes: 5
+        run: python3 tests/acceptance/test_offline_backup.py
+      - run: python3 tests/smoke.py
+      - name: V1 graceful shutdown and recovery evidence
+        timeout-minutes: 5
+        run: python3 tests/recovery/graceful_shutdown.py --binary target/debug/rustcache --storage-format v1 --output v1-graceful-shutdown-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v1-graceful-shutdown-evidence
+          path: v1-graceful-shutdown-results.json
+          if-no-files-found: ignore
+      - name: Server ambiguous acknowledgement and MSET recovery
+        timeout-minutes: 5
+        run: python3 tests/ambiguous_ack.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ambiguous-ack-evidence
+          path: ambiguous-ack-results.json
+          if-no-files-found: ignore
+      - name: Storage reuse and offline compaction experiment
+        timeout-minutes: 5
+        run: python3 tests/storage_churn.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: storage-churn-evidence
+          path: storage-churn-results.json
+          if-no-files-found: ignore
+      - name: Install Redis reference server
+        run: |
+          if ! command -v redis-server >/dev/null; then
+            # Ubuntu's signed archive supplies Redis. Third-party runner
+            # repositories are irrelevant and can fail independently.
+            test -f /etc/apt/sources.list.d/ubuntu.sources
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y redis-server
+          fi
+          redis-server --version
+      - run: python3 tests/differential.py
+      - run: cargo build --locked --release -p rustcache-server
+      - name: Build separate opt-in V2 server
+        run: cargo build --locked --release -p rustcache-server --features experimental-v2 --target-dir target/v2
+      - name: V2 server protocol, migration and scaled comparison
+        timeout-minutes: 10
+        run: python3 tests/acceptance/v2_runtime.py --binary target/v2/release/rustcache --default-binary target/release/rustcache --output v2-runtime-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-runtime-evidence
+          path: |
+            v2-runtime-results.json
+            v2-runtime-logs/
+          if-no-files-found: ignore
+      - name: V2 offline backup and restore
+        timeout-minutes: 5
+        env:
+          RUSTCACHE_BIN: target/v2/release/rustcache
+          RUSTCACHE_TEST_FORMAT: v2
+        run: python3 tests/acceptance/test_offline_backup.py
+      - name: V2 graceful shutdown and recovery evidence
+        timeout-minutes: 5
+        run: python3 tests/recovery/graceful_shutdown.py --binary target/v2/release/rustcache --storage-format v2 --output v2-graceful-shutdown-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-graceful-shutdown-evidence
+          path: v2-graceful-shutdown-results.json
+          if-no-files-found: ignore
+      - name: V2 ambiguous acknowledgement recovery
+        timeout-minutes: 5
+        env:
+          RUSTCACHE_BIN: target/v2/release/rustcache
+          RUSTCACHE_TEST_FORMAT: v2
+        run: python3 tests/ambiguous_ack.py
+      - name: V2 isolated filesystem ENOSPC recovery
+        timeout-minutes: 5
+        env:
+          RUSTCACHE_BIN: target/v2/release/rustcache
+          RUSTCACHE_TEST_FORMAT: v2
+        run: bash tests/recovery/run_enospc.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-ambiguous-ack-evidence
+          path: v2-ambiguous-ack-results.json
+          if-no-files-found: ignore
+      - name: Native comparison runner scaled regression (not NVMe)
+        timeout-minutes: 5
+        run: python3 tests/acceptance/test_nvme_matrix.py
+      - run: docker build -f deploy/Dockerfile -t rustcache:ci .
+      - name: Docker runtime and restart acceptance
+        run: python3 tests/container_runtime.py --image rustcache:ci
+      - name: Hardened Compose secret and runtime regression
+        timeout-minutes: 5
+        run: python3 tests/acceptance/hardened_runtime.py --image rustcache:ci
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hardened-runtime-evidence
+          path: hardened-runtime-results.json
+          if-no-files-found: ignore
+      - name: Isolated filesystem ENOSPC recovery
+        run: bash tests/recovery/run_enospc.sh
+      - name: Dataset larger than cgroup memory
+        timeout-minutes: 10
+        run: python3 tests/dataset_stress.py --image rustcache:ci --dataset-mib 320 --memory-mib 256 --max-peak-overshoot-mib 4 --payload-pattern shake256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dataset-stress-evidence
+          path: dataset-stress-results.json
+          if-no-files-found: ignore
+      - name: Build isolated V2 Docker image
+        run: docker build -f deploy/Dockerfile.v2 -t rustcache:v2-ci .
+      - name: V2 hardened Compose secret and runtime regression
+        timeout-minutes: 5
+        run: python3 tests/acceptance/hardened_runtime.py --image rustcache:v2-ci --storage-format v2 --output v2-hardened-runtime-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-hardened-runtime-evidence
+          path: v2-hardened-runtime-results.json
+          if-no-files-found: ignore
+      - name: V2 dataset larger than cgroup memory (scaled)
+        timeout-minutes: 10
+        run: python3 tests/dataset_stress.py --image rustcache:v2-ci --storage-format v2 --dataset-mib 320 --memory-mib 256 --max-peak-overshoot-mib 4 --payload-pattern shake256 --output v2-dataset-stress-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-dataset-stress-evidence
+          path: v2-dataset-stress-results.json
+          if-no-files-found: ignore
+      - name: Mixed workload and drained SIGKILL recovery
+        timeout-minutes: 5
+        run: python3 tests/mixed_stress.py --image rustcache:ci --seconds 15
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mixed-stress-evidence
+          path: mixed-stress-results.json
+          if-no-files-found: ignore
+      - name: V2 mixed workload and drained SIGKILL recovery
+        timeout-minutes: 5
+        run: python3 tests/mixed_stress.py --image rustcache:v2-ci --storage-format v2 --seconds 15 --output v2-mixed-stress-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-mixed-stress-evidence
+          path: v2-mixed-stress-results.json
+          if-no-files-found: ignore
+      - name: Changed-value hot cold and pipeline workload matrix
+        timeout-minutes: 5
+        env:
+          RUSTCACHE_BIN: target/release/rustcache
+        run: python3 tests/workload_matrix.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: workload-matrix-evidence
+          path: workload-matrix-results.json
+          if-no-files-found: ignore
+      - name: TTL mutation and page cache sensitivity matrix
+        timeout-minutes: 5
+        env:
+          RUSTCACHE_BIN: target/release/rustcache
+        run: python3 tests/ttl_page_matrix.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ttl-page-matrix-evidence
+          path: ttl-page-matrix-results.json
+          if-no-files-found: ignore
+      - name: Offline page cache evidence tests
+        run: |
+          python3 -B tests/performance/test_ttl_page_matrix.py
+          python3 -B tests/acceptance/test_page_cache_evidence.py
+      - name: Build instrumented V2 page cache benchmark server
+        run: cargo build --locked --release -p rustcache-server --features experimental-v2,page-cache-metrics --target-dir target/page-metrics
+      - name: Instrumented V2 page cache and changed-write sensitivity
+        timeout-minutes: 8
+        env:
+          RUSTCACHE_BIN: target/page-metrics/release/rustcache
+        run: python3 tests/ttl_page_matrix.py --storage-format v2 --require-page-metrics --require-process-io --changed-writes --output v2-page-cache-results.json
+      - name: Validate exact-SHA instrumented page cache evidence
+        run: python3 tests/acceptance/page_cache_evidence.py --sha "$GITHUB_SHA" --binary target/page-metrics/release/rustcache --input v2-page-cache-results.json --output v2-page-cache-acceptance.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-page-cache-evidence
+          path: |
+            v2-page-cache-results.json
+            v2-page-cache-acceptance.json
+          if-no-files-found: ignore
+      - name: Comparative durable workload baseline
+        env:
+          RUSTCACHE_BIN: target/release/rustcache
+        run: python3 tests/compare_ci.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: comparative-baseline
+          path: benchmark-results.json
+          if-no-files-found: ignore
+      - name: Validate exact-SHA V2 scaled evidence
+        run: python3 tests/acceptance/v2_release_gate.py --sha "$GITHUB_SHA" --development . --scaled-only --output v2-development-acceptance.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-development-acceptance
+          path: v2-development-acceptance.json
+          if-no-files-found: ignore
+      - name: Validate exact-SHA development evidence
+        run: python3 tests/acceptance/evidence.py --sha "$GITHUB_SHA"
+      - name: Validate and derive exact-SHA storage evidence
+        run: python3 tests/acceptance/storage_evidence.py --sha "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: storage-acceptance-evidence
+          path: storage-acceptance.json
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: development-acceptance-evidence
+          path: acceptance-evidence.json
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustcache-linux
+          path: |
+            target/release/rustcache
+            Cargo.lock

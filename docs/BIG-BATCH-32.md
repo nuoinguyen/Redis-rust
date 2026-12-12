@@ -1,0 +1,9 @@
+# BB32 — benchmark repair and storage evidence
+
+Candidate 7c5a1b2 remains unchanged. Candidate CI 48528003046 and same-SHA soak 48528003023 both PASS (1,266,129 operations / 1800.011822475 s, 59 samples, peak 268435456 bytes, 77/77 recovered, zero OOM/commit/admission/timeout errors). BB30 tooling CI 48532839675 passed. BB31 CI 48533806816 failed at native comparison startup; original server log absent, cause not proven. Repair cbc18cd preserves Redis executable basename and diagnostic log, checks live config; new CI required.
+
+Observed candidate scaled dataset logical 335549330 bytes, allocated 671711232, apparent 1343762432; restart allocated 672759808. Ratios 2.00182558x and 4.00466433x. Churn compaction allocated before/after 19472384/19472384 (1000 KiB), 40443904/40443904 (1024 KiB). Eight boundary cases confirm near-1MiB discontinuity depends on key length. No claim of physical flash writes or causal allocator proof.
+
+New storage_evidence.py verifies exact SHA, complete seven-artifact manifest, all raw hashes and original content checks; derives storage ratios independently, validates churn phase order/counts/logical bytes, boundary delta arithmetic, and restart allocation. Mandatory CI step and separate artifact. Missing/stale/partial/mismatched evidence fails. Does not approve release or require an arbitrary reduction in allocation. Format v1 and candidate stay unchanged. Actual 20 GiB/NVMe remain NOT_RUN pending dedicated environment and agreed thresholds.
+
+From trusted CI artifacts in one directory: python3 tests/acceptance/storage_evidence.py --root /path/to/artifacts --sha FULL_CANDIDATE_SHA --output storage-acceptance.json . Hashes verify content consistency, not independent provenance.

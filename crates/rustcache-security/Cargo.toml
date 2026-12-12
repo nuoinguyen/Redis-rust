@@ -1,0 +1,9 @@
+[package]
+name = "rustcache-security"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+subtle.workspace = true
+rustcache-protocol.workspace = true

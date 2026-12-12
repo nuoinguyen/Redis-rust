@@ -1,0 +1,13 @@
+# BB34 — offline backup/restore and operational readiness
+
+Candidate 7c5a1b2 unchanged, full CI and same-SHA soak passed. BB33 regression passed, full tooling CI still in progress at initial observation. Offline backup tool uses bounded 1 MiB reads, private exclusive destination, advisory nonblocking flock, source identity checks, file fsync, copy hash and candidate --check on a copy only. Manifest last; restore validates full SHA, checker hash, copy checksum and integrity, then atomically links a new destination without replacing any existing file. No automatic activation. Tests use real server, binary 1 MiB, TTL and expired key, lock conflict, tamper, stale SHA, overwrite rejection, post-restore read/write and unchanged source. Linux only, trusted paths, operator must stop ALL writers throughout backup; flock and metadata checks do not make live copy safe. Hashes are consistency checks, not signatures. Backup may include expired physical rows; absolute expiration unchanged. Checker may update copy metadata, so verified copy hash may differ from source. Restore file mode 0600; arrange owner/group for runtime UID explicitly. Keep backups protected and separate from live storage; encryption, retention, offsite copy and disaster recovery policy are operator responsibilities.
+
+```sh
+# Stop all services using /data/cache.redb first.
+python3 tests/acceptance/offline_backup.py --binary /path/to/rustcache --sha FULL_CANDIDATE_SHA backup --confirm-stopped --source /data/cache.redb --directory /backup/new-snapshot
+python3 tests/acceptance/offline_backup.py --binary /path/to/rustcache --sha FULL_CANDIDATE_SHA restore --directory /backup/new-snapshot --destination /data/restored.redb
+```
+
+Check new file ownership and run isolated validation before switching application path. Never replace the live DB automatically. Do not infer RPO/RTO from small CI fixture. A failed fsync after publication may leave a new target; inspect rather than blindly retry.
+
+Deployment review: existing Docker compose binds loopback, caps memory/swap and drops capabilities, but environment password can be visible to privileged inspect and RESP is plaintext. Prefer a protected mounted password file, trusted local/private transport or external TLS proxy. Explicit application memory budget and disk reserve should be selected to match deployment; logical quota includes overhead, not physical volume cap. No production config changes or dependency audit PASS claimed. Dependency advisory review requires current advisory DB and trusted scanner, not merely locked Cargo metadata. Full-scale/NVMe/storage optimization/manual approval remain open.
