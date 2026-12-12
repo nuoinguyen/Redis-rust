@@ -67,6 +67,11 @@ impl<B:Backend+'static> Group<B> {
         let value=Bytes::copy_from_slice(&args[2]);
         let key=args[1].to_vec();
         drop(args);
+        // Copying a large value can overlap a fatal transition. Do not
+        // publish the reserved request after observing it.
+        if let Some(reason)=self.store.storage_failure_reason(){
+            return Reply::Error(format!("ERR group SET not admitted: {reason}; restart and verify database"));
+        }
         slot.send(Request{key,value,reply:tx,enqueued:Instant::now(),permit});
         // Once enqueued a write may commit even if the client disconnects.
         rx.await.unwrap_or_else(|_|Reply::Error("ERR group commit outcome unavailable; verify before retry".into()))
@@ -94,6 +99,21 @@ async fn collect(first:Request,rx:&mut mpsc::Receiver<Request>,pending:&mut Opti
     }
     group
 }
+// Only use this for requests that have never entered group_set. Release
+// owned payloads and their byte reservations before notifying clients.
+fn reject_unexecuted(request:Request,reason:&str){
+    let Request{key,value,reply,permit,..}=request;
+    drop(key);drop(value);drop(permit);
+    let _=reply.send(Reply::Error(format!("ERR group SET not executed: {reason}; restart and verify database")));
+}
+fn close_unexecuted(rx:&mut mpsc::Receiver<Request>,pending:&mut Option<Request>,reason:&str){
+    // Close before draining to prevent new reservations. Do not wait for a
+    // producer that holds an outstanding reservation: a late send will
+    // receive the conservative unavailable-outcome fallback on receiver drop.
+    rx.close();
+    if let Some(request)=pending.take(){reject_unexecuted(request,reason);}
+    while let Ok(request)=rx.try_recv(){reject_unexecuted(request,reason);}
+}
 async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Request>,collection:Collection)->Result<(),&'static str> {
     let mut pending:Option<Request>=None;
     loop {
@@ -101,11 +121,12 @@ async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Reques
         let group=collect(first,&mut rx,&mut pending,collection).await;
         // An admitted request is not yet a transaction. If the store has
         // failed while collecting, this batch is known not to have executed.
-        // Drop remaining queued work by closing the receiver on return.
+        // Classify collected, pending and queued work separately from any
+        // previously dispatched transaction.
         if let Some(reason)=store.storage_failure_reason(){
-            for r in group{
-                let _=r.reply.send(Reply::Error(format!("ERR group SET not executed: {reason}; restart and verify database")));
-            }
+            rx.close();
+            for r in group{reject_unexecuted(r,reason);}
+            close_unexecuted(&mut rx,&mut pending,reason);
             return Err(reason);
         }
         let mut writes=Vec::with_capacity(group.len());
@@ -129,21 +150,31 @@ async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Reques
                 }
                 // Preserve known durable outcomes for this completed batch,
                 // but do not dispatch later work after a concurrent fatal latch.
-                if let Some(reason)=store.storage_failure_reason(){return Err(reason);}
+                if let Some(reason)=store.storage_failure_reason(){
+                    close_unexecuted(&mut rx,&mut pending,reason);
+                    return Err(reason);
+                }
             }
             Ok(Err(e))=>{
                 let msg=format!("ERR group commit failed: {e}");
                 for r in replies {let _=r.send(Reply::Error(msg.clone()));}
                 // No later queued write should run after an ambiguous commit.
                 // Ordinary staging errors do not latch uncertainty.
-                if let Some(reason)=store.storage_failure_reason(){return Err(reason);}
+                if let Some(reason)=store.storage_failure_reason(){
+                    close_unexecuted(&mut rx,&mut pending,reason);
+                    return Err(reason);
+                }
             }
             _=>{
                 // A panic/cancel or incompatible result count is a worker
                 // failure, not a normal write rejection. Notify this batch
-                // and stop; dropping the receiver closes queued responses.
+                // and stop. Only the dispatched batch has unknown outcomes;
+                // the remaining pending and queued requests never executed.
+                let reason="group commit worker failed or returned invalid result count";
+                rx.close();
                 for r in replies {let _=r.send(Reply::Error("ERR group commit outcome unavailable; verify before retry".into()));}
-                return Err("group commit worker failed or returned invalid result count");
+                close_unexecuted(&mut rx,&mut pending,reason);
+                return Err(reason);
             }
         }
     }
@@ -208,9 +239,13 @@ mod tests{
             let (tx,rx)=mpsc::channel(QUEUE);
             let group=Group{tx,budget:budget.clone(),store:store.clone()};
             let mut replies=Vec::new();
-            for key in [b"anchor".as_slice(),b"new-key".as_slice()]{
+            let mut keys=vec![b"anchor".to_vec(),b"new-key".to_vec()];
+            keys.extend((0..8).map(|n|format!("queued-{n}").into_bytes()));
+            // Ten large writes exceed MAX_BYTES, exercising collected,
+            // pending and still queued requests in the fatal path.
+            for key in &keys{
                 let (reply,response)=oneshot::channel();
-                let value=Bytes::from_static(b"new");
+                let value=Bytes::from(vec![42;MAX_VALUE]);
                 let permit=budget.clone().try_acquire_many_owned((key.len()+value.len()) as u32)?;
                 group.tx.try_send(Request{key:key.to_vec(),value,reply,enqueued:Instant::now(),permit}).ok().unwrap();
                 replies.push(response);
@@ -233,12 +268,36 @@ mod tests{
             drop(group);drop(store);
             let reopened=open()?;
             assert_eq!(reopened.inspect(b"anchor",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"old");
-            assert!(reopened.inspect(b"new-key",|e,_|Ok(e.is_none()))?);
+            for key in keys.iter().skip(1){
+                assert!(reopened.inspect(key,|e,_|Ok(e.is_none()))?);
+            }
             assert!(reopened.inspect(b"late",|e,_|Ok(e.is_none()))?);
             reopened.mset(&[b"anchor".as_slice(),b"recovered".as_slice()])?;
             Ok(())
         }.await;
         let _=std::fs::remove_file(path);result
+    }
+    #[tokio::test]
+    async fn closing_unexecuted_queue_does_not_wait_for_reserved_sender(){
+        let budget=Arc::new(Semaphore::new(ADMITTED_BYTES));
+        let (tx,mut rx)=mpsc::channel(QUEUE);
+        let slot=tx.try_reserve().unwrap();
+        let (reply,response)=oneshot::channel();
+        let permit=budget.clone().try_acquire_many_owned(1).unwrap();
+        let mut pending=Some(Request{key:vec![],value:Bytes::from_static(b"x"),reply,enqueued:Instant::now(),permit});
+        close_unexecuted(&mut rx,&mut pending,"test failure");
+        assert!(pending.is_none());
+        assert!(tx.is_closed());
+        assert_eq!(budget.available_permits(),ADMITTED_BYTES);
+        assert!(matches!(response.await.unwrap(),Reply::Error(s) if s.contains("not executed")));
+        // An outstanding reserved sender may publish after the drain.
+        // Receiver drop closes the response; submit then reports unknown.
+        let (reply,response)=oneshot::channel();
+        let permit=budget.clone().try_acquire_many_owned(1).unwrap();
+        slot.send(Request{key:vec![],value:Bytes::from_static(b"x"),reply,enqueued:Instant::now(),permit});
+        drop(rx);
+        assert!(response.await.is_err());
+        assert_eq!(budget.available_permits(),ADMITTED_BYTES);
     }
     #[tokio::test]
     async fn fixed_window_uses_original_enqueue_deadline(){
