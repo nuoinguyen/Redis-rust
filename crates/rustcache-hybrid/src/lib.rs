@@ -515,9 +515,12 @@ impl<B:Backend> Store<B> {
         self.ensure_healthy()?;
         if let Some(entry)=self.cache.as_ref().and_then(|cache|cache.get(key)){
             self.metrics.hits.fetch_add(1,Ordering::Relaxed);
-            if entry.live(now_ms()){self.record_access(key);}
             let now=now_ms();
-            return f(entry.live(now).then_some(entry.as_ref()),now);
+            let live=entry.live(now);
+            if live{self.record_access(key);}
+            let result=f(live.then_some(entry.as_ref()),now)?;
+            self.ensure_healthy()?;
+            return Ok(result);
         }
         self.metrics.misses.fetch_add(1,Ordering::Relaxed);
         // The cold entry is owned by this inspection, even in hybrid mode.
@@ -528,7 +531,11 @@ impl<B:Backend> Store<B> {
             self.promote_borrowed(key,e);
         }
         let now=now_ms();
-        f(entry.as_ref().filter(|e|e.live(now)),now)
+        let result=f(entry.as_ref().filter(|e|e.live(now)),now)?;
+        // Another shard may have latched a fatal error while this read ran.
+        // Recheck before returning success; this is not an atomic wire ACK.
+        self.ensure_healthy()?;
+        Ok(result)
     }
     /// Caller holds the key shard (and all shards when required by eviction).
     /// Raw metadata includes expired rows so mutation cleanup can distinguish
@@ -550,7 +557,9 @@ impl<B:Backend> Store<B> {
         let now=now_ms();
         let live=meta.filter(|e|e.live(now));
         if live.is_some(){self.record_access(key);}
-        f(live,now)
+        let result=f(live,now)?;
+        self.ensure_healthy()?;
+        Ok(result)
     }
     pub fn apply_meta<T>(&self,key:&[u8],f:impl FnOnce(Option<EntryMeta>,u64)->Result<Change<T>>)->Result<T>{
         let _guards=self.lock_for_mutation([key])?;
@@ -684,6 +693,7 @@ impl<B:Backend> Store<B> {
                 }
             }
         }
+        self.ensure_healthy()?;
         Ok(result)
     }
     // Caller retains all affected shards and has checked the failure latch.
@@ -694,10 +704,12 @@ impl<B:Backend> Store<B> {
         self.metrics.mget_disk_keys.fetch_add(n,Ordering::Relaxed);
         let entries=self.db.read_live_many(keys,now,MAX_RESPONSE)?;
         anyhow::ensure!(entries.len()==keys.len(),"invalid backend response length");
-        Ok(keys.iter().zip(entries).map(|(key,entry)|entry.map(|e|{
+        let result=keys.iter().zip(entries).map(|(key,entry)|entry.map(|e|{
             self.record_access(key);
             e.value
-        })).collect())
+        })).collect();
+        self.ensure_healthy()?;
+        Ok(result)
     }
     // Only unconditional SET without options is eligible. A shared transaction
     // observes requests in queue order. Quota rejection is decided before
@@ -769,7 +781,8 @@ impl<B:Backend> Store<B> {
         let _guards=self.lock_keys(keys.iter().map(|k|k.as_ref()))?;
         self.ensure_healthy()?;
         let (count,changes)=self.db.count_keys(keys,delete,now_ms())?;
-        if delete {self.commit_changes(changes)?;} Ok(count)
+        if delete {self.commit_changes(changes)?;}else{self.ensure_healthy()?;}
+        Ok(count)
     }
     // Read a bounded number of candidates from the ordered disk TTL index, then
     // recheck under key locks so concurrent SET/PERSIST cannot be deleted.
@@ -780,7 +793,7 @@ impl<B:Backend> Store<B> {
         let keys=self.db.expiry_candidates(now,limit)?;
         // Lock affected shards in sorted order and batch deletes in one transaction.
         let _guards=self.lock_keys(keys.iter().map(|(_,key)|key.as_slice()))?;
-        if keys.is_empty() {return Ok(0);}
+        if keys.is_empty() {self.ensure_healthy()?;return Ok(0);}
         let now=now_ms();
         // Lock order is shard(s) -> writer gate -> redb. The gate covers the
         // commit outcome so a new writer cannot pass admission before failure is latched.
@@ -1216,6 +1229,43 @@ fn shard_failure_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->Result
     Ok(())
 }
 #[cfg(test)]
+fn concurrent_read_failure_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->Result<Store<B>>,metadata:bool,fault:u8)->Result<()>{
+    let anchor=b"read-anchor";
+    let other=(0u64..).map(|n|n.to_be_bytes()).find(|k|store.shard(k)!=store.shard(anchor)).unwrap();
+    store.mset(&[anchor.as_slice(),b"stable".as_slice(),other.as_slice(),b"old".as_slice()])?;
+    let before=store.db.verify()?;
+    let trigger=||->Result<()>{
+        store.commit_fault.store(fault,Ordering::Release);
+        let result=std::thread::scope(|scope|{
+            scope.spawn(||store.mset(&[other.as_slice(),b"new".as_slice()])).join().unwrap()
+        });
+        assert!(result.unwrap_err().to_string().contains("injected"));
+        assert_eq!(store.storage_failure_reason(),Some("storage_commit_uncertain"));
+        Ok(())
+    };
+    // Both read paths begin healthy. The unrelated write fails before or
+    // after durable commit while the read callback still owns its shard.
+    let read=if metadata{
+        store.inspect_meta(anchor,|entry,_|{
+            assert!(entry.is_some());trigger()?;Ok(())
+        })
+    }else{
+        store.inspect(anchor,|entry,_|{
+            assert_eq!(entry.unwrap().value.as_ref(),b"stable");trigger()?;Ok(())
+        })
+    };
+    assert!(read.unwrap_err().to_string().contains("storage_commit_uncertain"));
+    assert!(store.mget(&[anchor.as_slice()]).is_err());
+    assert!(store.count_keys(&[anchor.as_slice()],false).is_err());
+    drop(store);
+    let reopened=reopen()?;
+    assert_eq!(reopened.db.verify()?,before);
+    assert_eq!(reopened.inspect(anchor,|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"stable");
+    let expected=if fault==2{b"new"}else{b"old"};
+    assert_eq!(reopened.inspect(&other,|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),expected);
+    Ok(())
+}
+#[cfg(test)]
 fn expired_payload_mutation_contract<B:Backend>(store:Store<B>,reopen:impl FnOnce()->Result<Store<B>>)->Result<()>{
     let payload=Bytes::from(vec![42;4*1024*1024]);
     let expired=Entry{value:payload.clone(),expires_ms:Some(1)};
@@ -1530,6 +1580,19 @@ mod v2_integration_tests{
         let(_root,path)=create("shard-panic")?;
         let open=||Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
         shard_failure_contract(open()?,open)
+    }
+    #[test]
+    fn v2_concurrent_read_failure_requires_reopen()->Result<()>{
+        for hot in [0,1024*1024]{
+            for metadata in [false,true]{
+                for fault in 1..=2{
+                    let(_root,path)=create(&format!("read-failure-{hot}-{metadata}-{fault}"))?;
+                    let open=||Store::open_v2(path.to_str().unwrap(),8*1024*1024,hot,16*1024*1024,0,false);
+                    concurrent_read_failure_contract(open()?,open,metadata,fault)?;
+                }
+            }
+        }
+        Ok(())
     }
     #[test]
     fn v2_expired_mutation_snapshot_skips_payload()->Result<()>{
@@ -2049,6 +2112,20 @@ mod integrity_tests {
         let open=||Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,false);
         let result=(||->Result<()>{shard_failure_contract(open()?,open)})();
         let _=std::fs::remove_file(path);result
+    }
+    #[test]
+    fn v1_concurrent_read_failure_requires_reopen()->Result<()>{
+        for hot in [0,1024*1024]{
+            for metadata in [false,true]{
+                for fault in 1..=2{
+                    let path=std::env::temp_dir().join(format!("rustcache-read-failure-{}-{}-{hot}-{metadata}-{fault}.redb",std::process::id(),now_ms()));
+                    let open=||Store::open(path.to_str().unwrap(),8*1024*1024,hot,16*1024*1024,0,false);
+                    let result=(||->Result<()>{concurrent_read_failure_contract(open()?,open,metadata,fault)})();
+                    let _=std::fs::remove_file(path);result?;
+                }
+            }
+        }
+        Ok(())
     }
     #[test]
     fn v1_expired_mutation_snapshot_skips_payload()->Result<()>{
