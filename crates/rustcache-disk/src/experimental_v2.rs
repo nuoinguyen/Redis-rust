@@ -569,6 +569,7 @@ pub struct ExperimentalDisk{db:Database,chunk:usize}
  // Startup and offline verification must agree on the format contract.
 fn validate_schema(tx:&redb::ReadTransaction)->Result<usize>{
     use redb::TableHandle;
+    ensure!(tx.list_multimap_tables()?.next().is_none(),"unrecognized V2 multimap table");
     for table in tx.list_tables()?{
         ensure!(matches!(table.name(),"experimental_head"|"experimental_data"|"experimental_ttl"|"experimental_meta"),"unrecognized V2 database table");
     }
@@ -1807,7 +1808,8 @@ fn v2_startup_and_verify_share_schema_contract()->Result<()>{
     const EXTRA:TableDefinition<&str,u64>=TableDefinition::new("unexpected_table");
     let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-schema-contract-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
     fs::create_dir(&root.0)?;
-    for mode in 0..7{
+    const EXTRA_MULTI:redb::MultimapTableDefinition<&str,u64>=redb::MultimapTableDefinition::new("foreign_multimap");
+    for mode in 0..8{
         let path=root.0.join(format!("{mode}.redb"));
         let disk=ExperimentalDisk::create(&path,8*1024*1024,60*1024)?;
         assert_eq!(disk.verify()?.entries,0);
@@ -1819,7 +1821,8 @@ fn v2_startup_and_verify_share_schema_contract()->Result<()>{
             3=>{tx.open_table(META)?.insert(INLINE_LIMIT,0u64)?;}
             4=>{tx.open_table(META)?.remove(USED)?;}
             5=>{tx.delete_table(TTL)?;}
-            _=>{tx.open_table(META)?.insert(CHUNK_SIZE,120*1024u64)?;}
+            6=>{tx.open_table(META)?.insert(CHUNK_SIZE,120*1024u64)?;}
+            _=>{tx.open_multimap_table(EXTRA_MULTI)?.insert("marker",9u64)?;}
         }
         tx.commit()?;
         assert!(disk.verify().is_err(),"mode={mode}");
@@ -1832,6 +1835,17 @@ fn v2_startup_and_verify_share_schema_contract()->Result<()>{
             assert_eq!(reopened.chunk_size(),120*1024);
         }else{
             assert!(ExperimentalDisk::open(&path,8*1024*1024).is_err(),"mode={mode}");
+        }
+        if mode==7{
+            assert!(inspect_storage(&path,8*1024*1024).err().unwrap().to_string().contains("unrecognized V2 multimap table"));
+            assert!(compact_offline(&path,8*1024*1024).err().unwrap().to_string().contains("unrecognized V2 multimap table"));
+            let db=Database::open(&path)?;
+            let tx=db.begin_read()?;
+            assert_eq!(tx.list_tables()?.count(),4);
+            assert_eq!(tx.list_multimap_tables()?.count(),1);
+            let t=tx.open_multimap_table(EXTRA_MULTI)?;
+            use redb::ReadableMultimapTable;
+            assert_eq!(t.get("marker")?.next().unwrap()?.value(),9);
         }
     }
     Ok(())
