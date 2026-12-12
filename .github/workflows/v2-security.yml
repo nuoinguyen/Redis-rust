@@ -3,8 +3,9 @@ on:
   workflow_dispatch:
   push:
     branches: ['develop']
-    # Audit changes to the actual runtime inputs. Other nominated candidate
-    # SHAs require an explicit dispatch; never inherit a previous audit.
+    # Audit changes to runtime inputs and the tools that produce/validate
+    # acceptance evidence. Other nominated SHAs require explicit dispatch;
+    # never inherit a previous audit.
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -12,8 +13,11 @@ on:
       - 'deploy/Dockerfile.v2'
       - 'deploy/docker-compose.hardened.yml'
       - '.github/workflows/v2-security.yml'
-      - 'tests/acceptance/runtime_candidate_security_register.py'
-      - 'tests/acceptance/test_runtime_candidate_security_register.py'
+      - 'tests/acceptance/**'
+      - 'tests/mixed_stress.py'
+      - 'tests/performance/**'
+      - 'tests/support.py'
+      - '.github/workflows/ci.yml'
 permissions:
   contents: read
 jobs:
