@@ -12,6 +12,9 @@ const SHARDS:usize=64;
 const MAX_RESPONSE:usize=8*1024*1024;
 // Bound logical deletion work, not redb's physical I/O or allocator RSS.
 const TTL_CLEANUP_BYTES:u64=32*1024*1024;
+// Match the maximum accepted by both transaction adapters. Reject before
+// opening a read snapshot or allocating a list of candidate keys.
+const TTL_CLEANUP_MAX_CANDIDATES:usize=4096;
 // Keep a single shard guard inline. Multi-key requests still acquire unique
 // shards in ascending order and hold them until the whole operation ends.
 enum ShardGuards<'a>{
@@ -788,6 +791,8 @@ impl<B:Backend> Store<B> {
     // recheck under key locks so concurrent SET/PERSIST cannot be deleted.
     pub fn cleanup_expired(&self, limit:usize) -> Result<usize> {
         self.ensure_healthy()?;
+        anyhow::ensure!(limit<=TTL_CLEANUP_MAX_CANDIDATES,"expiry batch too large");
+        if limit==0{return Ok(0);}
         if let Some(f)=&self.frequency {f.age_if_due();}
         let now=now_ms();
         let keys=self.db.expiry_candidates(now,limit)?;
@@ -804,7 +809,7 @@ impl<B:Backend> Store<B> {
         self.guard_storage_identity()?;
         let tx=self.precommit(self.db.begin())?;
         let (deleted,dirty)=self.precommit(tx.prune_expired_bounded(self.quota,&keys,now,TTL_CLEANUP_BYTES))?;
-        if !dirty {return Ok(0);}
+        if !dirty {self.ensure_healthy()?;return Ok(0);}
         self.commit_measured(tx)?;
         if let Some(cache)=&self.cache {
             for key in &deleted {cache.invalidate(key);}
@@ -1107,7 +1112,20 @@ fn bounded_ttl_cleanup_contract<B:Backend>(store:&Store<B>)->Result<()>{
     let before=store.db.verify()?;
     let commits=store.metrics.commit_attempts.load(Ordering::Relaxed);
     assert_eq!(before.ttl_entries,9);
-    assert_eq!(store.cleanup_expired(4096)?,7);
+    let errors=store.metrics.precommit_errors.load(Ordering::Relaxed);
+    let writers=store.metrics.writer_acquires.load(Ordering::Relaxed);
+    // Reject the requested size, not just the number of rows that happen
+    // to exist. Invalid or disabled cleanup must not stage a transaction.
+    for limit in [TTL_CLEANUP_MAX_CANDIDATES+1,usize::MAX]{
+        assert!(store.cleanup_expired(limit).unwrap_err().to_string().contains("expiry batch too large"));
+    }
+    assert_eq!(store.cleanup_expired(0)?,0);
+    assert_eq!(store.db.verify()?,before);
+    assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits);
+    assert_eq!(store.metrics.writer_acquires.load(Ordering::Relaxed),writers);
+    assert_eq!(store.metrics.precommit_errors.load(Ordering::Relaxed),errors);
+    assert_eq!(store.metrics.expired.load(Ordering::Relaxed),0);
+    assert_eq!(store.cleanup_expired(TTL_CLEANUP_MAX_CANDIDATES)?,7);
     let middle=store.db.verify()?;
     assert_eq!(middle.ttl_entries,2);
     assert_eq!(middle.entries,3);
@@ -1119,6 +1137,9 @@ fn bounded_ttl_cleanup_contract<B:Backend>(store:&Store<B>)->Result<()>{
     assert_eq!(store.metrics.expired.load(Ordering::Relaxed),9);
     assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits+2);
     assert_eq!(store.cleanup_expired(4096)?,0);
+    assert!(store.cleanup_expired(usize::MAX).is_err());
+    assert_eq!(store.cleanup_expired(0)?,0);
+    assert_eq!(store.db.verify()?,after);
     assert_eq!(store.metrics.commit_attempts.load(Ordering::Relaxed),commits+2);
     assert_eq!(store.inspect(b"live",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"keep");
     // A caller with a tiny budget still makes progress on one row.
