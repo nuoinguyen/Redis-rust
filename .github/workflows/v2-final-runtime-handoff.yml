@@ -1,0 +1,58 @@
+name: V2 final runtime handoff
+on:
+  push:
+    branches: ['experiment/v2-final-runtime-handoff']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  handoff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a052011bb61431d4bef173cdff62ab10381844da
+          path: frozen
+          persist-credentials: false
+      - name: Verify immutable source and completed workflow lineage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for run in 49048287636 49049453715 49050363107 49050717974; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > "$RUNNER_TEMP/$run.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" > "$RUNNER_TEMP/$run-jobs.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" > "$RUNNER_TEMP/$run-artifacts.json"
+          done
+          python3 -E -B - "$RUNNER_TEMP" "$GITHUB_REPOSITORY" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          for run,sha,path,job,jid,name,aid,digest in (
+              (49048287636,'a052011bb61431d4bef173cdff62ab10381844da','.github/workflows/ci.yml','test',None,None,None,None),
+              (49049453715,'7921a9babaec924bf2f0ae743a7d5db1f6c5619c','.github/workflows/v2-live-library-observation.yml','observe',150874717574,'frozen-v2-live-library-observation',16648397870,'35aab1404e6f7b8c8ed10cebe97522b9a86b36a95ec56d965b89f4774c448739'),
+              (49050363107,'a00d86b4e57cef38efe05fe45408c853bbb18359','.github/workflows/v2-retained-advisory-review.yml','review',150877731194,'retained-advisory-review',16649481305,'ddf1f118547aa5e838842a0d9d8a1ea34d45f570f335c0b0b538db509b804ae6'),
+              (49050717974,'5c15d7eadfb4dd5e744c4c1c1ec69e9ceca7aefe','.github/workflows/v2-openssl-closure.yml','openssl',150878882303,'openssl-physical-experiment',16650407165,'a2f42d2cca73e4320ccea6e72e6f4ce4a7f6da309fd71027436cccf581ba3c71')):
+              def load(s):return json.loads((p/(str(run)+s+'.json')).read_bytes())
+              r=load('')
+              assert r['id']==run and r['run_attempt']==1 and r['head_sha']==sha and r['path']==path and r['head_repository']['full_name']==sys.argv[2]
+              assert r['status']=='completed' and r['conclusion']=='success'
+              j=[x for x in load('-jobs')['jobs'] if x['name']==job]
+              assert len(j)==1 and (jid is None or j[0]['id']==jid) and j[0]['conclusion']=='success'
+              if aid is not None:
+                  a=[x for x in load('-artifacts')['artifacts'] if x['name']==name]
+                  assert len(a)==1 and a[0]['id']==aid and not a[0]['expired'] and a[0]['digest']=='sha256:'+digest
+          PY
+          gh run download 49049453715 --repo "$GITHUB_REPOSITORY" --name frozen-v2-live-library-observation --dir "$RUNNER_TEMP/previous"
+          gh run download 49050363107 --repo "$GITHUB_REPOSITORY" --name retained-advisory-review --dir "$RUNNER_TEMP/reviewer"
+          gh run download 49050717974 --repo "$GITHUB_REPOSITORY" --name openssl-physical-experiment --dir "$RUNNER_TEMP/final"
+      - name: Stage exact tested runtime and final advisory register
+        run: python3 -E -B tests/acceptance/runtime_final_handoff.py --candidate "$GITHUB_WORKSPACE/frozen" --previous "$RUNNER_TEMP/previous" --review "$RUNNER_TEMP/reviewer/retained-review.json" --final "$RUNNER_TEMP/final" --output "$RUNNER_TEMP/handoff"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v2-final-runtime-handoff
+          path: ${{ runner.temp }}/handoff/
+          if-no-files-found: error
