@@ -1,0 +1,50 @@
+name: V2 retained advisory review
+on:
+  push:
+    branches: ['experiment/v2-retained-advisory-review']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a052011bb61431d4bef173cdff62ab10381844da
+          path: frozen
+          persist-credentials: false
+      - name: Verify exact producer and artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49049453715" > "$RUNNER_TEMP/run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49049453715/jobs?per_page=100" > "$RUNNER_TEMP/jobs.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49049453715/artifacts?per_page=100" > "$RUNNER_TEMP/artifacts.json"
+          python3 -E -B - "$RUNNER_TEMP" "$GITHUB_REPOSITORY" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          def load(n):return json.loads((p/n).read_bytes())
+          r=load('run.json')
+          assert r['id']==49049453715 and r['run_attempt']==1 and r['head_sha']=='7921a9babaec924bf2f0ae743a7d5db1f6c5619c'
+          assert r['path']=='.github/workflows/v2-live-library-observation.yml' and r['head_repository']['full_name']==sys.argv[2]
+          j=[x for x in load('jobs.json')['jobs'] if x['name']=='observe']
+          assert len(j)==1 and j[0]['id']==150874717574 and j[0]['conclusion']=='success'
+          a=[x for x in load('artifacts.json')['artifacts'] if x['name']=='frozen-v2-live-library-observation']
+          assert len(a)==1 and a[0]['id']==16648397870 and not a[0]['expired']
+          assert a[0]['digest']=='sha256:35aab1404e6f7b8c8ed10cebe97522b9a86b36a95ec56d965b89f4774c448739'
+          PY
+          gh run download 49049453715 --repo "$GITHUB_REPOSITORY" --name frozen-v2-live-library-observation --dir "$RUNNER_TEMP/producer"
+      - name: Correlate retained findings with exact ELF imports
+        run: |
+          python3 -E -B tests/acceptance/runtime_retained_advisory_review.py --candidate "$GITHUB_WORKSPACE/frozen" --artifact "$RUNNER_TEMP/producer/prune-experiment" --output "$RUNNER_TEMP/retained-review.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retained-advisory-review
+          path: ${{ runner.temp }}/retained-review.json
+          if-no-files-found: error
