@@ -3,9 +3,9 @@
 Samples are not exhaustive loader tracing, VEX or release approval.
 """
 import argparse,hashlib,json,os,pathlib,re,stat,sys,tarfile,time,types,unittest
-SHA='35d710d4a53c34646289c64409b2dcb59369ce89'
-RUN=48580141055
-IMAGE='sha256:2786d9c42a7d5624c69aa10ff7c50c257d8e608ce020028c3081ab3ee498e28f'
+SHA='a052011bb61431d4bef173cdff62ab10381844da'
+RUN=49048287684
+IMAGE='sha256:b6977862b2ec3d15644ba6a443fbc92d688f5b93106d4f17f56d3cff1dbc6b8a'
 MAX=64*1024*1024
 MAP=re.compile(r'^([0-9a-f]+)-([0-9a-f]+) ([r-][w-][x-][ps]) ([0-9a-f]+) ([0-9a-f]+):([0-9a-f]+) ([0-9]+)(?:\s+(.*))?$')
 def require(ok,msg):

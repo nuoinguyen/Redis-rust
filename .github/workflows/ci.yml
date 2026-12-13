@@ -1,5 +1,9 @@
 name: Rust MVP CI
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore: ['experiment/v2-current-advisory-closure']
+  pull_request:
+# This branch runs only the targeted security experiment; develop CI is unchanged.
 permissions:
   contents: read
 jobs:

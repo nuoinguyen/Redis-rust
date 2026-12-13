@@ -1,7 +1,7 @@
-name: Frozen V2 live library observation
+name: Current V2 advisory closure experiment
 on:
   push:
-    branches: ['experiment/v2-live-library-observation']
+    branches: ['experiment/v2-current-advisory-closure']
 permissions:
   contents: read
   actions: read
@@ -15,7 +15,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 35d710d4a53c34646289c64409b2dcb59369ce89
+          ref: a052011bb61431d4bef173cdff62ab10381844da
           path: frozen
           persist-credentials: false
       - name: Validate observer parser
@@ -25,9 +25,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48580141055" > "$RUNNER_TEMP/audit-run.json"
-          python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["head_sha"]=="35d710d4a53c34646289c64409b2dcb59369ce89" and x["path"]==".github/workflows/v2-security.yml" and x["status"]=="completed" and x["head_repository"]["full_name"]==sys.argv[2]' "$RUNNER_TEMP/audit-run.json" "$GITHUB_REPOSITORY"
-          gh run download 48580141055 --repo "$GITHUB_REPOSITORY" --name v2-image-audit-evidence --dir "$RUNNER_TEMP/frozen-audit"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49048287684" > "$RUNNER_TEMP/audit-run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49048287684/jobs?per_page=100" > "$RUNNER_TEMP/audit-jobs.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49048287684/artifacts?per_page=100" > "$RUNNER_TEMP/audit-artifacts.json"
+          python3 -E -B - "$RUNNER_TEMP" "$GITHUB_REPOSITORY" <<'PY'
+          import json,pathlib,sys
+          root=pathlib.Path(sys.argv[1]); repo=sys.argv[2]
+          def read(name): return json.loads((root/name).read_bytes())
+          run=read('audit-run.json')
+          assert run['id']==49048287684 and run['run_attempt']==1 and run['head_sha']=='a052011bb61431d4bef173cdff62ab10381844da'
+          assert run['path']=='.github/workflows/v2-security.yml' and run['head_repository']['full_name']==repo
+          jobs=[j for j in read('audit-jobs.json')['jobs'] if j['name']=='image']
+          assert len(jobs)==1 and jobs[0]['id']==150870917431 and jobs[0]['status']=='completed'
+          assert jobs[0]['conclusion'] in ('success','failure')
+          steps={s['name']:s['conclusion'] for s in jobs[0]['steps']}
+          assert steps['Qualify retained archive for isolated soak']=='success' and steps['Distroless experiment image inventory']=='success'
+          artifacts=[a for a in read('audit-artifacts.json')['artifacts'] if a['name']=='v2-image-audit-evidence']
+          assert len(artifacts)==1 and artifacts[0]['id']==16647844397 and not artifacts[0]['expired']
+          assert artifacts[0]['digest']=='sha256:5b8002e7242e25529f44dbdbbb7de7beb025571dd4e5ea4fe20cf3f20b5bdf43'
+          PY
+          gh run download 49048287684 --repo "$GITHUB_REPOSITORY" --name v2-image-audit-evidence --dir "$RUNNER_TEMP/frozen-audit"
+          # The retained scan, archive and image are checked again by qualify().
+          test "$(sha256sum "$RUNNER_TEMP/frozen-audit/scan.json" | cut -d' ' -f1)" = 1015511ea44f8c2c2c3dceb12f7ea9a4620b5c3d4d98881f6a30e11fdb78f500
       - name: Observe live mappings during frozen mixed workload and recovery
         run: |
           sudo env OBSERVER_SHA="$GITHUB_SHA" python3 -B tests/acceptance/live_library_observation.py --candidate "$GITHUB_WORKSPACE/frozen" --audit "$RUNNER_TEMP/frozen-audit" --output "$RUNNER_TEMP/live-observation"
@@ -86,7 +105,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 35d710d4a53c34646289c64409b2dcb59369ce89
+          ref: a052011bb61431d4bef173cdff62ab10381844da
           path: frozen
           persist-credentials: false
       - uses: actions/download-artifact@v4
