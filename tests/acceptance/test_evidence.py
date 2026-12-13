@@ -41,6 +41,19 @@ class EvidenceTests(unittest.TestCase):
         bad=dict(sample,current_bytes=101)
         with self.assertRaises(ValueError):runner.check_accounting(bad,128,0)
         with self.assertRaises(ValueError):accounting(bad,128,0)
+    def test_legacy_memory_event_parser_rejects_conflicting_counters(self):
+        import sys
+        sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
+        from performance.dataset_stress import memory_events
+        self.assertEqual(memory_events('low 0\nhigh 2\noom 0\noom_kill 0\n'),
+                         {'low':0,'high':2,'oom':0,'oom_kill':0})
+        self.assertEqual(memory_events('oom 0\noom_kill 0\noom_group_kill 0')['oom_group_kill'],0)
+        for raw in ('oom 1\noom 0\noom_kill 0','oom 0\noom_kill 1\noom_kill 0',
+                    'oom 0','oom -1\noom_kill 0','oom +0\noom_kill 0',
+                    'oom 0\noom_kill 0 extra','oom 0\noom_kill 0\nbad/key 0',
+                    'oom 18446744073709551616\noom_kill 0'):
+            with self.subTest(raw=raw),self.assertRaises(ValueError):
+                memory_events(raw)
     def test_memory_and_latency(self):
         x={'limit_bytes':100,'swap_limit_bytes':0,'peak_bytes':104,'current_bytes':99,'events':{'oom':0,'oom_kill':0}}
         accounting(x,100,4)

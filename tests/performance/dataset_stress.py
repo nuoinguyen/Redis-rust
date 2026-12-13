@@ -34,6 +34,26 @@ def native_fields(cid,operation):
         result[key]=int(value)
     return result
 
+def memory_events(raw):
+    # Match the native V2 probe's counter contract. Never silently replace
+    # a conflicting value in a duplicate row or accept signed counters.
+    result={}
+    for line in raw.splitlines():
+        parts=line.split()
+        if len(parts)!=2:
+            raise ValueError('invalid memory event row')
+        key,value=parts
+        if (not key or not all(c in 'abcdefghijklmnopqrstuvwxyz0123456789_' for c in key)
+                or key in result or not value.isascii() or not value.isdecimal()):
+            raise ValueError('invalid or duplicate memory event')
+        count=int(value)
+        if count>2**64-1:
+            raise ValueError('memory event counter overflow')
+        result[key]=count
+    if not {'oom','oom_kill'}<=result.keys():
+        raise ValueError('missing required OOM counters')
+    return result
+
 def accounting(cid,native=False):
     if native:
         fields=native_fields(cid,'memory')
@@ -48,7 +68,7 @@ def accounting(cid,native=False):
             'peak_bytes':int(read('memory.peak')),
             'limit_bytes':int(read('memory.max')),
             'swap_limit_bytes':int(read('memory.swap.max')),
-            'events':{k:int(v) for k,v in (line.split() for line in read('memory.events').splitlines())}}
+            'events':memory_events(read('memory.events'))}
 
 def disk_accounting(cid,native=False):
     if native:
