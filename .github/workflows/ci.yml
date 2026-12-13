@@ -1,5 +1,8 @@
 name: Rust MVP CI
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore: ['experiment/dev-ttl-runtime-closure']
+  pull_request:
 permissions:
   contents: read
 jobs:

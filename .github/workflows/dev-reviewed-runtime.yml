@@ -1,0 +1,59 @@
+name: Dev TTL exact-source physical runtime and soak
+on:
+  push:
+    branches: ['experiment/dev-ttl-runtime-closure']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 5c15d7eadfb4dd5e744c4c1c1ec69e9ceca7aefe
+          path: filter-tools
+          persist-credentials: false
+      - name: Download exact historical removal plans
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for spec in '49049453715 16648397870 35aab1404e6f7b8c8ed10cebe97522b9a86b36a95ec56d965b89f4774c448739 frozen-v2-live-library-observation gcc' '49050717974 16650407165 a2f42d2cca73e4320ccea6e72e6f4ce4a7f6da309fd71027436cccf581ba3c71 openssl-physical-experiment ssl'; do
+            set -- $spec
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$2" > "$RUNNER_TEMP/$5-meta.json"
+            python3 - "$RUNNER_TEMP/$5-meta.json" "$1" "$2" "$3" "$4" <<'PY'
+          import json,sys
+          a=json.load(open(sys.argv[1]))
+          assert a["id"]==int(sys.argv[3]) and a["name"]==sys.argv[5] and not a["expired"]
+          assert a["digest"]=="sha256:"+sys.argv[4] and a["workflow_run"]["id"]==int(sys.argv[2])
+          PY
+            gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$4" --dir "$RUNNER_TEMP/$5"
+          done
+      - name: Download pinned scanner
+        run: |
+          set -eu
+          mkdir -m 0700 "$RUNNER_TEMP/rc-trivy"
+          cd "$RUNNER_TEMP/rc-trivy"
+          curl --fail --show-error --location --retry 3 -o scanner.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz
+          printf '%s  %s\n' bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf scanner.tar.gz | sha256sum --check -
+          tar -xzf scanner.tar.gz trivy
+      - name: Fresh TTL candidate build, physical pruning, scan, regression and soak
+        run: |
+          python3 -E -B tests/acceptance/dev_runtime_physical_integration.py --candidate candidate --tools filter-tools --gcc-plan "$RUNNER_TEMP/gcc/package-removal-plan.json" --ssl-plan "$RUNNER_TEMP/ssl/openssl-removal-plan.json" --old-pair "$RUNNER_TEMP/ssl/paired-rescan.json" --scanner "$RUNNER_TEMP/rc-trivy/trivy" --output "$RUNNER_TEMP/dev-runtime"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev-ttl-physical-runtime
+          path: ${{ runner.temp }}/dev-runtime/
+          if-no-files-found: warn
+          retention-days: 14
