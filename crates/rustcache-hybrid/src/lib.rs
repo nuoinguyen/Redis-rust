@@ -772,11 +772,14 @@ impl<B:Backend> Store<B> {
                 bail!("key or value too large");
             }
         }
-        let _guards=self.lock_for_mutation(pairs.chunks_exact(2).map(|p|p[0].as_ref()))?;
+        // Unconditional writes have no dependency on old values. Prepare
+        // detached request payloads before taking any shard lock, so a
+        // large memcpy cannot delay unrelated readers on the same shard.
         if pairs.len()==2{
-            return self.commit_entry(pairs[0].as_ref(),Entry{
-                value:Bytes::copy_from_slice(pairs[1].as_ref()),expires_ms:None,
-            });
+            let key=pairs[0].as_ref();
+            let entry=Entry{value:Bytes::copy_from_slice(pairs[1].as_ref()),expires_ms:None};
+            let _guards=self.lock_for_mutation([key])?;
+            return self.commit_entry(key,entry);
         }
         // Walk backwards and allocate a detached payload only for the final
         // occurrence of each key. Earlier duplicate values cannot become
@@ -787,6 +790,13 @@ impl<B:Backend> Store<B> {
                 value:Bytes::copy_from_slice(p[1].as_ref()),expires_ms:None,
             }));
         }
+        // The mask is derived from final distinct keys without retaining a
+        // borrow of the map. Eviction still acquires every shard. Recheck
+        // health on admission; quota, TTL and commit remain under locks.
+        let mask=if self.eviction{u64::MAX}else{
+            changes.keys().fold(0u64,|mask,key|mask|(1u64<<self.shard(key)))
+        };
+        let _guards=self.lock_mask(mask)?;
         self.commit_changes(changes)
     }
     pub fn count_keys(&self, keys:&[impl AsRef<[u8]>], delete:bool) -> Result<i64> {
@@ -1434,6 +1444,38 @@ fn single_entry_stage_contract<B:Backend>(store:&mut Store<B>)->Result<()>{
     Ok(())
 }
 #[cfg(test)]
+fn mset_prepares_payloads_before_shards_contract<B:Backend>(store:&Store<B>)->Result<()>{
+    use std::cell::Cell;
+    struct Arg<'a>{bytes:&'a [u8],reads:Cell<usize>,locks:Option<&'a [Mutex<()>]>}
+    impl AsRef<[u8]> for Arg<'_>{
+        fn as_ref(&self)->&[u8]{
+            let n=self.reads.get()+1;self.reads.set(n);
+            if n==2{
+                if let Some(locks)=self.locks{
+                    // This isolated test has no other workers. A payload's
+                    // second access is its detached copy, not validation.
+                    for lock in locks{assert!(lock.try_lock().is_ok(),"copy held a shard lock");}
+                }
+            }
+            self.bytes
+        }
+    }
+    let payload=vec![17u8;512*1024];
+    for raw in [vec![b"a".as_slice(),payload.as_slice()],
+                vec![b"a".as_slice(),b"old".as_slice(),b"b".as_slice(),payload.as_slice(),b"a".as_slice(),b"final".as_slice()]]{
+        let pairs:Vec<_>=raw.iter().enumerate().map(|(i,bytes)|Arg{bytes:*bytes,reads:Cell::new(0),locks:(i%2==1).then_some(store.locks.as_slice())}).collect();
+        store.mset(&pairs)?;
+        for (i,arg) in pairs.iter().enumerate(){
+            if i%2==1{assert_eq!(arg.reads.get(),if raw.len()==6&&i==1{1}else{2});}
+        }
+    }
+    let entries=store.mget(&[b"a".as_slice(),b"b".as_slice()])?;
+    assert_eq!(entries[0].as_ref().unwrap().as_ref(),b"final");
+    assert_eq!(entries[1].as_ref().unwrap().as_ref(),payload.as_slice());
+    assert_eq!(store.db.verify()?.entries,2);
+    Ok(())
+}
+#[cfg(test)]
 fn duplicate_mset_copy_contract<B:Backend>(store:&Store<B>)->Result<()>{
     use std::cell::Cell;
     struct Arg<'a>{bytes:&'a [u8],reads:Cell<usize>}
@@ -1597,6 +1639,15 @@ mod v2_integration_tests{
             let expected=store.db.verify()?;drop(store);
             let reopened=Store::open_v2(path.to_str().unwrap(),8*1024*1024,hot,64,0,false)?;
             assert_eq!(reopened.db.verify()?,expected);
+        }
+        Ok(())
+    }
+    #[test]
+    fn v2_mset_prepares_payloads_before_shards()->Result<()>{
+        for eviction in [false,true]{
+            let(_root,path)=create(&format!("mset-before-shards-{eviction}"))?;
+            let store=Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,eviction)?;
+            mset_prepares_payloads_before_shards_contract(&store)?;
         }
         Ok(())
     }
@@ -2115,6 +2166,18 @@ mod integrity_tests {
                 let reopened=Store::open(path.to_str().unwrap(),8*1024*1024,hot,64,0,false)?;
                 assert_eq!(reopened.db.verify()?,expected);
                 Ok(())
+            })();
+            let _=std::fs::remove_file(path);result?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn v1_mset_prepares_payloads_before_shards()->Result<()>{
+        for eviction in [false,true]{
+            let path=std::env::temp_dir().join(format!("rustcache-mset-before-shards-{}-{}-{eviction}.redb",std::process::id(),now_ms()));
+            let result=(||->Result<()>{
+                let store=Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,16*1024*1024,0,eviction)?;
+                mset_prepares_payloads_before_shards_contract(&store)
             })();
             let _=std::fs::remove_file(path);result?;
         }

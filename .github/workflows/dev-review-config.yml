@@ -1,4 +1,4 @@
-name: Dev review targeted adaptive profile
+name: Dev review targeted MSET critical section
 on:
   push:
     branches: ['fix/dev-review-config-hardening']
@@ -13,5 +13,4 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --locked -p rustcache-server --features experimental-v2
-      - run: python3 tests/performance/dev_adaptive_profile.py
+      - run: cargo test --locked -p rustcache-hybrid --features experimental-v2 mset
