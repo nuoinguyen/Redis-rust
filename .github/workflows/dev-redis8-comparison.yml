@@ -1,0 +1,41 @@
+name: Redis 8.0 durable changed-value comparison
+on:
+  push:
+    branches: ['experiment/redis8-durable-comparison']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 0853765507b2cd520dc06dc6be3326ff514d9f96
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build exact RustCache V2 candidate
+        run: cargo build --locked --release --manifest-path candidate/Cargo.toml -p rustcache-server --features experimental-v2
+      - name: Build checksum-pinned Redis 8.0.0 core
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          curl --fail --show-error --location --retry 3 -o redis-8.0.0.tar.gz https://download.redis.io/releases/redis-8.0.0.tar.gz
+          printf '%s  %s\n' cf395665ba5fcecc4ef7aed1d8ab19c268619d98595827565c82344160171262 redis-8.0.0.tar.gz | sha256sum --check -
+          tar -xzf redis-8.0.0.tar.gz
+          make -C redis-8.0.0 -j2 BUILD_TLS=no BUILD_WITH_MODULES=no MALLOC=jemalloc OPTIMIZATION=-O2 REDIS_CFLAGS= REDIS_LDFLAGS= redis-server
+          echo "$RUNNER_TEMP/redis-8.0.0/src" >> "$GITHUB_PATH"
+      - name: Run isolated durable changed-value trials
+        run: |
+          cd candidate
+          RUSTCACHE_BIN="$PWD/target/release/rustcache" python3 -E -B "$GITHUB_WORKSPACE/tests/performance/dev_redis8_durable.py" --output "$RUNNER_TEMP/redis8-durable.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: redis8-durable-comparison
+          path: ${{ runner.temp }}/redis8-durable.json
+          if-no-files-found: warn

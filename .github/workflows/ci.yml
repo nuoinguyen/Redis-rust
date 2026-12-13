@@ -1,5 +1,8 @@
 name: Rust MVP CI
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore: ['experiment/redis8-durable-comparison']
+  pull_request:
 permissions:
   contents: read
 jobs:
