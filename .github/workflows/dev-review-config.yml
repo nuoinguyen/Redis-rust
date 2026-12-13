@@ -1,19 +1,40 @@
-name: Dev review V2 staging critical path
+name: Dev review V2 staging paired latency
 on:
   push:
     branches: ['fix/dev-review-config-hardening']
 permissions:
   contents: read
 jobs:
-  staging:
+  measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: d62ed4b512a8be78356adb1a6fbedaea04496bcc
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: e6875f123db81ab9047ccf9ec0dea0271c465326
+          path: candidate
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p rustcache-disk --features experimental-v2 stage_reuses_projection_tables_and_preserves_prior_quota_snapshot
-      - run: cargo test --locked -p rustcache-disk --features experimental-v2 staged_write_snapshot_quota_and_poisoning
-      - run: cargo test --locked -p rustcache-disk --features experimental-v2 chunk_delta_writes_preserve_unchanged_pages
-      - run: cargo test --locked -p rustcache-disk --features experimental-v2 chunk_insert_remove_validate_previous_rows_and_poison_batch
+      - name: Build exact before and after V2 staging binaries
+        run: |
+          set -eu
+          test "$(git -C baseline rev-parse HEAD)" = "d62ed4b512a8be78356adb1a6fbedaea04496bcc"
+          test "$(git -C candidate rev-parse HEAD)" = "e6875f123db81ab9047ccf9ec0dea0271c465326"
+          cargo build --locked --release --manifest-path baseline/Cargo.toml --features rustcache-server/experimental-v2 -p rustcache-server
+          cargo build --locked --release --manifest-path candidate/Cargo.toml --features rustcache-server/experimental-v2 -p rustcache-server
+      - name: Measure only changed V2 staging path
+        run: python3 -E -B tests/performance/dev_mset_contention.py --baseline baseline/target/release/rustcache --candidate candidate/target/release/rustcache --baseline-sha d62ed4b512a8be78356adb1a6fbedaea04496bcc --candidate-sha e6875f123db81ab9047ccf9ec0dea0271c465326 --storage v2 --writes 300 --output "$RUNNER_TEMP/v2-staging-paired.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev-v2-staging-paired
+          path: ${{ runner.temp }}/v2-staging-paired.json
+          if-no-files-found: warn

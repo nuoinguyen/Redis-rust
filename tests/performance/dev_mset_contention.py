@@ -38,7 +38,15 @@ def verify(port,marker):
         require(c.cmd("MGET",KEYS[0],KEYS[1])==[marker,marker],"marker mismatch")
         for key,side in zip(KEYS[2:],(b"a",b"b")):
             require(c.cmd("GET",key)==value(marker,side),"payload mismatch")
-def trial(binary,storage,folder):
+METRICS=("writer_acquires","writer_wait_ns","commit_attempts","commit_ns","commit_errors")
+def snapshot(port,pid):
+    with connect(port) as c:
+        raw=c.cmd("INFO")
+        require(isinstance(raw,bytes),"INFO failed")
+        info=dict(line.split(":",1) for line in raw.decode().splitlines() if ":" in line)
+    io=dict(line.split(":",1) for line in pathlib.Path(f"/proc/{pid}/io").read_text().splitlines())
+    return {**{k:int(info[k]) for k in METRICS},**{k:int(io[k]) for k in ("read_bytes","write_bytes")}}
+def trial(binary,storage,folder,writes_per_trial=WRITES):
     folder.mkdir();db=folder/"data.redb"
     support.BIN=binary
     if storage=="v2":support.init_v2(db,binary)
@@ -54,6 +62,7 @@ def trial(binary,storage,folder):
         # Precompute payloads off the timed client threads. Bound total
         # client-side data to eight pairs; marker values still vary per write.
         payloads=[(value(str(i).encode(),b"a"),value(str(i).encode(),b"b")) for i in range(8)]
+        before=snapshot(port,p.pid)
         barrier=threading.Barrier(READERS+1,timeout=15);done=threading.Event()
         def writer():
             rows=[]
@@ -61,7 +70,7 @@ def trial(binary,storage,folder):
                 with connect(port) as c:
                     barrier.wait()
                     start=time.perf_counter_ns()
-                    for i in range(WRITES):
+                    for i in range(writes_per_trial):
                         marker=str(i).encode();a,b=payloads[i%len(payloads)]
                         t=time.perf_counter_ns()
                         require(c.cmd("MSET",KEYS[0],marker,KEYS[1],marker,KEYS[2],a,KEYS[3],b)==b"OK","MSET failed")
@@ -80,7 +89,11 @@ def trial(binary,storage,folder):
             w=pool.submit(writer);rs=[pool.submit(reader) for _ in range(READERS)]
             writes,seconds=w.result(timeout=120)
             reads=[n for f in rs for n in f.result(timeout=15)]
-        final=str(WRITES-1).encode();expected=payloads[(WRITES-1)%len(payloads)]
+        after=snapshot(port,p.pid)
+        delta={k:after[k]-before[k] for k in before}
+        require(all(v>=0 for v in delta.values()) and delta["commit_errors"]==0,"invalid writer counters")
+        require(delta["commit_attempts"]==writes_per_trial and delta["writer_acquires"]==writes_per_trial,"unexpected write count")
+        final=str(writes_per_trial-1).encode();expected=payloads[(writes_per_trial-1)%len(payloads)]
         def final_check(port):
             with connect(port) as c:
                 require(c.cmd("MGET",*KEYS[:2])==[final,final],"final markers")
@@ -88,7 +101,9 @@ def trial(binary,storage,folder):
         final_check(port)
         result={"writes":latency(writes),"reads":latency(reads),"seconds":seconds,
                 "write_ops_per_sec":len(writes)/seconds,"read_ops_per_sec":len(reads)/seconds,
-                "snapshot_mismatches":0,"errors":0}
+                "snapshot_mismatches":0,"errors":0,"telemetry_delta":delta,
+                "mean_commit_ms":delta["commit_ns"]/delta["commit_attempts"]/1e6,
+                "mean_writer_wait_ms":delta["writer_wait_ns"]/delta["writer_acquires"]/1e6}
     finally:stop(p)
     p,port=support.start(db,"hybrid",64,extra)
     try:final_check(port)
@@ -98,35 +113,47 @@ def trial(binary,storage,folder):
 def main():
     a=argparse.ArgumentParser()
     for k in ("baseline","candidate","output"):a.add_argument("--"+k,type=pathlib.Path,required=True)
+    a.add_argument("--baseline-sha",default=BASE)
+    a.add_argument("--candidate-sha",default=FIX)
+    a.add_argument("--storage",choices=("v1","v2","both"),default="both")
+    a.add_argument("--writes",type=int,default=WRITES)
     args=a.parse_args()
+    require(48<=args.writes<=1000,"writes outside diagnostic bounds")
+    require(all(len(x)==40 and all(c in "0123456789abcdef" for c in x) for x in (args.baseline_sha,args.candidate_sha)),"invalid source SHA")
+    require(args.baseline_sha!=args.candidate_sha,"identical source SHAs")
+    storages=("v1","v2") if args.storage=="both" else (args.storage,)
     binaries={"baseline":args.baseline.resolve(strict=True),"candidate":args.candidate.resolve(strict=True)}
     report={"scope":"paired shared CI diagnostic; not native hardware acceptance or production performance proof",
-            "baseline_sha":BASE,"candidate_sha":FIX,"host":platform.platform(),"cpu_count":os.cpu_count(),
-            "payload_bytes_per_mset":PAYLOAD*2,"writes_per_trial":WRITES,"readers":READERS,"repeats":REPEATS,
+            "baseline_sha":args.baseline_sha,"candidate_sha":args.candidate_sha,"host":platform.platform(),"cpu_count":os.cpu_count(),
+            "payload_bytes_per_mset":PAYLOAD*2,"writes_per_trial":args.writes,"readers":READERS,"repeats":REPEATS,
             "complete":False,"trials":[]}
     def save():
         args.output.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
     save()
     with tempfile.TemporaryDirectory(prefix="rc-mset-ab-") as tmp:
         root=pathlib.Path(tmp)
-        for storage in ("v1","v2"):
+        for storage in storages:
             for i in range(REPEATS):
                 # Alternate order to reduce warm-host and filesystem bias.
                 order=("baseline","candidate") if i%2==0 else ("candidate","baseline")
                 for kind in order:
-                    result=trial(binaries[kind],storage,root/f"{storage}-{i}-{kind}")
+                    result=trial(binaries[kind],storage,root/f"{storage}-{i}-{kind}",args.writes)
                     row={"storage":storage,"repeat":i,"variant":kind,**result}
                     report["trials"].append(row);save()
                     print(json.dumps(row,allow_nan=False),flush=True)
     summary={}
-    for storage in ("v1","v2"):
+    for storage in storages:
         summary[storage]={}
         for kind in binaries:
             rows=[x for x in report["trials"] if x["storage"]==storage and x["variant"]==kind]
             require(len(rows)==REPEATS,"missing trials")
             summary[storage][kind]={"median_write_ops_per_sec":statistics.median(r["write_ops_per_sec"] for r in rows),
                                     "median_read_p99_ms":statistics.median(r["reads"]["p99_ms"] for r in rows),
-                                    "median_write_p99_ms":statistics.median(r["writes"]["p99_ms"] for r in rows)}
+                                    "median_write_p99_ms":statistics.median(r["writes"]["p99_ms"] for r in rows),
+                                    "median_mean_commit_ms":statistics.median(r["mean_commit_ms"] for r in rows),
+                                    "median_mean_writer_wait_ms":statistics.median(r["mean_writer_wait_ms"] for r in rows),
+                                    "median_process_write_bytes":statistics.median(r["telemetry_delta"]["write_bytes"] for r in rows),
+                                    "median_process_read_bytes":statistics.median(r["telemetry_delta"]["read_bytes"] for r in rows)}
     report["summary"]=summary;report["complete"]=True;save()
     print(json.dumps(summary,indent=2,allow_nan=False),flush=True)
 if __name__=="__main__":main()
