@@ -82,6 +82,46 @@ class ReleaseGateTests(unittest.TestCase):
             self.assertEqual(next_gate['status'],'FAIL')
             self.assertEqual(next_gate['policy_sha256'],sha256(policy))
             self.assertFalse(next_report['release_authorized'])
+    def test_nvme_digest_binds_validated_snapshot_and_policy(self):
+        from unittest.mock import patch
+        sha,x=self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            nvme=root/'nvme.json'
+            data=json.dumps(x).encode()
+            nvme.write_bytes(data)
+            policy=root/'policy.json'
+            policy.write_text(json.dumps({'schema':1,'candidate_sha':sha,'policy_id':'test-only',
+                'targets':[{k:r[k] for k in ('engine','distribution','read_ratio','pipeline')}|
+                           {'min_ops_per_sec':1,'max_p99_ms':4} for r in x['cases']]}))
+            changed=copy.deepcopy(x)
+            changed['cases'][0]['recovered_records']=0
+            original=pathlib.Path.read_bytes
+            reads=[]
+            def replace_after_read(path):
+                value=original(path)
+                if path==nvme:
+                    reads.append(path)
+                    if len(reads)==1:nvme.write_text(json.dumps(changed))
+                return value
+            with patch.object(pathlib.Path,'read_bytes',replace_after_read):
+                report=consolidate(sha,root,root/'soak.json',root,nvme,policy,0)
+            self.assertEqual(reads,[nvme])
+            content=report['gates']['nvme_content']
+            performance=report['gates']['performance_targets']
+            expected=hashlib.sha256(data).hexdigest()
+            self.assertEqual(content['status'],'PASS')
+            self.assertEqual(content['report_sha256'],expected)
+            self.assertEqual(content['evidence'],x['cases'])
+            self.assertEqual(performance['status'],'PASS')
+            self.assertEqual(performance['nvme_sha256'],expected)
+            self.assertFalse(report['release_authorized'])
+            next_report=consolidate(sha,root,root/'soak.json',root,nvme,policy,0)
+            self.assertEqual(next_report['gates']['nvme_content']['status'],'FAIL')
+            self.assertNotIn('report_sha256',next_report['gates']['nvme_content'])
+            self.assertEqual(next_report['gates']['performance_targets']['status'],'BLOCKED')
+            self.assertNotIn('nvme_sha256',next_report['gates']['performance_targets'])
+            self.assertFalse(next_report['release_authorized'])
     def test_full_scale_binds_both_snapshots(self):
         from unittest.mock import patch
         sha='a'*40

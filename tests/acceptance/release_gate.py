@@ -138,7 +138,16 @@ def consolidate(sha,development,soak,full_scale,nvme,policy,tolerance):
     gate('candidate_soak',[soak],lambda:validate_soak(soak,sha))
     gate('dataset_20gib',[full_scale/'dataset-stress-results.json',full_scale/'full-scale-acceptance.json'],
          lambda:full_scale_evidence(full_scale,sha,tolerance))
-    rows=gate('nvme_content',[nvme],lambda:validate_nvme(read_json(nvme),sha))
+    def nvme_snapshot():
+        data=nvme.read_bytes()
+        rows=validate_nvme(json.loads(data),sha)
+        return rows,hashlib.sha256(data).hexdigest()
+    checked_nvme=gate('nvme_content',[nvme],nvme_snapshot)
+    rows=None
+    if checked_nvme is not None:
+        rows,nvme_hash=checked_nvme
+        gates['nvme_content']['evidence']=rows
+        gates['nvme_content']['report_sha256']=nvme_hash
     if policy is None:
         gates['performance_targets']={'status':'PENDING','reason':'no externally agreed target policy supplied'}
     elif rows is None:
@@ -153,6 +162,7 @@ def consolidate(sha,development,soak,full_scale,nvme,policy,tolerance):
             result,policy_hash=checked
             gates['performance_targets']['evidence']=result
             gates['performance_targets']['policy_sha256']=policy_hash
+            gates['performance_targets']['nvme_sha256']=nvme_hash
             if not all(r['pass'] for r in result):gates['performance_targets']['status']='FAIL'
     # Storage allocation remains a separate decision: no invented threshold.
     report['storage_amplification_resolution']='PENDING_EXTERNAL_REVIEW'
