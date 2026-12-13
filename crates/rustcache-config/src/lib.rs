@@ -17,16 +17,22 @@ fn open_regular_file(path:&std::path::Path,kind:&str)->Result<std::fs::File>{
 fn open_password_file(path:&std::path::Path)->Result<std::fs::File>{
     open_regular_file(path,"password")
 }
+const MAX_CONFIG_BYTES:usize=1024*1024;
 fn read_config_file(path:&std::path::Path)->Result<toml::Table>{
     // Like the secret loader, reject special files before opening and
     // recheck the opened descriptor. A FIFO must not hang service startup.
     if !std::fs::metadata(path).context("cannot inspect configuration file")?.is_file(){
         bail!("configuration file must be regular");
     }
-    let mut file=open_regular_file(path,"configuration")?;
-    let mut raw=String::new();
-    file.read_to_string(&mut raw).context("cannot read configuration file")?;
-    Ok(raw.parse::<toml::Table>()?)
+    let file=open_regular_file(path,"configuration")?;
+    // Limit bytes actually read, including when the file grows after open.
+    // Parser errors must not echo configuration contents.
+    let mut raw=Vec::new();
+    file.take(MAX_CONFIG_BYTES as u64+1).read_to_end(&mut raw)
+        .map_err(|_|anyhow::anyhow!("cannot read configuration file"))?;
+    if raw.len()>MAX_CONFIG_BYTES{bail!("configuration file exceeds 1 MiB");}
+    let text=std::str::from_utf8(&raw).map_err(|_|anyhow::anyhow!("invalid configuration encoding"))?;
+    text.parse::<toml::Table>().map_err(|_|anyhow::anyhow!("invalid configuration TOML"))
 }
 // Admission reservation, not an RSS guarantee: includes frame, decoded payload and reply.
 const CONNECTION_RESERVATION_MB: usize = 32;
@@ -58,7 +64,7 @@ impl Loader {
  pub fn load()->Result<Self>{
  let values=match env::var_os("RUSTCACHE_CONFIG") {Some(path)=>read_config_file(std::path::Path::new(&path))?,None=>toml::Table::new()};
  const ALLOWED:&[&str]=&["ADDR","DB","STORAGE_FORMAT","V2_CHUNK_KB","PAGE_CACHE_MB","HOT_CACHE_MB","L1_MAX_ENTRY_KB","L1_WRITE_POLICY","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","RESPONSE_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE","ACTIVE_REQUEST_BUDGET_MB","MEMORY_BUDGET_MB","AUTH_MAX_FAILURES"];
- for (key,value) in &values {if !key.strip_prefix("RUSTCACHE_").is_some_and(|k|ALLOWED.contains(&k)) || !matches!(value,toml::Value::String(_)|toml::Value::Integer(_)){bail!("invalid configuration key or value: {key}");}}
+ for (key,value) in &values {if !key.strip_prefix("RUSTCACHE_").is_some_and(|k|ALLOWED.contains(&k)) || !matches!(value,toml::Value::String(_)|toml::Value::Integer(_)){bail!("invalid configuration key or value");}}
  Ok(Self{values}) }
  fn value(&self,name:&str)->Result<Option<String>>{
     match env::var(name){
@@ -228,6 +234,28 @@ mod tests{
             assert_eq!(values["RUSTCACHE_PAGE_CACHE_MB"].as_integer(),Some(32));
             std::fs::write(&path,"invalid = [")?;
             assert!(read_config_file(&path).is_err());
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);
+        result
+    }
+    #[test]
+    fn configuration_read_is_bounded_and_errors_do_not_echo_contents()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-config-bounded-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        let result=(||->Result<()>{
+            let mut valid=b"RUSTCACHE_PAGE_CACHE_MB = 32\n#".to_vec();
+            valid.resize(MAX_CONFIG_BYTES,b'x');
+            std::fs::write(&path,&valid)?;
+            assert_eq!(read_config_file(&path)?["RUSTCACHE_PAGE_CACHE_MB"].as_integer(),Some(32));
+            valid.push(b'x');
+            std::fs::write(&path,&valid)?;
+            assert_eq!(read_config_file(&path).unwrap_err().to_string(),"configuration file exceeds 1 MiB");
+            std::fs::write(&path,b"RUSTCACHE_DB = \"private-marker-73")?;
+            let error=read_config_file(&path).unwrap_err();
+            assert_eq!(error.to_string(),"invalid configuration TOML");
+            assert!(!format!("{error:?}").contains("private-marker-73"));
+            std::fs::write(&path,[0xff,0xfe])?;
+            assert_eq!(read_config_file(&path).unwrap_err().to_string(),"invalid configuration encoding");
             Ok(())
         })();
         let _=std::fs::remove_file(path);

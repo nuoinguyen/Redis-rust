@@ -1,5 +1,8 @@
 name: Rust MVP CI
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore: ['fix/dev-review-config-hardening']
+  pull_request:
 permissions:
   contents: read
 jobs:

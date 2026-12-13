@@ -1,0 +1,17 @@
+name: Dev review targeted config regression
+on:
+  push:
+    branches: ['fix/dev-review-config-hardening']
+permissions:
+  contents: read
+jobs:
+  config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p rustcache-config
+      - run: cargo check --locked -p rustcache-server --features experimental-v2
