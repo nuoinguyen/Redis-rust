@@ -1,40 +1,19 @@
-name: Dev review paired MSET contention measurement
+name: Dev review V2 staging critical path
 on:
   push:
     branches: ['fix/dev-review-config-hardening']
 permissions:
   contents: read
 jobs:
-  measure:
+  staging:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: 9c3b72140ad890a1b38ee064f5b746589c68bd1d
-          path: baseline
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: 7855c5f856f9f86efbe11ca5686d559c7ca66ab7
-          path: candidate
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build exact paired binaries
-        run: |
-          set -eu
-          test "$(git -C baseline rev-parse HEAD)" = "9c3b72140ad890a1b38ee064f5b746589c68bd1d"
-          test "$(git -C candidate rev-parse HEAD)" = "7855c5f856f9f86efbe11ca5686d559c7ca66ab7"
-          cargo build --locked --release --manifest-path baseline/Cargo.toml --features rustcache-server/experimental-v2 -p rustcache-server
-          cargo build --locked --release --manifest-path candidate/Cargo.toml --features rustcache-server/experimental-v2 -p rustcache-server
-      - name: Paired large MSET and small snapshot reads
-        run: python3 -E -B tests/performance/dev_mset_contention.py --baseline baseline/target/release/rustcache --candidate candidate/target/release/rustcache --output "$RUNNER_TEMP/mset-paired.json"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: dev-mset-contention-paired
-          path: ${{ runner.temp }}/mset-paired.json
-          if-no-files-found: warn
+      - run: cargo test --locked -p rustcache-disk --features experimental-v2 stage_reuses_projection_tables_and_preserves_prior_quota_snapshot
+      - run: cargo test --locked -p rustcache-disk --features experimental-v2 staged_write_snapshot_quota_and_poisoning
+      - run: cargo test --locked -p rustcache-disk --features experimental-v2 chunk_delta_writes_preserve_unchanged_pages
+      - run: cargo test --locked -p rustcache-disk --features experimental-v2 chunk_insert_remove_validate_previous_rows_and_poison_batch

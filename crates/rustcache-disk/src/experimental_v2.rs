@@ -76,6 +76,15 @@ fn entries(changes:&Mutations)->impl Iterator<Item=BorrowedChange<'_>>+Clone{
 }
 fn project<'a>(tx:&WriteTransaction,changes:impl IntoIterator<Item=BorrowedChange<'a>>)->Result<Projection>{
     let h=tx.open_table(HEAD)?;let m=tx.open_table(META)?;
+    project_tables(&h,&m,changes)
+}
+// Reuse already opened write-transaction tables when staging. Quota
+// preflight is still read-only and runs before any data/TTL mutation.
+fn project_tables<'a>(
+    h:&impl ReadableTable<&'static [u8],&'static [u8]>,
+    m:&impl ReadableTable<&'static str,u64>,
+    changes:impl IntoIterator<Item=BorrowedChange<'a>>,
+)->Result<Projection>{
     let before=m.get(USED)?.ok_or_else(||anyhow::anyhow!("missing quota"))?.value();
     let(mut removed,mut added)=(0u64,0u64);
     for(id,new) in changes{
@@ -103,11 +112,14 @@ fn stage<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl IntoIterato
 // whole batch; errors require the caller to abort the entire transaction.
 fn stage_counted<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl IntoIterator<Item=BorrowedChange<'a>>+Clone)->Result<(Stage,ChunkWrites)>{
     ensure!(chunk>0,"invalid chunk size");
-    let projection=project(tx,changes.clone())?;
+    let mut h=tx.open_table(HEAD)?;let mut m=tx.open_table(META)?;
+    let projection=project_tables(&h,&m,changes.clone())?;
     let mut stats=ChunkWrites::default();
     if !projection.fits(quota){return Ok((Stage::QuotaRejected,stats));}
     {
-        let mut h=tx.open_table(HEAD)?;let mut d=tx.open_table(DATA)?;let mut t=tx.open_table(TTL)?;let mut m=tx.open_table(META)?;
+        // Keep HEAD/META open across projection and staging; avoid two
+        // redundant table open/close cycles under the durable writer gate.
+        let mut d=tx.open_table(DATA)?;let mut t=tx.open_table(TTL)?;
         let mut scratch=None;
         for(id,new)in changes{
             // Reuse the first header lookup for equality as well as metadata.
@@ -1579,6 +1591,36 @@ fn backend_trait_contract_v2()->Result<()>{
     assert_eq!(exercise(&v2)?,expected);
     drop(v2);
     assert_eq!(ExperimentalDisk::open(&path,8*1024*1024)?.verify()?,expected);
+    Ok(())
+}
+
+#[test]
+fn stage_reuses_projection_tables_and_preserves_prior_quota_snapshot()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-stage-reuse-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    for chunk in [60*1024,120*1024,240*1024]{
+        let path=root.0.join(format!("{chunk}.redb"));
+        let disk=ExperimentalDisk::create(&path,8*1024*1024,chunk)?;
+        let first=Changes::from([(b"a".to_vec(),Some(value(chunk+1,7,100)))]);
+        let second=Changes::from([(b"b".to_vec(),Some(value(1,9,200)))]);
+        let quota=charge(b"a",chunk+1);
+        let tx=disk.begin()?;
+        assert_eq!(tx.stage(quota,&first)?,Stage::Applied);
+        assert_eq!(tx.stage(quota,&second)?,Stage::QuotaRejected);
+        assert_eq!(tx.metadata(b"b")?,None);
+        assert_eq!(tx.project(&second)?,Projection{before:quota,after:quota+charge(b"b",1)});
+        assert_eq!(tx.metadata(b"a")?.unwrap().expires_ms,Some(100));
+        assert_eq!(tx.stage(quota+charge(b"b",1),&second)?,Stage::Applied);
+        tx.commit()?;
+        let expected=disk.verify()?;
+        assert_eq!(expected.entries,2);assert_eq!(expected.ttl_entries,2);
+        assert_eq!(expected.logical_bytes,quota+charge(b"b",1));
+        drop(disk);
+        let disk=ExperimentalDisk::open(&path,8*1024*1024)?;
+        assert_eq!(disk.verify()?,expected);
+        assert_eq!(disk.read_many(&[b"a",b"b"],0,MAX)?,
+            vec![Some(Arc::new(value(chunk+1,7,100))),Some(Arc::new(value(1,9,200)))]);
+    }
     Ok(())
 }
 
