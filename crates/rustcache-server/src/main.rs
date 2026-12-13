@@ -307,6 +307,64 @@ async fn serve<B:Backend+'static>(settings:rustcache_config::Settings,mut storag
 #[cfg(test)]
 mod lifecycle_tests{
     use super::*;
+    // Exercise the real store and scheduler together, not a mock cleanup.
+    async fn saturated_ttl_quota_contract<B:Backend+'static>(open:impl Fn()->Result<Store<B>>)->Result<()>{
+        let old=vec![42u8;180];
+        let new=vec![91u8;180];
+        let store=Arc::new(open()?);
+        store.mset(&[b"expired".as_slice(),old.as_slice()])?;
+        store.mset(&[b"live".as_slice(),b"keep".as_slice()])?;
+        store.apply_meta(b"expired",|_,_|Ok(rustcache_hybrid::Change::SetExpiry(Some(1),())))?;
+        assert!(store.inspect(b"expired",|e,_|Ok(e.is_none()))?);
+        assert!(store.mset(&[b"new".as_slice(),new.as_slice()]).unwrap_err().to_string().contains("quota"));
+        let work=Arc::new(Semaphore::new(1));
+        let busy=work.clone().acquire_owned().await?;
+        let (stop,rx)=watch::channel(false);
+        let (done_tx,mut done)=tokio::sync::mpsc::unbounded_channel();
+        let cleaner=rustcache_expiration::start_cleaner_with_shutdown({
+            let store=store.clone();
+            move |batch|{
+                let removed=store.cleanup_expired(batch)?;
+                let _=done_tx.send(removed);
+                Ok(removed)
+            }
+        },work.clone(),Duration::from_secs(60),16,rx);
+        // A full worker budget during the immediate tick must not defer
+        // cleanup until the next 60-second period.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(done.try_recv().is_err());
+        assert!(store.mset(&[b"new".as_slice(),new.as_slice()]).is_err());
+        drop(busy);
+        assert_eq!(timeout(Duration::from_secs(3),done.recv()).await?,Some(1));
+        stop.send(true)?;
+        group_worker_result(timeout(Duration::from_secs(3),cleaner).await?)?;
+        assert_eq!(work.available_permits(),1);
+        store.mset(&[b"new".as_slice(),new.as_slice()])?;
+        drop(store);
+        let reopened=open()?;
+        assert!(reopened.inspect(b"expired",|e,_|Ok(e.is_none()))?);
+        assert_eq!(reopened.inspect(b"live",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),b"keep");
+        assert_eq!(reopened.inspect(b"new",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),new.as_slice());
+        let info=String::from_utf8(reopened.info()?)?;
+        assert!(info.lines().any(|l|l=="storage_commit_uncertain:0"));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn v1_saturated_ttl_cleanup_reclaims_quota_and_survives_reopen()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-ttl-quota-v1-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=saturated_ttl_quota_contract(||Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,256,0,false)).await;
+        let _=std::fs::remove_file(path);result
+    }
+    #[cfg(feature="experimental-v2")]
+    #[tokio::test]
+    async fn v2_saturated_ttl_cleanup_reclaims_quota_and_survives_reopen()->Result<()>{
+        let path=std::env::temp_dir().join(format!("rustcache-ttl-quota-v2-{}-{}.redb",std::process::id(),rustcache_expiration::now_ms()));
+        let result=async{
+            drop(rustcache_disk::experimental_v2::ExperimentalDisk::create(&path,8*1024*1024,60*1024)?);
+            saturated_ttl_quota_contract(||Store::open_v2(path.to_str().unwrap(),8*1024*1024,1024*1024,256,0,false)).await
+        }.await;
+        let _=std::fs::remove_file(path);result
+    }
     #[tokio::test]
     async fn configured_worker_exit_is_failure_and_disabled_worker_stays_pending()->Result<()>{
         let mut disabled:Option<tokio::task::JoinHandle<()>>=None;

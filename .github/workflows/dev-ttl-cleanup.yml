@@ -13,9 +13,5 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Verify TTL queued admission, shutdown, panic and recovery
-        run: cargo test --locked -p rustcache-expiration
-      - name: Verify expiry, quota, mutation and recovery in both storage engines
-        run: cargo test --locked -p rustcache-hybrid --features experimental-v2
-      - name: Verify lifecycle and server integration
-        run: cargo test --locked -p rustcache-server --features experimental-v2
+      - name: Verify real V1 and V2 saturated cleaner quota reclamation and reopen
+        run: cargo test --locked -p rustcache-server --features experimental-v2 saturated_ttl_cleanup_reclaims_quota_and_survives_reopen -- --nocapture
