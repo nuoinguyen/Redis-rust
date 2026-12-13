@@ -1,6 +1,9 @@
 # RUSTCACHE_CONFIG=deploy/rustcache.toml; environment overrides; password via RUSTCACHE_PASSWORD or RUSTCACHE_PASSWORD_FILE environment.
 RUSTCACHE_ADDR = "127.0.0.1:6380"
 RUSTCACHE_DB = "rustcache.redb"
+# V2 creation/migration only; existing files retain their stored chunk size.
+# Dev large-write profile, opt in by loading this file with storage format v2.
+RUSTCACHE_V2_CHUNK_KB = 120
 RUSTCACHE_MODE = "hybrid"
 RUSTCACHE_PAGE_CACHE_MB = 64
 RUSTCACHE_HOT_CACHE_MB = 128

@@ -1,33 +1,17 @@
-name: Dev review V2 commit IO chunk settings
+name: Dev review V2 creation profile regression
 on:
   push:
     branches: ['fix/dev-review-config-hardening']
 permissions:
   contents: read
 jobs:
-  measure:
+  profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: 754589f2fbfd4bdb882d74db86a935874c4fae81
-          path: candidate
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build exact restored engine
-        run: |
-          set -eu
-          test "$(git -C candidate rev-parse HEAD)" = "754589f2fbfd4bdb882d74db86a935874c4fae81"
-          cargo build --locked --release --manifest-path candidate/Cargo.toml --features rustcache-server/experimental-v2 -p rustcache-server
-      - name: Compare existing V2 chunk sizes under identical durable writes
-        run: python3 -E -B tests/performance/dev_v2_commit_chunk_matrix.py --binary candidate/target/release/rustcache --output "$RUNNER_TEMP/v2-commit-chunks.json"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: dev-v2-commit-chunk-matrix
-          path: ${{ runner.temp }}/v2-commit-chunks.json
-          if-no-files-found: warn
+      - run: cargo build --locked -p rustcache-server --features experimental-v2
+      - run: python3 -E -B tests/performance/dev_v2_creation_profile.py
