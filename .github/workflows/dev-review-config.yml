@@ -1,16 +1,40 @@
-name: Dev review targeted MSET critical section
+name: Dev review paired MSET contention measurement
 on:
   push:
     branches: ['fix/dev-review-config-hardening']
 permissions:
   contents: read
 jobs:
-  config:
+  measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 9c3b72140ad890a1b38ee064f5b746589c68bd1d
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 7855c5f856f9f86efbe11ca5686d559c7ca66ab7
+          path: candidate
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p rustcache-hybrid --features experimental-v2 mset
+      - name: Build exact paired binaries
+        run: |
+          set -eu
+          test "$(git -C baseline rev-parse HEAD)" = "9c3b72140ad890a1b38ee064f5b746589c68bd1d"
+          test "$(git -C candidate rev-parse HEAD)" = "7855c5f856f9f86efbe11ca5686d559c7ca66ab7"
+          cargo build --locked --release --manifest-path baseline/Cargo.toml --features rustcache-server/experimental-v2 -p rustcache-server
+          cargo build --locked --release --manifest-path candidate/Cargo.toml --features rustcache-server/experimental-v2 -p rustcache-server
+      - name: Paired large MSET and small snapshot reads
+        run: python3 -E -B tests/performance/dev_mset_contention.py --baseline baseline/target/release/rustcache --candidate candidate/target/release/rustcache --output "$RUNNER_TEMP/mset-paired.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev-mset-contention-paired
+          path: ${{ runner.temp }}/mset-paired.json
+          if-no-files-found: warn

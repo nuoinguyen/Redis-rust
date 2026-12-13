@@ -1,0 +1,3 @@
+# Dev MSET paired evidence
+
+Targeted critical-section fix 7855c5f856f9f86efbe11ca5686d559c7ca66ab7 passed five V1/V2 MSET regressions in run 49077682356, including eviction on/off and duplicate payload behavior. Compare only the affected path against 9c3b72140ad890a1b38ee064f5b746589c68bd1d, alternating exact release binaries on one runner, three paired trials per V1/V2. Concurrent MGET checks two marker keys for atomic snapshots while MSET writes 4 MiB payload plus marker keys. Verify final four values after reopen. Report median per-trial throughput and P99; shared runner results diagnostic only, no performance acceptance threshold. No repeat of old workload or old image soak. No new engine changes or promotion; original develop remains frozen.
