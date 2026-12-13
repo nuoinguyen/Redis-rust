@@ -81,6 +81,7 @@ async fn collect(first:Request,rx:&mut mpsc::Receiver<Request>,pending:&mut Opti
     let mut size=first.size();
     let deadline=match collection{Collection::Fixed(w)=>Some(first.enqueued+w),Collection::Adaptive=>None};
     let mut group=vec![first];
+    let mut yielded=false;
     while group.len()<MAX_GROUP {
         // Drain already queued work even when its collection deadline elapsed.
         // Adaptive mode never sleeps to fill a group: the backlog determines
@@ -90,6 +91,13 @@ async fn collect(first:Request,rx:&mut mpsc::Receiver<Request>,pending:&mut Opti
             Err(mpsc::error::TryRecvError::Disconnected)=>break,
             Err(mpsc::error::TryRecvError::Empty)=>match deadline{
                 Some(d) if Instant::now()<d=>match timeout_at(d,rx.recv()).await{Ok(Some(r))=>r,_=>break},
+                None if group.len()==1 && !yielded=>{
+                    // One cooperative scheduling opportunity for concurrent
+                    // producers; no collection timer and no repeated yielding.
+                    yielded=true;
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 _=>break
             }
         };
@@ -201,6 +209,29 @@ mod tests{
         drop(batch);assert_eq!(budget.available_permits(),ADMITTED_BYTES-MAX_VALUE);
         let batch=collect(pending.take().unwrap(),&mut rx,&mut pending,Collection::Adaptive).await;
         assert_eq!(batch.len(),1);drop(batch);
+        assert_eq!(budget.available_permits(),ADMITTED_BYTES);
+    }
+    #[tokio::test]
+    async fn adaptive_singleton_yield_collects_newly_queued_work_once(){
+        use std::{future::Future,task::{Context,Poll,Waker}};
+        let budget=Arc::new(Semaphore::new(ADMITTED_BYTES));
+        let (tx,mut rx)=mpsc::channel(QUEUE);
+        let mut pending=None;
+        let mut future=Box::pin(collect(request(&budget,1),&mut rx,&mut pending,Collection::Adaptive));
+        let mut cx=Context::from_waker(Waker::noop());
+        assert!(matches!(future.as_mut().poll(&mut cx),Poll::Pending));
+        tx.try_send(request(&budget,1)).ok().unwrap();
+        let batch=match future.as_mut().poll(&mut cx){Poll::Ready(batch)=>batch,Poll::Pending=>panic!("repeated yield")};
+        drop(future);
+        assert_eq!(batch.len(),2);
+        assert!(pending.is_none());
+        drop(batch);
+        assert_eq!(budget.available_permits(),ADMITTED_BYTES);
+        let mut future=Box::pin(collect(request(&budget,1),&mut rx,&mut pending,Collection::Adaptive));
+        assert!(matches!(future.as_mut().poll(&mut cx),Poll::Pending));
+        let batch=match future.as_mut().poll(&mut cx){Poll::Ready(batch)=>batch,Poll::Pending=>panic!("singleton yielded twice")};
+        assert_eq!(batch.len(),1);
+        drop(batch);
         assert_eq!(budget.available_permits(),ADMITTED_BYTES);
     }
     #[tokio::test]

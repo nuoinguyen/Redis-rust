@@ -1,0 +1,38 @@
+name: Dev adaptive singleton scheduling tail experiment
+on:
+  push:
+    branches: ['experiment/v2-adaptive-tail-yield']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 0853765507b2cd520dc06dc6be3326ff514d9f96
+          path: baseline
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Preflight benchmark
+        run: python3 -E -B tests/performance/dev_adaptive_tail.py --help
+      - name: Verify group admission, deadline, fatal-state and singleton contracts
+        run: cargo test --locked -p rustcache-core
+      - name: Build both exact V2 engines
+        run: |
+          test "$(git -C baseline rev-parse HEAD)" = "0853765507b2cd520dc06dc6be3326ff514d9f96"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cargo build --locked --release --manifest-path baseline/Cargo.toml -p rustcache-server --features experimental-v2
+          cargo build --locked --release -p rustcache-server --features experimental-v2
+      - name: Paired adaptive-only tail latency experiment
+        run: python3 -E -B tests/performance/dev_adaptive_tail.py --baseline baseline/target/release/rustcache --candidate target/release/rustcache --output "$RUNNER_TEMP/adaptive-tail.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: adaptive-tail-experiment
+          path: ${{ runner.temp }}/adaptive-tail.json
+          if-no-files-found: warn
