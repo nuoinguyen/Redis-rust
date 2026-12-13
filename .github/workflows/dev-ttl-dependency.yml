@@ -1,0 +1,45 @@
+name: Dev TTL exact-candidate dependency and base signature
+on:
+  push:
+    branches: ['experiment/dev-ttl-runtime-closure']
+permissions:
+  contents: read
+jobs:
+  runtime-signature:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22 # v4.1.0
+        with:
+          cosign-release: 'v3.1.3'
+      - name: Verify exact Distroless upstream signature
+        run: python3 -B tests/acceptance/verify_runtime_signature.py --recipe deploy/Dockerfile.v2 --output "$RUNNER_TEMP/v2-runtime-signature"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev-ttl-runtime-signature
+          path: ${{ runner.temp }}/v2-runtime-signature/
+          if-no-files-found: error
+  rustsec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned RustSec scanner
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit exact candidate lockfile
+        run: python3 tests/acceptance/dependency_audit.py --candidate . --sha "b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c" --output "$RUNNER_TEMP/v2-rustsec"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev-ttl-rustsec-evidence
+          path: ${{ runner.temp }}/v2-rustsec/
+          if-no-files-found: error

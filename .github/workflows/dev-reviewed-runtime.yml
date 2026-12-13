@@ -1,7 +1,6 @@
 name: Dev TTL exact-source physical runtime and soak
 on:
-  push:
-    branches: ['experiment/dev-ttl-runtime-closure']
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
