@@ -1,7 +1,6 @@
 name: Dev review V2 staging paired latency
 on:
-  push:
-    branches: ['fix/dev-review-config-hardening']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
