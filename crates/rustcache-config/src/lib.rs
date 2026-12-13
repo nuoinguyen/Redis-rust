@@ -2,7 +2,7 @@ use anyhow::{bail,Context,Result};
 use std::{env,io::Read,path::PathBuf,sync::Arc,time::Duration};
 // Nonblocking open prevents a replacement FIFO from hanging startup
 // between the pathname preflight and descriptor validation on Unix.
-fn open_password_file(path:&std::path::Path)->Result<std::fs::File>{
+fn open_regular_file(path:&std::path::Path,kind:&str)->Result<std::fs::File>{
     let mut options=std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -10,9 +10,23 @@ fn open_password_file(path:&std::path::Path)->Result<std::fs::File>{
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file=options.open(path).map_err(|_|anyhow::anyhow!("cannot open password file"))?;
-    if !file.metadata().map_err(|_|anyhow::anyhow!("cannot inspect password file"))?.is_file(){bail!("password file must be regular");}
+    let file=options.open(path).map_err(|_|anyhow::anyhow!("cannot open {kind} file"))?;
+    if !file.metadata().map_err(|_|anyhow::anyhow!("cannot inspect {kind} file"))?.is_file(){bail!("{kind} file must be regular");}
     Ok(file)
+}
+fn open_password_file(path:&std::path::Path)->Result<std::fs::File>{
+    open_regular_file(path,"password")
+}
+fn read_config_file(path:&std::path::Path)->Result<toml::Table>{
+    // Like the secret loader, reject special files before opening and
+    // recheck the opened descriptor. A FIFO must not hang service startup.
+    if !std::fs::metadata(path).context("cannot inspect configuration file")?.is_file(){
+        bail!("configuration file must be regular");
+    }
+    let mut file=open_regular_file(path,"configuration")?;
+    let mut raw=String::new();
+    file.read_to_string(&mut raw).context("cannot read configuration file")?;
+    Ok(raw.parse::<toml::Table>()?)
 }
 // Admission reservation, not an RSS guarantee: includes frame, decoded payload and reply.
 const CONNECTION_RESERVATION_MB: usize = 32;
@@ -42,7 +56,7 @@ pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usiz
 pub struct Loader { values:toml::Table }
 impl Loader {
  pub fn load()->Result<Self>{
- let values=match env::var_os("RUSTCACHE_CONFIG") {Some(path)=>std::fs::read_to_string(path)?.parse::<toml::Table>()?,None=>toml::Table::new()};
+ let values=match env::var_os("RUSTCACHE_CONFIG") {Some(path)=>read_config_file(std::path::Path::new(&path))?,None=>toml::Table::new()};
  const ALLOWED:&[&str]=&["ADDR","DB","STORAGE_FORMAT","V2_CHUNK_KB","PAGE_CACHE_MB","HOT_CACHE_MB","L1_MAX_ENTRY_KB","L1_WRITE_POLICY","MODE","LOGICAL_QUOTA_MB","PHYSICAL_HIGH_WATER_MB","DISK_RESERVE_MB","DISK_EVICTION","METRICS_ADDR","CLEANUP_MS","CLEANUP_BATCH","MAX_CONNECTIONS","MAX_WORK","CONNECTION_BUDGET_MB","FRAME_TIMEOUT_MS","RESPONSE_TIMEOUT_MS","MEMORY_HIGH_MB","MEMORY_LOW_MB","MEMORY_SAMPLE_FILE","GROUP_COMMIT_US","GROUP_COMMIT_MODE","ACTIVE_REQUEST_BUDGET_MB","MEMORY_BUDGET_MB","AUTH_MAX_FAILURES"];
  for (key,value) in &values {if !key.strip_prefix("RUSTCACHE_").is_some_and(|k|ALLOWED.contains(&k)) || !matches!(value,toml::Value::String(_)|toml::Value::Integer(_)){bail!("invalid configuration key or value: {key}");}}
  Ok(Self{values}) }
@@ -193,6 +207,31 @@ mod tests{
         assert!(result?);
         thread.join().expect("open worker panicked");
         Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn configuration_loader_rejects_special_files_and_reads_regular_toml()->Result<()>{
+        use std::os::unix::ffi::OsStrExt;
+        let path=std::env::temp_dir().join(format!("rustcache-config-file-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        let raw=std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        if unsafe{libc::mkfifo(raw.as_ptr(),0o600)}!=0{return Err(std::io::Error::last_os_error().into());}
+        let (tx,rx)=std::sync::mpsc::channel();
+        let target=path.clone();
+        let thread=std::thread::spawn(move||{let _=tx.send(read_config_file(&target).is_err());});
+        let result=rx.recv_timeout(Duration::from_secs(2));
+        std::fs::remove_file(&path)?;
+        assert!(result?);
+        thread.join().expect("configuration worker panicked");
+        let result=(||->Result<()>{
+            std::fs::write(&path,"RUSTCACHE_PAGE_CACHE_MB = 32\n")?;
+            let values=read_config_file(&path)?;
+            assert_eq!(values["RUSTCACHE_PAGE_CACHE_MB"].as_integer(),Some(32));
+            std::fs::write(&path,"invalid = [")?;
+            assert!(read_config_file(&path).is_err());
+            Ok(())
+        })();
+        let _=std::fs::remove_file(path);
+        result
     }
     #[test]
     fn memory_plan_preserves_defaults_and_bounds(){
