@@ -18,6 +18,8 @@ jobs:
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Preflight benchmark imports before compiling
+        run: python3 -E -B tests/performance/dev_redis8_durable.py --help
       - name: Build exact RustCache V2 candidate
         run: cargo build --locked --release --manifest-path candidate/Cargo.toml -p rustcache-server --features experimental-v2
       - name: Build checksum-pinned Redis 8.0.0 core

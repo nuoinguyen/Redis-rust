@@ -5,7 +5,7 @@ import argparse,concurrent.futures,hashlib,json,math,os,pathlib,platform,random,
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 import support
 from support import Client
-from compare_ci import redis,stop,info
+from performance.compare_ci import redis,stop,info
 SHA="0853765507b2cd520dc06dc6be3326ff514d9f96"
 VERSION="8.0.0"
 KEYS=256

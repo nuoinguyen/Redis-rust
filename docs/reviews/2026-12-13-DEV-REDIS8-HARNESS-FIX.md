@@ -1,0 +1,3 @@
+# Redis 8.0 harness correction
+
+Run 49086932756 built both exact source engines successfully but did not execute workloads: inserting tests/ at sys.path[0] shadowed performance/compare_ci.py with the top-level entry-point module. Use explicit performance.compare_ci import and run --help before expensive builds. No engine changes, no benchmark results claimed from failed run. Retry only the incomplete comparison.
