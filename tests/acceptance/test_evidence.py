@@ -23,9 +23,17 @@ class EvidenceTests(unittest.TestCase):
                 p.write_text(json.dumps(x))
                 with self.assertRaises(ValueError):validate_soak(p,sha)
     def test_memory_and_latency(self):
-        x={'limit_bytes':100,'swap_limit_bytes':0,'peak_bytes':104,'current_bytes':99,'events':{}}
+        x={'limit_bytes':100,'swap_limit_bytes':0,'peak_bytes':104,'current_bytes':99,'events':{'oom':0,'oom_kill':0}}
         accounting(x,100,4)
         with self.assertRaises(ValueError):accounting(x,100,0)
+        for events in ({},{'oom':0},{'oom_kill':0},[],{'oom':False,'oom_kill':0},
+                       {'oom':0,'oom_kill':0.0},{'oom':0,'oom_kill':0,'oom_group_kill':1}):
+            with self.subTest(events=events),self.assertRaises(ValueError):
+                accounting(dict(x,events=events),100,4)
+        for key,value in (('current_bytes',True),('peak_bytes',104.0)):
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                accounting(dict(x,**{key:value}),100,4)
+        accounting(dict(x,events={'oom':0,'oom_kill':0,'oom_group_kill':0}),100,4)
         x['events']['oom_kill']=1
         with self.assertRaises(ValueError):accounting(x,100,4)
         with self.assertRaises(ValueError):latency({'p50_ms':2,'p95_ms':1,'p99_ms':3})

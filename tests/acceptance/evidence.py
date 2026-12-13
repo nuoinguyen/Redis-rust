@@ -15,8 +15,13 @@ def latency(row,count=None):
     if 'max_ms' in row:require(math.isfinite(row['max_ms']) and row['max_ms']>=vals[-1],'invalid max latency')
 def accounting(row,limit,tolerance):
     equal(row['limit_bytes'],limit,'memory limit');equal(row['swap_limit_bytes'],0,'swap limit')
+    require(all(type(row[k]) is int for k in ('current_bytes','peak_bytes')),'memory counters must be integers')
     require(0<row['current_bytes']<=row['peak_bytes']<=limit+tolerance,'memory accounting exceeds policy')
-    for k in ('oom','oom_kill','oom_group_kill'):equal(row['events'].get(k,0),0,k)
+    events=row['events']
+    require(type(events) is dict and {'oom','oom_kill'}<=events.keys(),'missing required OOM counters')
+    for k in ('oom','oom_kill'):equal(events[k],0,k)
+    # Older kernels may omit the optional group-kill counter.
+    if 'oom_group_kill' in events:equal(events['oom_group_kill'],0,'oom_group_kill')
 def matrix(rows,key,expected):
     keys=[tuple(row[k] for k in key) for row in rows]
     require(len(keys)==len(expected) and set(keys)==expected,'missing, duplicate or unexpected matrix cases')

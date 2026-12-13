@@ -68,8 +68,13 @@ def check_accounting(data,limit,overshoot):
     assert data['limit_bytes']==limit and data['swap_limit_bytes']==0,data
     assert 0<data['current_bytes']<=limit+overshoot,data
     assert 0<data['peak_bytes']<=limit+overshoot,data
+    events=data['events']
+    # Missing required counters are not evidence of zero OOM events.
+    if type(events) is not dict or not {'oom','oom_kill'}<=events.keys():
+        raise ValueError('missing required OOM counters')
     for event in ('oom','oom_kill','oom_group_kill'):
-        assert data['events'].get(event,0)==0,data
+        if event in events and (type(events[event]) is not int or events[event]!=0):
+            raise ValueError('invalid or nonzero memory event: '+event)
 
 def run(args):
     dataset=args.dataset_mib;memory=args.memory_mib

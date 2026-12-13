@@ -76,7 +76,7 @@ class GateTests(unittest.TestCase):
         rows[0]=rows[1]
         with self.assertRaises(ValueError):tuning(rows,2,64,128,64)
     def test_mixed_detail_rejects_inconsistent_worker_and_sample_evidence(self):
-        mem={'limit_bytes':256*MIB,'swap_limit_bytes':0,'current_bytes':32*MIB,'peak_bytes':64*MIB,'events':{}}
+        mem={'limit_bytes':256*MIB,'swap_limit_bytes':0,'current_bytes':32*MIB,'peak_bytes':64*MIB,'events':{'oom':0,'oom_kill':0}}
         disk={'file_length_bytes':128*MIB,'allocated_file_bytes':96*MIB,'filesystem_available_bytes':2048*MIB}
         rows=[{'worker':w,'rounds':32,'operations':288,'max_ms':10,'total_ms':100,
                'revisions':list(range(17,33))} for w in range(4)]
