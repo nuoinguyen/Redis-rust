@@ -22,6 +22,25 @@ class EvidenceTests(unittest.TestCase):
                       {'sha':sha,'complete':True,'workers':4,'verified_records':77,'kill_exit_code':137,'duration_requested_seconds':15}):
                 p.write_text(json.dumps(x))
                 with self.assertRaises(ValueError):validate_soak(p,sha)
+    def test_live_memory_sampling_matches_evidence_contract(self):
+        import sys
+        from unittest.mock import patch
+        sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
+        from performance import dataset_stress as runner
+        calls=[]
+        def docker(*args):
+            name=args[-1].rsplit('/',1)[-1]
+            calls.append(name)
+            return {'memory.current':'90','memory.peak':'100','memory.max':'128',
+                    'memory.swap.max':'0','memory.events':'oom 0\noom_kill 0'}[name]
+        with patch.object(runner,'docker',side_effect=docker):
+            sample=runner.accounting('test-container')
+        self.assertEqual(calls,['memory.current','memory.peak','memory.max','memory.swap.max','memory.events'])
+        runner.check_accounting(sample,128,0)
+        accounting(sample,128,0)
+        bad=dict(sample,current_bytes=101)
+        with self.assertRaises(ValueError):runner.check_accounting(bad,128,0)
+        with self.assertRaises(ValueError):accounting(bad,128,0)
     def test_memory_and_latency(self):
         x={'limit_bytes':100,'swap_limit_bytes':0,'peak_bytes':104,'current_bytes':99,'events':{'oom':0,'oom_kill':0}}
         accounting(x,100,4)

@@ -42,8 +42,10 @@ def accounting(cid,native=False):
             raise ValueError('incomplete native memory telemetry')
         return dict(fields,events=events)
     def read(name):return docker('exec',cid,'cat','/sys/fs/cgroup/'+name)
-    return {'peak_bytes':int(read('memory.peak')),
-            'current_bytes':int(read('memory.current')),
+    # Sample current before the cumulative peak, as in the native probe.
+    # Separate cgroup reads are not an atomic snapshot.
+    return {'current_bytes':int(read('memory.current')),
+            'peak_bytes':int(read('memory.peak')),
             'limit_bytes':int(read('memory.max')),
             'swap_limit_bytes':int(read('memory.swap.max')),
             'events':{k:int(v) for k,v in (line.split() for line in read('memory.events').splitlines())}}
@@ -66,8 +68,8 @@ def check_accounting(data,limit,overshoot):
     # https://docs.kernel.org/admin-guide/cgroup-v2.html
     # This explicit test-policy tolerance is NOT a kernel guarantee.
     assert data['limit_bytes']==limit and data['swap_limit_bytes']==0,data
-    assert 0<data['current_bytes']<=limit+overshoot,data
-    assert 0<data['peak_bytes']<=limit+overshoot,data
+    if not 0<data['current_bytes']<=data['peak_bytes']<=limit+overshoot:
+        raise ValueError('inconsistent or out-of-policy memory current/peak sample')
     events=data['events']
     # Missing required counters are not evidence of zero OOM events.
     if type(events) is not dict or not {'oom','oom_kill'}<=events.keys():

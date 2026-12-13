@@ -22,14 +22,22 @@ fn events(input:&str)->Result<BTreeMap<String,u64>>{
     ensure!(out.contains_key("oom")&&out.contains_key("oom_kill"),"required memory events missing");
     Ok(out)
 }
-fn memory()->Result<()>{
-    let fields=[("peak_bytes","memory.peak"),("current_bytes","memory.current"),
+fn memory_values(mut sample:impl FnMut(&str)->Result<String>)->Result<Vec<(&'static str,u64)>>{
+    // The cgroup peak is cumulative (unless reset externally). Read current
+    // first so concurrent allocation cannot make a valid peak look smaller
+    // than current. This is an ordered sample, not an atomic snapshot.
+    let fields=[("current_bytes","memory.current"),("peak_bytes","memory.peak"),
         ("limit_bytes","memory.max"),("swap_limit_bytes","memory.swap.max")];
     let mut values=Vec::with_capacity(fields.len());
     for (key,file) in fields {
-        let value=read(&format!("/sys/fs/cgroup/{file}"))?.trim().parse::<u64>()?;
+        let value=sample(file)?.trim().parse::<u64>()?;
         values.push((key,value));
     }
+    ensure!(values[0].1<=values[1].1,"inconsistent memory current/peak sample");
+    Ok(values)
+}
+fn memory()->Result<()>{
+    let values=memory_values(|file|read(&format!("/sys/fs/cgroup/{file}")))?;
     let counters=events(&read("/sys/fs/cgroup/memory.events")?)?;
     for (key,value) in values{println!("{key}={value}");}
     for (key,value) in counters{println!("event.{key}={value}");}
@@ -64,6 +72,22 @@ pub(crate) fn run(operation:&str)->Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn memory_sampling_order_and_inconsistent_peak(){
+        let mut calls=Vec::new();
+        let sample=memory_values(|name|{
+            calls.push(name.to_owned());
+            Ok(match name{
+                "memory.current"=>"90","memory.peak"=>"100",
+                "memory.max"=>"128","memory.swap.max"=>"0",
+                _=>unreachable!(),
+            }.to_owned())
+        }).unwrap();
+        assert_eq!(calls,["memory.current","memory.peak","memory.max","memory.swap.max"]);
+        assert_eq!(sample[0],("current_bytes",90));
+        assert_eq!(sample[1],("peak_bytes",100));
+        assert!(memory_values(|name|Ok(if name=="memory.current"{"101"}else{"100"}.to_owned())).is_err());
+    }
     #[test]
     fn event_contract(){
         let x=events("low 0\nhigh 2\noom 0\noom_kill 0\noom_group_kill 0\n").unwrap();
