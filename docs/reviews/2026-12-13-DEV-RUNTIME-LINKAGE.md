@@ -1,0 +1,3 @@
+# Exact new candidate security linkage evidence
+
+Register artifact 16663871638 produced successfully during run 49084689599, while the 1800-second soak is still executing. Analyze the new image sha256:d54add60b56c5330efd9dd93042f30267fa53727654a1813e927b7ab69c92297 from candidate 0853765507b2cd520dc06dc6be3326ff514d9f96, not the frozen historical binary. Reuse previously verified static linkage procedure; bind new archive, register, scan, build messages and symbol table. Findings stay pending; no automatic NOT_AFFECTED claim, no scanner ignores and no release approval. No repeat soak, image rebuild, or old tests. Parallel evidence only.

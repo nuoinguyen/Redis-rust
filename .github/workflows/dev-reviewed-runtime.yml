@@ -1,4 +1,4 @@
-name: Dev reviewed exact-image advisory register and soak
+name: Dev reviewed exact-image linkage review
 on:
   push:
     branches: ['experiment/dev-reviewed-runtime-closure']
@@ -6,9 +6,9 @@ permissions:
   contents: read
   actions: read
 jobs:
-  soak:
+  review:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -18,35 +18,29 @@ jobs:
           ref: 0853765507b2cd520dc06dc6be3326ff514d9f96
           path: candidate
           persist-credentials: false
-      - name: Verify producer and download exact image
+      - name: Verify exact image and register producer artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49083746042" > "$RUNNER_TEMP/run.json"
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49083746042/jobs" > "$RUNNER_TEMP/jobs.json"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16663701649" > "$RUNNER_TEMP/artifact.json"
-          python3 - "$RUNNER_TEMP" "$GITHUB_REPOSITORY" <<'PY'
-          import json,pathlib,sys
-          p=pathlib.Path(sys.argv[1])
-          r=json.loads((p/"run.json").read_bytes());j=json.loads((p/"jobs.json").read_bytes());a=json.loads((p/"artifact.json").read_bytes())
-          assert r["head_sha"]=="e42489925dfc4ddde197bdd67622be628f423175" and r["run_attempt"]==1 and r["conclusion"]=="success" and r["head_repository"]["full_name"]==sys.argv[2]
-          assert any(x["id"]==150984357921 and x["conclusion"]=="success" for x in j["jobs"])
-          assert a["id"]==16663701649 and a["workflow_run"]["id"]==49083746042 and not a["expired"] and a["digest"]=="sha256:a8d55dbc8b2acb22d3641ee6c2c53931848a57251c96c3547364440020e0cbbe"
+          for spec in '49083746042 16663701649 a8d55dbc8b2acb22d3641ee6c2c53931848a57251c96c3547364440020e0cbbe dev-reviewed-physical-runtime final e42489925dfc4ddde197bdd67622be628f423175' '49084689599 16663871638 b2bfc751f344d6925a6bf77288b09edd17042d4d5a4a68ad88c709bb2c2b60df dev-reviewed-advisory-register register df62bdb4c26d53620bb737a85d1f70e87bc6ac86'; do
+            set -- $spec
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$2" > "$RUNNER_TEMP/$5-meta.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1" > "$RUNNER_TEMP/$5-run.json"
+            python3 - "$RUNNER_TEMP/$5-meta.json" "$RUNNER_TEMP/$5-run.json" "$1" "$2" "$3" "$4" "$6" <<'PY'
+          import json,sys
+          a=json.load(open(sys.argv[1]));r=json.load(open(sys.argv[2]))
+          assert a["id"]==int(sys.argv[4]) and a["name"]==sys.argv[6] and not a["expired"]
+          assert a["digest"]=="sha256:"+sys.argv[5] and a["workflow_run"]["id"]==int(sys.argv[3])
+          assert r["id"]==int(sys.argv[3]) and r["head_sha"]==sys.argv[7] and r["run_attempt"]==1
           PY
-          gh run download 49083746042 --repo "$GITHUB_REPOSITORY" --name dev-reviewed-physical-runtime --dir "$RUNNER_TEMP/producer"
-      - name: Exact-image advisory register
-        run: python3 -E -B tests/acceptance/dev_runtime_soak.py --candidate candidate --producer "$RUNNER_TEMP/producer" --output "$RUNNER_TEMP/register" --register-only
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dev-reviewed-advisory-register
-          path: ${{ runner.temp }}/register/
-          if-no-files-found: error
-      - name: Soak retained scanned image for 1800 seconds without rebuild
-        run: python3 -E -B tests/acceptance/dev_runtime_soak.py --candidate candidate --producer "$RUNNER_TEMP/producer" --output "$RUNNER_TEMP/soak"
+            gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$4" --dir "$RUNNER_TEMP/$5"
+          done
+      - name: Static linkage review on exact new archive
+        run: PYTHONPATH="$GITHUB_WORKSPACE/candidate/tests/acceptance" python3 -B tests/acceptance/dev_runtime_linkage_review.py --candidate candidate --final "$RUNNER_TEMP/final" --handoff "$RUNNER_TEMP/register" --output "$RUNNER_TEMP/linkage"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dev-reviewed-exact-image-soak
-          path: ${{ runner.temp }}/soak/
+          name: dev-reviewed-linkage-evidence
+          path: ${{ runner.temp }}/linkage/
           if-no-files-found: warn
