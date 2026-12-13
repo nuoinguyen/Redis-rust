@@ -1,7 +1,6 @@
 name: Dev adaptive singleton scheduling tail experiment
 on:
-  push:
-    branches: ['experiment/v2-adaptive-tail-yield']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
