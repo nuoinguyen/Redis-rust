@@ -1,7 +1,6 @@
 name: Dev reviewed exact-candidate dependency and base signature
 on:
-  push:
-    branches: ['experiment/dev-reviewed-runtime-closure']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
