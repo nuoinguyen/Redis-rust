@@ -1,0 +1,21 @@
+name: Dev TTL cleanup admission regression
+on:
+  push:
+    branches: ['fix/dev-ttl-cleanup-starvation']
+permissions:
+  contents: read
+jobs:
+  ttl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify TTL queued admission, shutdown, panic and recovery
+        run: cargo test --locked -p rustcache-expiration
+      - name: Verify expiry, quota, mutation and recovery in both storage engines
+        run: cargo test --locked -p rustcache-hybrid --features experimental-v2
+      - name: Verify lifecycle and server integration
+        run: cargo test --locked -p rustcache-server --features experimental-v2

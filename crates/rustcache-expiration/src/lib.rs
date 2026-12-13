@@ -29,14 +29,30 @@ async fn run_cleaner<F>(cleanup:F,work:Arc<Semaphore>,period:Duration,batch:usiz
             _=wait_stop(&mut stop)=>return Ok(()),
             _=ticker.tick()=>{},
         }
-        if let Ok(permit)=work.clone().try_acquire_owned(){
-            let f=cleanup.clone();
-            match tokio::task::spawn_blocking(move||{let _permit=permit;f(batch)}).await{
-                Ok(Ok(_))=>{},
-                Ok(Err(e))=>eprintln!("ttl cleanup failed: {e}"),
-                Err(e)=>{eprintln!("ttl task failed: {e}");return Err("TTL cleanup blocking task failed");}
-            }
+        // Queue exactly one cleanup admission rather than dropping every
+        // busy tick. Tokio's semaphore hands the next released slot to this
+        // waiter; ordinary try_acquire callers cannot steal that slot.
+        // Shutdown cancels the wait, not an already dispatched transaction.
+        let permit=tokio::select!{biased;
+            _=wait_stop(&mut stop)=>return Ok(()),
+            result=work.clone().acquire_owned()=>match result{
+                Ok(permit)=>permit,
+                Err(_)=>return Err("TTL cleanup work semaphore closed"),
+            },
+        };
+        if stop.as_ref().is_some_and(|rx|*rx.borrow()||rx.has_changed().is_err()){
+            return Ok(());
         }
+        let f=cleanup.clone();
+        match tokio::task::spawn_blocking(move||{let _permit=permit;f(batch)}).await{
+            Ok(Ok(_))=>{},
+            Ok(Err(e))=>eprintln!("ttl cleanup failed: {e}"),
+            Err(e)=>{eprintln!("ttl task failed: {e}");return Err("TTL cleanup blocking task failed");}
+        }
+        // Avoid an immediate catch-up batch after prolonged saturation.
+        // At most one cleanup is queued or executing; retain the period
+        // as the minimum gap between dispatch opportunities.
+        ticker.reset();
     }
 }
 
@@ -79,6 +95,40 @@ mod tests{
             assert_eq!(calls.load(Ordering::SeqCst),1);
             assert_eq!(work.available_permits(),1);
         }
+    }
+    #[tokio::test]
+    async fn saturated_tick_queues_one_cleanup_and_runs_when_slot_released(){
+        let work=Arc::new(Semaphore::new(1));
+        let busy=work.clone().acquire_owned().await.unwrap();
+        let (stop,rx)=watch::channel(false);
+        let (tx,mut done)=tokio::sync::mpsc::unbounded_channel();
+        let task=start_cleaner_with_shutdown(move |batch|{tx.send(batch).unwrap();Ok(0)},work.clone(),Duration::from_secs(60),3,rx);
+        // The immediate first interval tick cannot obtain the occupied
+        // slot. A long period rules out a second tick rescuing the test.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(done.try_recv().is_err());
+        drop(busy);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2),done.recv()).await.unwrap(),Some(3));
+        stop.send(true).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2),task).await.unwrap().unwrap(),Ok(()));
+        assert_eq!(work.available_permits(),1);
+        assert!(done.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn shutdown_cancels_queued_cleanup_without_dispatch(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let work=Arc::new(Semaphore::new(1));
+        let busy=work.clone().acquire_owned().await.unwrap();
+        let calls=Arc::new(AtomicUsize::new(0));
+        let (stop,rx)=watch::channel(false);
+        let task=start_cleaner_with_shutdown({let calls=calls.clone();move |_|{calls.fetch_add(1,Ordering::SeqCst);Ok(0)}},work.clone(),Duration::from_secs(60),1,rx);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.send(true).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2),task).await.unwrap().unwrap(),Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst),0);
+        assert_eq!(work.available_permits(),0);
+        drop(busy);
+        assert_eq!(work.available_permits(),1);
     }
     #[tokio::test]
     async fn recoverable_cleanup_error_does_not_stop_worker(){

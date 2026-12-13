@@ -1,5 +1,8 @@
 name: Rust MVP CI
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore: ['fix/dev-ttl-cleanup-starvation']
+  pull_request:
 permissions:
   contents: read
 jobs:
