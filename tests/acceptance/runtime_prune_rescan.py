@@ -24,10 +24,10 @@ def inventory(raw):
     require(all(packages.get(key[0])==v['PkgName'] for key,v in findings.items()),'advisory package mismatch')
     return packages,findings
 
-def compare(before,after):
+def compare(before,after,*,targets=TARGETS):
     old,oldfind=inventory(before);new,newfind=inventory(after)
-    removed={key for key,name in old.items() if name in TARGETS}
-    require({old[key] for key in removed}==TARGETS,'missing target packages in parent')
+    removed={key for key,name in old.items() if name in targets}
+    require({old[key] for key in removed}==targets,'missing target packages in parent')
     require(new=={key:name for key,name in old.items() if key not in removed},'unexpected package inventory delta')
     expected={key:v for key,v in oldfind.items() if key[0] not in removed}
     require(newfind==expected,'unexpected advisory delta for retained packages')
@@ -36,14 +36,14 @@ def compare(before,after):
             'remaining_findings':len(newfind),'new_findings':0,
             'scope':'same-database visible OS package scanner delta only; lower layer bytes remain'}
 
-def rescan(scanner,parent,derived,summary,iid,layers,output,*,physical=False):
+def rescan(scanner,parent,derived,summary,iid,layers,output,*,physical=False,parent_image=IMAGE,targets=TARGETS):
     import image_audit as audit
     scanner=scanner.resolve(strict=True)
     env={k:v for k,v in os.environ.items() if not k.startswith('TRIVY_')}
     version=subprocess.check_output([str(scanner),'--version'],text=True,timeout=30,env=env)
     require(version.splitlines()[0]=='Version: '+audit.VERSION,'wrong scanner version')
     report={'complete':False,'release_authorized':False,'scanner_version':audit.VERSION,
-            'scanner_sha256':file_hash(scanner),'parent_image_id':IMAGE,'derived_image_id':iid}
+            'scanner_sha256':file_hash(scanner),'parent_image_id':parent_image,'derived_image_id':iid}
     hashes={name:file_hash(path) for name,path in (('parent',parent),('derived',derived))}
     require(hashes['parent']==summary['retained_archive']['sha256'],'parent compressed archive mismatch')
     report['input_sha256']=hashes
@@ -62,7 +62,7 @@ def rescan(scanner,parent,derived,summary,iid,layers,output,*,physical=False):
                 # The original audit DB need not still be available. Rescan
                 # both inputs now, with identical scanner and freshly frozen DB.
                 scans={}
-                for name,path,image_id,ids in (('parent',parent,IMAGE,summary['archive_identity']['diff_ids']),
+                for name,path,image_id,ids in (('parent',parent,parent_image,summary['archive_identity']['diff_ids']),
                                                 ('derived',derived,iid,layers)):
                     dest=output/(name+'-rescan.json')
                     require(file_hash(db)==report['database_sha256'] and file_hash(meta)==report['database_metadata_sha256'],'DB changed before scan')
@@ -75,7 +75,7 @@ def rescan(scanner,parent,derived,summary,iid,layers,output,*,physical=False):
                     info=audit.validate_scan(raw,image_id,{'config_id':image_id,'diff_ids':ids})
                     report[name]=dict(info,scan_sha256=file_hash(dest))
                     scans[name]=raw
-                report['comparison']=compare(scans['parent'],scans['derived'])
+                report['comparison']=compare(scans['parent'],scans['derived'],targets=targets)
                 if physical:report['comparison']['scope']='same-database OS package scanner delta for physically filtered image; not a complete vulnerability assessment'
                 report['same_original_audit_database']=report['database_sha256']==summary['database_sha256']
                 report['complete']=True

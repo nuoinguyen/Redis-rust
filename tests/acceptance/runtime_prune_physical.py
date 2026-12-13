@@ -65,11 +65,11 @@ def compressed_layer_size(path):
         for block in iter(lambda:src.read(1024*1024),b''):out.write(block)
     return counter.size
 
-def physical_derive(archive,summary,removal,destination,tag,original_rows):
+def physical_derive(archive,summary,removal,destination,tag,original_rows,*,parent_image=IMAGE,targets=TARGETS,label='gcc-optional-physical'):
     from runtime_prune_experiment import canonical,member
     planned={r['path']:r for r in removal['paths']}
     require(len(planned)==len(removal['paths']) and bool(planned),'duplicate/empty removal plan')
-    require(all(k==path_key(k) and r['package'] in TARGETS and r['kind'] in ('file','symlink') for k,r in planned.items()),'invalid planned members')
+    require(all(k==path_key(k) and r['package'] in targets and r['kind'] in ('file','symlink') for k,r in planned.items()),'invalid planned members')
     removed_hashes={r['sha256'] for r in planned.values() if r['kind']=='file'}
     hits=set();changes=[];parent_raw=parent_gzip=derived_raw=derived_gzip=0
     with tempfile.TemporaryDirectory(prefix='rc-physical-layers-') as tmp:
@@ -78,7 +78,7 @@ def physical_derive(archive,summary,removal,destination,tag,original_rows):
             manifests=json.load(source.extractfile('manifest.json'))
             require(len(manifests)==1,'unexpected manifest')
             m=manifests[0];raw=source.extractfile(m['Config']).read()
-            require('sha256:'+hashlib.sha256(raw).hexdigest()==IMAGE,'wrong parent config')
+            require('sha256:'+hashlib.sha256(raw).hexdigest()==parent_image,'wrong parent config')
             cfg=json.loads(raw);old_ids=cfg['rootfs']['diff_ids']
             require(old_ids==summary['archive_identity']['diff_ids'] and len(old_ids)==len(m['Layers']),'parent layers mismatch')
             names=[];ids=[]
@@ -108,8 +108,8 @@ def physical_derive(archive,summary,removal,destination,tag,original_rows):
             cfg['rootfs']['diff_ids']=ids
             cfg.setdefault('history',[]).append({'created_by':'RustCache experimental physical package filtering','empty_layer':True})
             labels=cfg['config'].setdefault('Labels',{})
-            labels['org.rustcache.runtime.experiment']='gcc-optional-physical'
-            labels['org.rustcache.runtime.parent-image']=IMAGE
+            labels['org.rustcache.runtime.experiment']=label
+            labels['org.rustcache.runtime.parent-image']=parent_image
             raw=canonical(cfg);iid='sha256:'+hashlib.sha256(raw).hexdigest()
             config=iid.split(':')[1]+'.json';member(out,config,raw)
             member(out,'manifest.json',canonical([{'Config':config,'RepoTags':[tag],'Layers':names}]))

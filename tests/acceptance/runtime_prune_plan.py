@@ -77,6 +77,11 @@ def inventory(archive,summary,*,image_id=IMAGE,compression='r:gz'):
 def plan(scan,summary,rows,review):
     require(review['candidate_sha']==SHA and review['image_id']==IMAGE and review['scan_sha256']==summary['scan_sha256'],'review identity')
     require(review['release_authorized'] is False and review['security_status']==summary['status'],'review status')
+    observed={path_key(x['path'].removeprefix('/')) for x in review['observations']}
+    return plan_inventory(scan,summary,rows,observed,review['findings'],targets=TARGETS,parent_image=IMAGE,parent_run=RUN)
+
+def plan_inventory(scan,summary,rows,observed,findings,*,targets,parent_image,parent_run):
+    require(targets in (TARGETS,frozenset(('libssl3t64',))),'unreviewed removal scope')
     packages={};owners=collections.defaultdict(set)
     for result in scan['Results']:
         if result.get('Class')!='os-pkgs':continue
@@ -86,22 +91,21 @@ def plan(scan,summary,rows,review):
             files={path_key(x.removeprefix('/')) for x in p['InstalledFiles']}
             packages[name]=(p,files)
             for f in files:owners[f].add(name)
-    require(len(packages)==summary['os_packages'] and TARGETS<=packages.keys(),'package inventory mismatch')
+    require(len(packages)==summary['os_packages'] and targets<=packages.keys(),'package inventory mismatch')
     metadata={}
     for name,(p,_) in packages.items():
         meta=fields(rows[STATUS+name]['metadata'])
         require(meta['Package']==name and p['ID']==name+'@'+meta['Version'],'status identity mismatch')
         metadata[name]=meta
-    removed_names=set(TARGETS)
-    for name in TARGETS:
+    removed_names=set(targets)
+    for name in targets:
         m=metadata[name]
         require(m.get('Essential','no')=='no' and m.get('Protected','no')=='no','essential/protected removal')
         removed_names.update(terms(m.get('Provides','')))
     for name,m in metadata.items():
-        if name not in TARGETS:
+        if name not in targets:
             for field in ('Depends','Pre-Depends'):
                 require(not terms(m.get(field,'')) & removed_names,'retained package references removal: '+name)
-    observed={path_key(x['path'].removeprefix('/')) for x in review['observations']}
     chosen={}
     def add(path,package,kind):
         require(path not in chosen,'duplicate removal path')
@@ -111,7 +115,7 @@ def plan(scan,summary,rows,review):
             if str(parent)!='.':require(rows.get(str(parent),{}).get('kind')=='directory','unsafe removal ancestor')
         require(not owners.get(path,set())-{package},'shared package file')
         chosen[path]={'path':path,'package':package,**{k:v for k,v in row.items() if k!='metadata'}}
-    for name in sorted(TARGETS):
+    for name in sorted(targets):
         p,listed=packages[name]
         md5s={}
         for line in rows[STATUS+name+'.md5sums']['metadata'].decode().splitlines():
@@ -126,8 +130,12 @@ def plan(scan,summary,rows,review):
         # The package documentation symlink points into the retained
         # gcc-14-base package. Remove only the alias, not the shared docs.
         doc='usr/share/doc/'+name
-        require(rows[doc]['target']=='gcc-14-base','unexpected package doc link')
-        add(doc,name,'symlink')
+        if name in TARGETS:
+            require(rows[doc]['target']=='gcc-14-base','unexpected package doc link')
+            add(doc,name,'symlink')
+        elif doc in rows and rows[doc]['kind']=='symlink':
+            require(rows[doc]['target']=='openssl','unexpected OpenSSL doc link')
+            add(doc,name,'symlink')
     # Include direct aliases to the package payload; reject ambiguous
     # alias chains rather than leave a dangling retained symlink.
     for path,row in sorted(rows.items()):
@@ -141,12 +149,12 @@ def plan(scan,summary,rows,review):
         if row['kind']=='symlink' and path not in chosen:
             target=row['target'];resolved=posixpath.normpath(target.lstrip('/') if target.startswith('/') else posixpath.join(posixpath.dirname(path),target))
             require(resolved not in chosen,'retained alias references removal')
-    require(all(p in metadata and p not in TARGETS for p in ('libc6','libgcc-s1','gcc-14-base')),'essential runtime packages')
-    findings=[x for x in review['findings'] if x['package_id'].split('@',1)[0] in TARGETS]
+    require(all(p in metadata and p not in targets for p in ('libc6','libgcc-s1','gcc-14-base')),'essential runtime packages')
+    findings=[x for x in findings if x['package_id'].split('@',1)[0] in targets]
     require(all(x['review']=='PENDING' and x['observation']=='NO_PACKAGE_FILE_OBSERVED' for x in findings),'advisory observation conflict')
-    return {'candidate_sha':SHA,'image_id':IMAGE,'audit_run_id':RUN,'scan_sha256':summary['scan_sha256'],
-            'status':'REVIEW_ONLY','release_authorized':False,'remove_packages':sorted(TARGETS),
-            'preserve_packages':sorted(packages.keys()-TARGETS),'paths':[chosen[p] for p in sorted(chosen)],
+    return {'candidate_sha':SHA,'image_id':parent_image,'audit_run_id':parent_run,'scan_sha256':summary['scan_sha256'],
+            'status':'REVIEW_ONLY','release_authorized':False,'remove_packages':sorted(targets),
+            'preserve_packages':sorted(packages.keys()-targets),'paths':[chosen[p] for p in sorted(chosen)],
             'regular_payload_bytes':sum(r['size'] for p,r in chosen.items() if r['kind']=='file' and not p.startswith(STATUS)),
             'potentially_removed_package_findings':len(findings),
             'scope':'exact archive file ownership and conservative reverse-dependency check; no removal, rescan or compatibility result'}
