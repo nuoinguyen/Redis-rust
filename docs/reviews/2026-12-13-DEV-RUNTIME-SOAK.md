@@ -1,0 +1,3 @@
+# Dev exact-image closure follow-up
+
+Candidate 0853765507b2cd520dc06dc6be3326ff514d9f96 CI 49083393245 PASS. Physical image sha256:d54add60b56c5330efd9dd93042f30267fa53727654a1813e927b7ab69c92297, producer 49083746042 PASS, artifact 16663701649, 41 to 25 findings, no new findings; hardened, dataset 320/320, mixed 152028 operations and 77/77 recovery. Now verify exact archive, retained ELF, scan and regression hashes, classify each fresh finding with pending disposition, publish register before 1800s soak on same scanned image. No rebuild, no prior historical soak replay, no approval. Native NVMe and full-scale acceptance remain unrun.
