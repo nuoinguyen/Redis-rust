@@ -275,6 +275,7 @@ name = "rustcache-config"
 version = "0.1.8"
 dependencies = [
  "anyhow",
+ "libc",
  "toml",
 ]
 
@@ -325,6 +326,7 @@ name = "rustcache-memory"
 version = "0.1.8"
 dependencies = [
  "anyhow",
+ "libc",
  "moka",
  "rustcache-storage",
 ]

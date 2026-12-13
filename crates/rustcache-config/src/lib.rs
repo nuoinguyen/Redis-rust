@@ -1,5 +1,19 @@
 use anyhow::{bail,Context,Result};
 use std::{env,io::Read,path::PathBuf,sync::Arc,time::Duration};
+// Nonblocking open prevents a replacement FIFO from hanging startup
+// between the pathname preflight and descriptor validation on Unix.
+fn open_password_file(path:&std::path::Path)->Result<std::fs::File>{
+    let mut options=std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file=options.open(path).map_err(|_|anyhow::anyhow!("cannot open password file"))?;
+    if !file.metadata().map_err(|_|anyhow::anyhow!("cannot inspect password file"))?.is_file(){bail!("password file must be regular");}
+    Ok(file)
+}
 // Admission reservation, not an RSS guarantee: includes frame, decoded payload and reply.
 const CONNECTION_RESERVATION_MB: usize = 32;
 const GROUP_RESERVATION_MB:usize=8;
@@ -76,8 +90,7 @@ impl Loader {
         // Reject special files before open (a FIFO may block at open).
         // Configuration paths must remain trusted and not be swapped concurrently.
         if !std::fs::metadata(&path).map_err(|_|anyhow::anyhow!("cannot open password file"))?.is_file(){bail!("password file must be regular");}
-        let file=std::fs::File::open(path).map_err(|_|anyhow::anyhow!("cannot open password file"))?;
-        if !file.metadata().map_err(|_|anyhow::anyhow!("cannot inspect password file"))?.is_file(){bail!("password file must be regular");}
+        let file=open_password_file(std::path::Path::new(&path))?;
         let mut raw=Vec::new();
         file.take(4099).read_to_end(&mut raw).map_err(|_|anyhow::anyhow!("cannot read password file"))?;
         // Permit one conventional final LF or CRLF, not arbitrary whitespace.
@@ -163,6 +176,24 @@ impl Loader {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn password_open_rejects_fifo_without_writer()->Result<()>{
+        use std::os::unix::ffi::OsStrExt;
+        let path=std::env::temp_dir().join(format!("rustcache-fifo-password_open_rejects_fifo_without_writer-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        let raw=std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        if unsafe{libc::mkfifo(raw.as_ptr(),0o600)}!=0{return Err(std::io::Error::last_os_error().into());}
+        // Directly exercise the post-preflight open path. No FIFO writer
+        // exists; a blocking open would never complete.
+        let (tx,rx)=std::sync::mpsc::channel();
+        let target=path.clone();
+        let thread=std::thread::spawn(move||{let _=tx.send(open_password_file(&target).is_err());});
+        let result=rx.recv_timeout(Duration::from_secs(2));
+        let _=std::fs::remove_file(&path);
+        assert!(result?);
+        thread.join().expect("open worker panicked");
+        Ok(())
+    }
     #[test]
     fn memory_plan_preserves_defaults_and_bounds(){
         assert_eq!(memory_plan(8,8,8,false,0,0).unwrap(),(8,344));

@@ -2,6 +2,23 @@
 use anyhow::{bail,Context,Result};
 use std::{io::Read,path::PathBuf,sync::atomic::{AtomicBool,AtomicU64,Ordering}};
 
+// Keep the descriptor open nonblocking on Unix: a trusted sample path
+// may be replaced with a FIFO between metadata() and open(). Recheck the
+// opened descriptor before reading. Regular files (including cgroupfs)
+// are unaffected by O_NONBLOCK.
+fn open_sample(path:&std::path::Path)->Result<std::fs::File>{
+    let mut options=std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file=options.open(path)?;
+    if !file.metadata()?.is_file(){bail!("pressure sample must be a regular file");}
+    Ok(file)
+}
+
 pub struct Pressure {
     source: Option<PathBuf>,
     high: u64,
@@ -34,8 +51,7 @@ impl Pressure {
         let Some(path)=&self.source else {return Ok(());};
         let result=(||->Result<u64>{
             if !std::fs::metadata(path)?.is_file(){bail!("pressure sample must be a regular file");}
-            let mut file=std::fs::File::open(path)?;
-            if !file.metadata()?.is_file(){bail!("pressure sample must be a regular file");}
+            let mut file=open_sample(path)?;
             // A fixed stack buffer includes one overflow-detection byte.
             // Do not allocate a String on every periodic cgroup sample.
             let mut raw=[0u8;129];
@@ -88,6 +104,25 @@ impl Pressure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    #[cfg(unix)]
+    #[test]
+    fn sample_open_rejects_fifo_without_writer()->Result<()>{
+        use std::os::unix::ffi::OsStrExt;
+        let path=std::env::temp_dir().join(format!("rustcache-fifo-sample_open_rejects_fifo_without_writer-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        let raw=std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        if unsafe{libc::mkfifo(raw.as_ptr(),0o600)}!=0{return Err(std::io::Error::last_os_error().into());}
+        // Directly exercise the post-preflight open path. No FIFO writer
+        // exists; a blocking open would never complete.
+        let (tx,rx)=std::sync::mpsc::channel();
+        let target=path.clone();
+        let thread=std::thread::spawn(move||{let _=tx.send(open_sample(&target).is_err());});
+        let result=rx.recv_timeout(Duration::from_secs(2));
+        let _=std::fs::remove_file(&path);
+        assert!(result?);
+        thread.join().expect("open worker panicked");
+        Ok(())
+    }
     #[test]
     fn oversized_sample_fails_closed_instead_of_accepting_prefix()->Result<()> {
         let path=std::env::temp_dir().join(format!("rustcache-sample-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
