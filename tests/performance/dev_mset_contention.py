@@ -46,10 +46,15 @@ def snapshot(port,pid):
         info=dict(line.split(":",1) for line in raw.decode().splitlines() if ":" in line)
     io=dict(line.split(":",1) for line in pathlib.Path(f"/proc/{pid}/io").read_text().splitlines())
     return {**{k:int(info[k]) for k in METRICS},**{k:int(io[k]) for k in ("read_bytes","write_bytes")}}
-def trial(binary,storage,folder,writes_per_trial=WRITES):
+def trial(binary,storage,folder,writes_per_trial=WRITES,chunk_kb=None):
     folder.mkdir();db=folder/"data.redb"
     support.BIN=binary
-    if storage=="v2":support.init_v2(db,binary)
+    if chunk_kb is not None:
+        require(storage=="v2" and chunk_kb in (60,120,240),"unsupported chunk")
+        env={k:v for k,v in os.environ.items() if not k.startswith("RUSTCACHE_")}
+        env.update(RUSTCACHE_DB=str(db),RUSTCACHE_STORAGE_FORMAT="v2",RUSTCACHE_PAGE_CACHE_MB="8",RUSTCACHE_V2_CHUNK_KB=str(chunk_kb))
+        subprocess.run([str(binary),"--init-v2"],env=env,check=True,capture_output=True,timeout=60)
+    elif storage=="v2":support.init_v2(db,binary)
     extra={"RUSTCACHE_STORAGE_FORMAT":storage,"RUSTCACHE_CONFIG":None,"RUSTCACHE_PASSWORD_FILE":None,
            "RUSTCACHE_GROUP_COMMIT_US":"0","RUSTCACHE_DISK_EVICTION":"noeviction","RUSTCACHE_PHYSICAL_HIGH_WATER_MB":"0",
            "RUSTCACHE_HOT_CACHE_MB":"8","RUSTCACHE_PAGE_CACHE_MB":"8","RUSTCACHE_MAX_WORK":"8",
@@ -58,6 +63,9 @@ def trial(binary,storage,folder,writes_per_trial=WRITES):
     try:
         marker=b"initial"
         with connect(port) as c:
+            if chunk_kb is not None:
+                info=dict(line.split(":",1) for line in c.cmd("INFO").decode().splitlines() if ":" in line)
+                require(int(info["storage_chunk_bytes"])==chunk_kb*1024,"unexpected persisted chunk size")
             require(c.cmd("MSET",KEYS[0],marker,KEYS[1],marker,KEYS[2],value(marker,b"a"),KEYS[3],value(marker,b"b"))==b"OK","initial MSET")
         # Precompute payloads off the timed client threads. Bound total
         # client-side data to eight pairs; marker values still vary per write.
@@ -109,6 +117,8 @@ def trial(binary,storage,folder,writes_per_trial=WRITES):
     try:final_check(port)
     finally:stop(p)
     result["reopened_final_values_verified"]=4
+    result["allocated_bytes_after_reopen"]=db.stat().st_blocks*512
+    result["apparent_bytes_after_reopen"]=db.stat().st_size
     return result
 def main():
     a=argparse.ArgumentParser()
