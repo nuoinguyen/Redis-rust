@@ -1,0 +1,18 @@
+[package]
+name = "rustcache-hybrid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+rustcache-storage.workspace = true
+rustcache-disk.workspace = true
+rustcache-memory.workspace = true
+rustcache-expiration.workspace = true
+rustcache-metrics.workspace = true
+
+[features]
+experimental-v2 = ["rustcache-disk/experimental-v2"]
+page-cache-metrics = ["rustcache-disk/page-cache-metrics"]

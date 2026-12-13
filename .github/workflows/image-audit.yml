@@ -1,0 +1,41 @@
+name: Exact candidate container image audit
+on:
+  workflow_dispatch:
+  push:
+    branches: ['acceptance/full-scale-bb30']
+    paths:
+      - '.github/workflows/image-audit.yml'
+      - 'tests/acceptance/image_audit.py'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CANDIDATE_SHA: 7c5a1b2ee6fd1d3cf6e7f3867362391cd56d8c86
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          persist-credentials: false
+      - name: Download verified scanner release
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/rc-trivy"
+          cd "$RUNNER_TEMP/rc-trivy"
+          curl --fail --show-error --location --retry 3 -o scanner.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz
+          printf '%s  %s\n' bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf scanner.tar.gz | sha256sum --check -
+          tar -xzf scanner.tar.gz trivy
+      - name: Build and scan candidate image
+        run: python3 tests/acceptance/image_audit.py --candidate candidate --sha "$CANDIDATE_SHA" --scanner "$RUNNER_TEMP/rc-trivy/trivy" --output image-audit-evidence --runtime-upgrade --runtime-base trixie
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: candidate-image-audit
+          path: image-audit-evidence/
+          if-no-files-found: ignore

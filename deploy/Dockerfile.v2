@@ -1,0 +1,27 @@
+# Isolated shell-free runtime experiment; no production promotion.
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN mkdir -p /runtime/build-evidence \
+    && cargo build --locked --release -p rustcache-server --features experimental-v2 --message-format=json-render-diagnostics > /runtime/build-evidence/cargo-build.jsonl \
+    && cargo metadata --locked --format-version 1 --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" > /runtime/build-evidence/cargo-metadata.json \
+    && sha256sum Cargo.lock target/release/rustcache > /runtime/build-evidence/sha256sums \
+    && rustc -vV > /runtime/build-evidence/rustc.txt
+# Prepare explicit account and private data directory in the build stage.
+# No shell, package manager or RUN instruction in the final image.
+RUN mkdir -p /runtime/data && chmod 0700 /runtime/data \
+    && printf 'root:x:0:0:root:/root:/sbin/nologin\nrustcache:x:10001:10001:RustCache:/data:/sbin/nologin\n' > /runtime/passwd \
+    && printf 'root:x:0:\nrustcache:x:10001:\n' > /runtime/group
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
+COPY --from=build /runtime/passwd /etc/passwd
+COPY --from=build /runtime/group /etc/group
+COPY --from=build --chown=10001:10001 /runtime/data /data
+COPY --from=build /src/target/release/rustcache /usr/local/bin/rustcache
+COPY --from=build /runtime/build-evidence /usr/share/rustcache/build-evidence
+USER 10001
+ENV PATH=/usr/local/bin:/usr/bin:/bin
+ENV RUSTCACHE_ADDR=0.0.0.0:6380 RUSTCACHE_DB=/data/rustcache.redb RUSTCACHE_STORAGE_FORMAT=v2
+EXPOSE 6380
+VOLUME ["/data"]
+ENTRYPOINT ["/usr/local/bin/rustcache"]

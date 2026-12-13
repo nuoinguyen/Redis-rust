@@ -1,0 +1,28 @@
+[package]
+name = "rustcache-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rustcache"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+rustcache-config.workspace = true
+rustcache-network.workspace = true
+rustcache-core.workspace = true
+rustcache-disk.workspace = true
+rustcache-hybrid.workspace = true
+rustcache-memory.workspace = true
+rustcache-expiration.workspace = true
+rustcache-metrics.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
+
+[features]
+experimental-v2 = ["rustcache-disk/experimental-v2", "rustcache-hybrid/experimental-v2", "dep:libc"]
+page-cache-metrics = ["rustcache-hybrid/page-cache-metrics"]

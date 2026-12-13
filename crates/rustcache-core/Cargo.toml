@@ -1,0 +1,11 @@
+[package]
+name = "rustcache-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+tokio.workspace = true
+rustcache-protocol.workspace = true
+rustcache-hybrid.workspace = true

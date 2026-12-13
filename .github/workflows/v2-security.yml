@@ -1,0 +1,175 @@
+name: Experimental V2 exact-SHA security
+on:
+  workflow_dispatch:
+  push:
+    branches: ['develop']
+    # Audit changes to runtime inputs and the tools that produce/validate
+    # acceptance evidence. Other nominated SHAs require explicit dispatch;
+    # never inherit a previous audit.
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'deploy/Dockerfile.v2'
+      - 'deploy/docker-compose.hardened.yml'
+      - '.github/workflows/v2-security.yml'
+      - 'tests/acceptance/**'
+      - 'tests/mixed_stress.py'
+      - 'tests/performance/**'
+      - 'tests/support.py'
+      - '.github/workflows/ci.yml'
+permissions:
+  contents: read
+jobs:
+  runtime-signature:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22 # v4.1.0
+        with:
+          cosign-release: 'v3.1.3'
+      - name: Verify exact Distroless upstream signature
+        run: python3 -B tests/acceptance/verify_runtime_signature.py --recipe deploy/Dockerfile.v2 --output "$RUNNER_TEMP/v2-runtime-signature"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-runtime-signature
+          path: ${{ runner.temp }}/v2-runtime-signature/
+          if-no-files-found: error
+  rustsec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned RustSec scanner
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit exact candidate lockfile
+        run: python3 tests/acceptance/dependency_audit.py --candidate . --sha "$GITHUB_SHA" --output "$RUNNER_TEMP/v2-rustsec"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-rustsec-evidence
+          path: ${{ runner.temp }}/v2-rustsec/
+          if-no-files-found: error
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      soak_eligible: ${{ steps.eligibility.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Preflight image audit and release evidence
+        run: |
+          python3 -B tests/acceptance/test_image_audit.py
+          python3 -B tests/acceptance/test_runtime_candidate_security_register.py
+          python3 -B tests/acceptance/test_v2_release_gate.py
+      - name: Download pinned scanner release
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/rc-trivy"
+          cd "$RUNNER_TEMP/rc-trivy"
+          curl --fail --show-error --location --retry 3 -o scanner.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz
+          printf '%s  %s\n' bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf scanner.tar.gz | sha256sum --check -
+          tar -xzf scanner.tar.gz trivy
+      - name: Build, harden and scan actual V2 candidate
+        id: scan
+        run: python3 tests/acceptance/image_audit.py --candidate . --sha "$GITHUB_SHA" --storage-format v2 --scanner "$RUNNER_TEMP/rc-trivy/trivy" --output "$RUNNER_TEMP/v2-image-audit" --retain-image
+      - uses: actions/upload-artifact@v4
+        id: upload
+        if: always()
+        with:
+          name: v2-image-audit-evidence
+          path: ${{ runner.temp }}/v2-image-audit/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Build exact-candidate advisory review register
+        id: advisory_register
+        if: ${{ always() && !cancelled() && steps.upload.outcome == 'success' && (steps.scan.outcome == 'success' || steps.scan.outcome == 'failure') }}
+        run: python3 -B tests/acceptance/runtime_candidate_security_register.py --sha "$GITHUB_SHA" --audit "$RUNNER_TEMP/v2-image-audit" --output "$RUNNER_TEMP/v2-advisory-register.json"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() && (steps.advisory_register.outcome == 'success' || steps.advisory_register.outcome == 'failure') }}
+        with:
+          name: v2-advisory-review-register
+          path: ${{ runner.temp }}/v2-advisory-register.json
+          if-no-files-found: error
+      - name: Qualify retained archive for isolated soak
+        id: eligibility
+        if: ${{ always() && !cancelled() && steps.upload.outcome == 'success' && (steps.scan.outcome == 'success' || steps.scan.outcome == 'failure') }}
+        run: |
+          python3 -B tests/acceptance/audited_soak.py --sha "$GITHUB_SHA" --audit-run "$GITHUB_RUN_ID" --audit "$RUNNER_TEMP/v2-image-audit" --qualify-only
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+      - name: Distroless experiment image inventory
+        if: ${{ always() && !cancelled() && steps.eligibility.outcome == 'success' }}
+        run: |
+          python3 -B tests/acceptance/runtime_experiment.py --audit "$RUNNER_TEMP/v2-image-audit" --sha "$GITHUB_SHA" --output "$RUNNER_TEMP/runtime-experiment.json" --sbom "$RUNNER_TEMP/runtime-sbom.cdx.json"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() && steps.eligibility.outcome == 'success' }}
+        with:
+          name: v2-runtime-experiment
+          path: |
+            ${{ runner.temp }}/runtime-experiment.json
+            ${{ runner.temp }}/runtime-sbom.cdx.json
+          if-no-files-found: error
+  audited-soak:
+    needs: image
+    if: ${{ always() && !cancelled() && needs.image.outputs.soak_eligible == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: v2-image-audit-evidence
+          path: ${{ runner.temp }}/audited-image
+      - name: Run isolated soak on retained scanned image
+        run: |
+          python3 -B tests/acceptance/audited_soak.py --sha "$GITHUB_SHA" --audit-run "$GITHUB_RUN_ID" --audit "$RUNNER_TEMP/audited-image" --output "$RUNNER_TEMP/v2-soak-results.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-soak-evidence
+          path: |
+            ${{ runner.temp }}/v2-soak-results.json
+            ${{ runner.temp }}/v2-soak-results.raw.json
+          if-no-files-found: error
+
+  consolidate:
+    needs: [rustsec, image, audited-soak, runtime-signature]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Collect exact-candidate evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B tests/acceptance/collect_v2_evidence.py --sha "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --security-run "$GITHUB_RUN_ID" --output "$RUNNER_TEMP/v2-unified"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-unified-acceptance
+          path: ${{ runner.temp }}/v2-unified/unified-acceptance.json
+          if-no-files-found: error

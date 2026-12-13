@@ -1,0 +1,29 @@
+name: RustCache 30-minute soak
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: ['.github/workflows/soak.yml']
+permissions:
+  contents: read
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --workspace
+      - run: docker build -f deploy/Dockerfile -t rustcache:ci .
+      - name: Sustained mixed workload (30 minutes)
+        run: python3 tests/mixed_stress.py --image rustcache:ci --seconds 1800
+      - name: Validate exact-SHA soak evidence
+        run: python3 tests/acceptance/evidence.py --sha "$GITHUB_SHA" --soak mixed-stress-results.json --output soak-acceptance.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soak-evidence
+          path: |
+            mixed-stress-results.json
+            soak-acceptance.json
+          if-no-files-found: error

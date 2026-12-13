@@ -1,0 +1,36 @@
+name: Exact candidate dependency audit
+on:
+  workflow_dispatch:
+  push:
+    branches: ['acceptance/full-scale-bb30']
+    paths:
+      - '.github/workflows/dependency-audit.yml'
+      - 'tests/acceptance/dependency_audit.py'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CANDIDATE_SHA: 7c5a1b2ee6fd1d3cf6e7f3867362391cd56d8c86
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned RustSec scanner
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit exact candidate with fresh advisory DB
+        run: python3 tests/acceptance/dependency_audit.py --candidate candidate --sha "$CANDIDATE_SHA" --output dependency-audit-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: candidate-dependency-audit
+          path: dependency-audit-evidence/
+          if-no-files-found: ignore

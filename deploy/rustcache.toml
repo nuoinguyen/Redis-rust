@@ -1,0 +1,33 @@
+# RUSTCACHE_CONFIG=deploy/rustcache.toml; environment overrides; password via RUSTCACHE_PASSWORD or RUSTCACHE_PASSWORD_FILE environment.
+RUSTCACHE_ADDR = "127.0.0.1:6380"
+RUSTCACHE_DB = "rustcache.redb"
+RUSTCACHE_MODE = "hybrid"
+RUSTCACHE_PAGE_CACHE_MB = 64
+RUSTCACHE_HOT_CACHE_MB = 128
+RUSTCACHE_MAX_CONNECTIONS = 32
+RUSTCACHE_MAX_WORK = 8
+RUSTCACHE_CONNECTION_BUDGET_MB = 1024
+RUSTCACHE_LOGICAL_QUOTA_MB = 20480
+RUSTCACHE_DISK_EVICTION = "noeviction"
+RUSTCACHE_GROUP_COMMIT_US = 0
+
+RUSTCACHE_GROUP_COMMIT_MODE = "fixed"
+
+# Optional filesystem headroom, disabled by default.
+RUSTCACHE_DISK_RESERVE_MB = 0
+
+# Zero derives the active budget; total envelope is optional.
+RUSTCACHE_ACTIVE_REQUEST_BUDGET_MB = 0
+RUSTCACHE_MEMORY_BUDGET_MB = 0
+
+# Absolute deadline for transmitting a complete response.
+RUSTCACHE_RESPONSE_TIMEOUT_MS = 30000
+
+# Failed AUTH attempts per connection; zero disables this limit.
+RUSTCACHE_AUTH_MAX_FAILURES = 5
+
+# Optional max weighted entry size; zero uses full L1 capacity.
+RUSTCACHE_L1_MAX_ENTRY_KB = 0
+
+# write-allocate (default) or read-fill (avoid new L1 entries on blind writes).
+RUSTCACHE_L1_WRITE_POLICY = "write-allocate"
