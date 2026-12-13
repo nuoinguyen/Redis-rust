@@ -1,0 +1,54 @@
+name: V2 targeted security linkage review
+on:
+  push:
+    branches: ['experiment/v2-security-linkage-review']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  linkage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a052011bb61431d4bef173cdff62ab10381844da
+          path: frozen
+          persist-credentials: false
+      - name: Verify retained producer and handoff artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for run in 49050717974 49058311183; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > "$RUNNER_TEMP/$run.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" > "$RUNNER_TEMP/$run-jobs.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" > "$RUNNER_TEMP/$run-artifacts.json"
+          done
+          python3 -E -B - "$RUNNER_TEMP" "$GITHUB_REPOSITORY" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          for run,sha,path,jid,job,aid,name,digest in (
+              (49050717974,'5c15d7eadfb4dd5e744c4c1c1ec69e9ceca7aefe','.github/workflows/v2-openssl-closure.yml',150878882303,'openssl',16650407165,'openssl-physical-experiment','a2f42d2cca73e4320ccea6e72e6f4ce4a7f6da309fd71027436cccf581ba3c71'),
+              (49058311183,'491d1d76d675c620bfd0cdc94471fe9c96ad68df','.github/workflows/v2-final-runtime-handoff.yml',150903662543,'handoff',16653025390,'v2-final-runtime-handoff','1cc41bbe64dfee10bafec0ada24530b1a2516352f9fbfad843c77e362a7cbcf5')):
+              def load(s):return json.loads((p/(str(run)+s+'.json')).read_bytes())
+              r=load('')
+              assert r['id']==run and r['run_attempt']==1 and r['head_sha']==sha and r['path']==path and r['head_repository']['full_name']==sys.argv[2]
+              assert r['status']=='completed' and r['conclusion']=='success'
+              j=[x for x in load('-jobs')['jobs'] if x['name']==job]
+              assert len(j)==1 and j[0]['id']==jid and j[0]['conclusion']=='success'
+              a=[x for x in load('-artifacts')['artifacts'] if x['name']==name]
+              assert len(a)==1 and a[0]['id']==aid and not a[0]['expired'] and a[0]['digest']=='sha256:'+digest
+          PY
+          gh run download 49050717974 --repo "$GITHUB_REPOSITORY" --name openssl-physical-experiment --dir "$RUNNER_TEMP/final"
+          gh run download 49058311183 --repo "$GITHUB_REPOSITORY" --name v2-final-runtime-handoff --dir "$RUNNER_TEMP/handoff"
+      - name: Inspect exact binary full symbol tables, build directives and source paths
+        run: python3 -E -B tests/acceptance/runtime_security_linkage.py --candidate "$GITHUB_WORKSPACE/frozen" --final "$RUNNER_TEMP/final" --handoff "$RUNNER_TEMP/handoff" --output "$RUNNER_TEMP/linkage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v2-security-linkage-review
+          path: ${{ runner.temp }}/linkage/
+          if-no-files-found: error
