@@ -1,0 +1,78 @@
+{
+  "candidate_sha": "0853765507b2cd520dc06dc6be3326ff514d9f96",
+  "benchmark_source": "d3b9aacbd01d30a54e318c3cbb75231aabe31b6b",
+  "run_id": 49087625065,
+  "job_id": 150996687642,
+  "artifact_id": 16665012651,
+  "artifact_digest": "sha256:dd2265277a0bd5c2dac0edf1031e505e4d332d174c791bbce82b84276ecb453c",
+  "scope": "shared CI, 1KiB changed-value disjoint-key workload, Redis 8.0.0 core AOF always vs redb default durable V2, not equivalent failure models or native acceptance",
+  "operations": 72000,
+  "reopened_values_verified": 4608,
+  "complete": true,
+  "summary": {
+    "0.95": {
+      "redis": {
+        "ops_sec": 17761.32218905685,
+        "read_p99_ms": 1.32217,
+        "write_p99_ms": 1.309899
+      },
+      "v2-durable": {
+        "ops_sec": 16890.26420680237,
+        "read_p99_ms": 1.414316,
+        "write_p99_ms": 1.633766,
+        "writer_acquires": 215,
+        "writer_wait_ns": 5199605,
+        "commit_attempts": 215,
+        "commit_ns": 43920251,
+        "group_writes": 0,
+        "group_commits": 0,
+        "group_admission_rejections": 0
+      },
+      "v2-adaptive": {
+        "ops_sec": 16741.143690148685,
+        "read_p99_ms": 1.401595,
+        "write_p99_ms": 1.678606,
+        "writer_acquires": 214,
+        "writer_wait_ns": 19417,
+        "commit_attempts": 214,
+        "commit_ns": 45020109,
+        "group_writes": 215,
+        "group_commits": 214,
+        "group_admission_rejections": 0
+      }
+    },
+    "0.5": {
+      "redis": {
+        "ops_sec": 12186.053892409014,
+        "read_p99_ms": 1.134938,
+        "write_p99_ms": 1.188398
+      },
+      "v2-durable": {
+        "ops_sec": 8323.947285057817,
+        "read_p99_ms": 1.467281,
+        "write_p99_ms": 6.624432,
+        "writer_acquires": 1994,
+        "writer_wait_ns": 2449760298,
+        "commit_attempts": 1994,
+        "commit_ns": 365824483,
+        "group_writes": 0,
+        "group_commits": 0,
+        "group_admission_rejections": 0
+      },
+      "v2-adaptive": {
+        "ops_sec": 14327.070346463412,
+        "read_p99_ms": 1.091494,
+        "write_p99_ms": 1.697279,
+        "writer_acquires": 876,
+        "writer_wait_ns": 64266,
+        "commit_attempts": 876,
+        "commit_ns": 178885851,
+        "group_writes": 1994,
+        "group_commits": 876,
+        "group_admission_rejections": 0
+      }
+    }
+  },
+  "decision": "Retain existing opt-in adaptive development setting for write-heavy workloads; do not enable by default in binary/hardened profile. Remaining P99 gap to Redis and large-write/native workloads not closed.",
+  "release_authorized": false
+}

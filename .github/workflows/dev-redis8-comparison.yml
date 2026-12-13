@@ -1,7 +1,6 @@
 name: Redis 8.0 durable changed-value comparison
 on:
-  push:
-    branches: ['experiment/redis8-durable-comparison']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
