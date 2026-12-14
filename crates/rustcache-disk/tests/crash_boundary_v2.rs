@@ -22,6 +22,7 @@ fn original(chunk:usize)->Result<Model>{
         (b"renew".to_vec(),entry(chunk+1,19,OLD)?),
         (b"expired".to_vec(),entry(chunk+3,20,OLD)?),
         (b"anchor".to_vec(),entry(11,21,0)?),
+        (b"inline".to_vec(),entry(1024,31,0)?),
     ]))
 }
 fn final_model(chunk:usize)->Result<Model>{
@@ -31,6 +32,8 @@ fn final_model(chunk:usize)->Result<Model>{
     model.insert(b"renew".to_vec(),entry(chunk+1,19,NEW)?);
     model.remove(b"expired".as_slice());
     model.insert(b"new".to_vec(),entry(0,0,0)?);
+    model.insert(b"inline".to_vec(),entry(1024,33,0)?);
+    model.insert(b"inline-new".to_vec(),entry(0,0,0)?);
     Ok(model)
 }
 fn assert_model(db:&ExperimentalDisk,model:&Model)->Result<()>{
@@ -54,7 +57,7 @@ fn assert_model(db:&ExperimentalDisk,model:&Model)->Result<()>{
             assert!(db.read_live(k,ts)?.is_none());
         }
     }
-    for k in [BINARY,b"grow",b"renew",b"expired",b"anchor",b"new",b"reject"]{
+    for k in [BINARY,b"grow",b"renew",b"expired",b"anchor",b"new",b"reject",b"inline",b"inline-new",b"inline-reject"]{
         assert_eq!(db.read(k)?.is_some(),model.contains_key(k));
     }
     let keys=[BINARY,b"grow",BINARY,b"reject"];
@@ -85,6 +88,11 @@ fn v2_crash_child_fixture()->Result<()>{
         (b"new".to_vec(),Some(entry(0,0,0)?)),
     ]);
     assert_eq!(Transaction::stage(&tx,QUOTA,&first)?,Stage::Applied);
+    // Exercise the new stage_entry path, not only general batch staging.
+    assert_eq!(Transaction::stage_entry(&tx,QUOTA,b"inline",&entry(1024,32,0)?)?,Stage::Applied);
+    assert_eq!(Transaction::stage_entry(&tx,QUOTA,b"inline",&entry(1024,33,0)?)?,Stage::Applied);
+    assert_eq!(Transaction::stage_entry(&tx,QUOTA,b"inline-new",&entry(0,0,0)?)?,Stage::Applied);
+    assert_eq!(Transaction::stage_entry(&tx,1,b"inline-reject",&entry(1,34,0)?)?,Stage::QuotaRejected);
     let reject=Mutations::from([(b"reject".to_vec(),Some(entry(4096,24,0)?))]);
     assert_eq!(Transaction::stage(&tx,1,&reject)?,Stage::QuotaRejected);
     assert!(tx.change_expiry(b"renew",(OLD,chunk+1),NEW)?);
@@ -99,8 +107,7 @@ fn v2_crash_child_fixture()->Result<()>{
         "staged"=>Some(tx),
         "committed"=>{tx.commit()?;None},
         "poisoned"=>{
-            let invalid=Mutations::from([(vec![0;4097],None)]);
-            assert!(Transaction::stage(&tx,QUOTA,&invalid).is_err());
+            assert!(Transaction::stage_entry(&tx,QUOTA,&vec![0;4097],&entry(1,35,0)?).is_err());
             assert!(tx.commit().is_err());None
         }
         _=>bail!("unknown V2 crash phase"),

@@ -9,7 +9,7 @@ from performance.compare_ci import stop,info
 SHA="b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c"
 VERSION="8.0.0"
 KEYS=256
-OPS=20000
+OPS=200000
 CLIENTS=8
 SIZE=1024
 def require(ok,msg):
@@ -47,7 +47,7 @@ def run_workload(port,ratio):
     elapsed=(max(r[4] for r in rows)-min(r[3] for r in rows))/1e9
     def stats(items):
         data=sorted(items);require(bool(data),"no latency samples")
-        return {"count":len(data),"p50_ms":data[math.ceil(.50*len(data))-1]/1e6,"p99_ms":data[math.ceil(.99*len(data))-1]/1e6}
+        return {"count":len(data),"p50_ms":data[math.ceil(.50*len(data))-1]/1e6,"p99_ms":data[math.ceil(.99*len(data))-1]/1e6,"p999_ms":data[math.ceil(.999*len(data))-1]/1e6}
     expected={str(n*(KEYS//CLIENTS)+k):payloads[v] for n,row in enumerate(rows) for k,v in enumerate(row[2])}
     after=info(port)
     metrics=("writer_acquires","writer_wait_ns","commit_attempts","commit_ns","group_writes","group_commits","group_admission_rejections")
@@ -80,8 +80,8 @@ def main():
     for n in ("baseline","candidate","output"):p.add_argument("--"+n,type=pathlib.Path,required=True)
     a=p.parse_args()
     bins={"baseline":a.baseline.resolve(strict=True),"candidate":a.candidate.resolve(strict=True)}
-    report={"baseline_sha":SHA,"candidate_sha":os.environ["GITHUB_SHA"],"binary_sha256":{k:hashlib.sha256(v.read_bytes()).hexdigest() for k,v in bins.items()},
-        "scope":"paired shared CI inline stage experiment, 1KiB changed values; not native acceptance","host":platform.platform(),"cpu_count":os.cpu_count(),"complete":False,"trials":[]}
+    report={"baseline_sha":SHA,"candidate_sha":"7cf821fe542b6025ae6bab15d10bfdda0b179e48","harness_sha":os.environ["GITHUB_SHA"],"binary_sha256":{k:hashlib.sha256(v.read_bytes()).hexdigest() for k,v in bins.items()},
+        "scope":"paired longer shared CI inline stage confirmation, 1KiB changed values; not native acceptance","host":platform.platform(),"cpu_count":os.cpu_count(),"complete":False,"trials":[]}
     def save():a.output.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
     save()
     with tempfile.TemporaryDirectory(prefix="rc-adaptive-tail-") as tmp:
@@ -99,6 +99,6 @@ def main():
         for kind in bins:
             rows=[r for r in report["trials"] if r["engine"]==kind and r["read_ratio"]==ratio]
             require(len(rows)==4,"incomplete trials")
-            report["summary"][str(ratio)][kind]={"median_ops_per_sec":statistics.median(r["ops_per_sec"] for r in rows),"median_write_p99_ms":statistics.median(r["writes"]["p99_ms"] for r in rows),"median_read_p99_ms":statistics.median(r["reads"]["p99_ms"] for r in rows),"median_commits":statistics.median(r["telemetry_delta"]["group_commits"] for r in rows)}
+            report["summary"][str(ratio)][kind]={"median_ops_per_sec":statistics.median(r["ops_per_sec"] for r in rows),"median_write_p99_ms":statistics.median(r["writes"]["p99_ms"] for r in rows),"median_read_p99_ms":statistics.median(r["reads"]["p99_ms"] for r in rows),"median_write_p999_ms":statistics.median(r["writes"]["p999_ms"] for r in rows),"median_commits":statistics.median(r["telemetry_delta"]["group_commits"] for r in rows)}
     report["complete"]=True;save();print(json.dumps(report["summary"],indent=2),flush=True)
 if __name__=="__main__":main()

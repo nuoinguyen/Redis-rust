@@ -1,4 +1,4 @@
-name: Dev V2 inline stage tail experiment
+name: Dev V2 inline stage crash and sustained paired confirmation
 on:
   push:
     branches: ['experiment/v2-inline-stage-tail']
@@ -7,7 +7,7 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,22 +17,28 @@ jobs:
           ref: b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c
           path: baseline
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 7cf821fe542b6025ae6bab15d10bfdda0b179e48
+          path: candidate
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Preflight benchmark
         run: python3 -E -B tests/performance/dev_adaptive_tail.py --help
-      - name: Verify V2 inline stage and storage contracts
-        run: cargo test --locked -p rustcache-disk --features experimental-v2
+      - name: Verify inline staging before and after SIGKILL and poisoned rollback
+        run: cargo test --locked -p rustcache-disk --features experimental-v2 --test crash_boundary_v2 -- --nocapture
       - name: Build both exact V2 engines
         run: |
           test "$(git -C baseline rev-parse HEAD)" = "b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           cargo build --locked --release --manifest-path baseline/Cargo.toml -p rustcache-server --features experimental-v2
-          cargo build --locked --release -p rustcache-server --features experimental-v2
+          test "$(git -C candidate rev-parse HEAD)" = "7cf821fe542b6025ae6bab15d10bfdda0b179e48"
+          cargo build --locked --release --manifest-path candidate/Cargo.toml -p rustcache-server --features experimental-v2
       - name: Paired adaptive inline stage tail latency experiment
-        run: python3 -E -B tests/performance/dev_adaptive_tail.py --baseline baseline/target/release/rustcache --candidate target/release/rustcache --output "$RUNNER_TEMP/adaptive-tail.json"
+        run: python3 -E -B tests/performance/dev_adaptive_tail.py --baseline baseline/target/release/rustcache --candidate candidate/target/release/rustcache --output "$RUNNER_TEMP/adaptive-tail.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: inline-stage-tail-experiment
+          name: inline-stage-sustained-confirmation
           path: ${{ runner.temp }}/adaptive-tail.json
           if-no-files-found: warn
