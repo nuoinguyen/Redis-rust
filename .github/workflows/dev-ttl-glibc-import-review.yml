@@ -1,7 +1,6 @@
 name: Dev TTL glibc direct import applicability review
 on:
-  push:
-    branches: ['experiment/dev-ttl-runtime-closure']
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read

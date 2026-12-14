@@ -1,0 +1,152 @@
+{
+  "candidate_sha": "b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c",
+  "image_id": "sha256:d3b7d029ac5b5197e14b3cf174fb37261d7273718afdacf8ac1476cf05287cde",
+  "server_sha256": "1e5af7b5b8b04f2bfc89ab8cad9897e5492a7684cf8f84b03130326a01817a90",
+  "register_sha256": "0dd9bb4948cb9730b0552f8f3ad96a44a4246bd1f754568d29195e5d9783f20d",
+  "producer_run": 49221289261,
+  "producer_artifact": 16721291239,
+  "symbol_dump_sha256": "6ab536c74c0bc026abac91520b8a1b516b9b419fd6f18b9e65c3f3c0f1705374",
+  "dynamic_dump_sha256": "1afa65f3deaf81fc5557fb7ac52786da092e8e5314ea016ced613230536ad0d2",
+  "linkage_report_sha256": "16901cfe4f33ffdac5d913da3e0b8effdc48feecfeb1040e7749fae56f1cd139",
+  "needed": [
+    "libgcc_s.so.1",
+    "libm.so.6",
+    "libc.so.6"
+  ],
+  "undefined_symbol_count": 231,
+  "defined_symbol_count": 5088,
+  "loader_or_process_imports": [
+    "dlsym",
+    "dlsym@GLIBC_2.34"
+  ],
+  "source_network_address_observations": [
+    {
+      "file": "crates/rustcache-config/src/lib.rs",
+      "line": 61,
+      "text": "pub struct Settings {pub addr:std::net::SocketAddr,pub path:String,pub page:usize,pub hot:u64,pub cache_entry_limit:u64,pub cache_write_allocate:bool,pub mode:String,pub quota_mb:u64,pub physical_mb:u64,pub disk_reserve_bytes:u64,pub eviction:bool,pub lfu:bool,pub metrics_addr:Option<std::net::SocketAddr>,pub cleanup_ms:u64,pub cleanup_batch:usize,pub max_conn:usize,pub max_work:usize,pub password:Option<Arc<Vec<u8>>>,pub frame_timeout:Duration,pub response_timeout:Duration,pub source:Option<Pat"
+    },
+    {
+      "file": "crates/rustcache-config/src/lib.rs",
+      "line": 134,
+      "text": "let addr:std::net::SocketAddr=self.setting(\"RUSTCACHE_ADDR\",\"127.0.0.1:6380\")?;"
+    },
+    {
+      "file": "crates/rustcache-config/src/lib.rs",
+      "line": 149,
+      "text": ".map(|s| s.parse::<std::net::SocketAddr>()).transpose()?;"
+    },
+    {
+      "file": "crates/rustcache-server/src/main.rs",
+      "line": 179,
+      "text": "let listener=TcpListener::bind(addr).await?;"
+    },
+    {
+      "file": "crates/rustcache-server/src/main.rs",
+      "line": 181,
+      "text": "Some(TcpListener::bind(addr).await.context(\"bind metrics\")?)"
+    },
+    {
+      "file": "crates/rustcache-network/src/lib.rs",
+      "line": 379,
+      "text": "let listener=TcpListener::bind(\"127.0.0.1:0\").await?;"
+    },
+    {
+      "file": "crates/rustcache-network/src/lib.rs",
+      "line": 384,
+      "text": "let mut client=BufReader::new(TcpStream::connect(address).await?);"
+    },
+    {
+      "file": "crates/rustcache-network/src/lib.rs",
+      "line": 398,
+      "text": "let mut client=BufReader::new(TcpStream::connect(address).await?);"
+    },
+    {
+      "file": "crates/rustcache-network/src/lib.rs",
+      "line": 426,
+      "text": "let listener=TcpListener::bind(\"127.0.0.1:0\").await?;"
+    },
+    {
+      "file": "crates/rustcache-network/src/lib.rs",
+      "line": 427,
+      "text": "let mut client=TcpStream::connect(listener.local_addr()?).await?;"
+    },
+    {
+      "file": "crates/rustcache-network/src/lib.rs",
+      "line": 467,
+      "text": "let listener=TcpListener::bind(\"127.0.0.1:0\").await?;"
+    },
+    {
+      "file": "crates/rustcache-network/src/lib.rs",
+      "line": 468,
+      "text": "let mut client=TcpStream::connect(listener.local_addr()?).await?;"
+    }
+  ],
+  "findings": [
+    {
+      "advisory": "CVE-2026-145112",
+      "component": "regex",
+      "undefined_symbol_matches": [],
+      "defined_symbol_matches": [],
+      "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+      "disposition": "PENDING",
+      "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+    },
+    {
+      "advisory": "CVE-2010-4756",
+      "component": "glob",
+      "undefined_symbol_matches": [],
+      "defined_symbol_matches": [],
+      "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+      "disposition": "PENDING",
+      "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+    },
+    {
+      "advisory": "CVE-2018-20796",
+      "component": "regex",
+      "undefined_symbol_matches": [],
+      "defined_symbol_matches": [],
+      "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+      "disposition": "PENDING",
+      "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+    },
+    {
+      "advisory": "CVE-2019-9192",
+      "component": "regex",
+      "undefined_symbol_matches": [],
+      "defined_symbol_matches": [],
+      "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+      "disposition": "PENDING",
+      "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+    },
+    {
+      "advisory": "CVE-2026-146837",
+      "component": "message catalog",
+      "undefined_symbol_matches": [],
+      "defined_symbol_matches": [],
+      "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+      "disposition": "PENDING",
+      "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+    },
+    {
+      "advisory": "CVE-2026-146838",
+      "component": "locale/character conversion",
+      "undefined_symbol_matches": [],
+      "defined_symbol_matches": [],
+      "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+      "disposition": "PENDING",
+      "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+    },
+    {
+      "advisory": "CVE-2026-148716",
+      "component": "DNS resolver",
+      "undefined_symbol_matches": [],
+      "defined_symbol_matches": [],
+      "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+      "disposition": "PENDING",
+      "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+    }
+  ],
+  "security_approval": "PENDING",
+  "release_authorized": false,
+  "scope": "Exact retained symbol and tracked source observations only; no independent nonreachability conclusion."
+}

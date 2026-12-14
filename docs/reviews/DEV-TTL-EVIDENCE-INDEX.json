@@ -14,7 +14,9 @@
     "source_ci": 49091375370,
     "runtime": 49091574101,
     "dependency_and_origin": 49091844975,
-    "linkage": 49221289261
+    "linkage": 49221289261,
+    "glibc_import_review": 49245673937,
+    "dev_dataset_10g": 49244903579
   },
   "artifacts": [
     {
@@ -51,6 +53,16 @@
       "name": "advisory_linkage",
       "id": 16721291239,
       "digest": "sha256:3402bdec72aa606cd82a810ad3572a1aef2fabbc0a94c9d716955c581721746c"
+    },
+    {
+      "name": "dev-10g-early-reclaim",
+      "id": 16731720648,
+      "digest": "sha256:d5d31b2f7b4bf60c08271baef95507b17e42b856a35815b331f8cb7c365082be"
+    },
+    {
+      "name": "glibc-import-review",
+      "id": 16731281472,
+      "digest": "sha256:ab351a277bab74cf391ea5e33bf6f9a65a59a85a6953308d91d5836c2e735229"
     }
   ],
   "finding_count": 25,
@@ -219,7 +231,17 @@
       "dev_review": "KEEP_OPEN_APPLICABILITY_NOT_PROVEN",
       "release_disposition": "PENDING",
       "required_action": "Confirm reachability or patched supported package; retain finding until resolved.",
-      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de"
+      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de",
+      "direct_symbol_review": {
+        "advisory": "CVE-2026-145112",
+        "component": "regex",
+        "undefined_symbol_matches": [],
+        "defined_symbol_matches": [],
+        "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+        "disposition": "PENDING",
+        "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+      },
+      "direct_symbol_review_run": 49245673937
     },
     {
       "package": "libc6",
@@ -239,7 +261,17 @@
       "dev_review": "KEEP_OPEN_APPLICABILITY_NOT_PROVEN",
       "release_disposition": "PENDING",
       "required_action": "Confirm reachability or patched supported package; retain finding until resolved.",
-      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de"
+      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de",
+      "direct_symbol_review": {
+        "advisory": "CVE-2010-4756",
+        "component": "glob",
+        "undefined_symbol_matches": [],
+        "defined_symbol_matches": [],
+        "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+        "disposition": "PENDING",
+        "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+      },
+      "direct_symbol_review_run": 49245673937
     },
     {
       "package": "libc6",
@@ -259,7 +291,17 @@
       "dev_review": "KEEP_OPEN_APPLICABILITY_NOT_PROVEN",
       "release_disposition": "PENDING",
       "required_action": "Confirm reachability or patched supported package; retain finding until resolved.",
-      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de"
+      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de",
+      "direct_symbol_review": {
+        "advisory": "CVE-2018-20796",
+        "component": "regex",
+        "undefined_symbol_matches": [],
+        "defined_symbol_matches": [],
+        "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+        "disposition": "PENDING",
+        "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+      },
+      "direct_symbol_review_run": 49245673937
     },
     {
       "package": "libc6",
@@ -359,7 +401,17 @@
       "dev_review": "KEEP_OPEN_APPLICABILITY_NOT_PROVEN",
       "release_disposition": "PENDING",
       "required_action": "Confirm reachability or patched supported package; retain finding until resolved.",
-      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de"
+      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de",
+      "direct_symbol_review": {
+        "advisory": "CVE-2019-9192",
+        "component": "regex",
+        "undefined_symbol_matches": [],
+        "defined_symbol_matches": [],
+        "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+        "disposition": "PENDING",
+        "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+      },
+      "direct_symbol_review_run": 49245673937
     },
     {
       "package": "libc6",
@@ -379,7 +431,17 @@
       "dev_review": "KEEP_OPEN_APPLICABILITY_NOT_PROVEN",
       "release_disposition": "PENDING",
       "required_action": "Confirm reachability or patched supported package; retain finding until resolved.",
-      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de"
+      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de",
+      "direct_symbol_review": {
+        "advisory": "CVE-2026-146837",
+        "component": "message catalog",
+        "undefined_symbol_matches": [],
+        "defined_symbol_matches": [],
+        "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+        "disposition": "PENDING",
+        "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+      },
+      "direct_symbol_review_run": 49245673937
     },
     {
       "package": "libc6",
@@ -399,7 +461,17 @@
       "dev_review": "KEEP_OPEN_APPLICABILITY_NOT_PROVEN",
       "release_disposition": "PENDING",
       "required_action": "Confirm reachability or patched supported package; retain finding until resolved.",
-      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de"
+      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de",
+      "direct_symbol_review": {
+        "advisory": "CVE-2026-146838",
+        "component": "locale/character conversion",
+        "undefined_symbol_matches": [],
+        "defined_symbol_matches": [],
+        "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+        "disposition": "PENDING",
+        "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+      },
+      "direct_symbol_review_run": 49245673937
     },
     {
       "package": "libc6",
@@ -419,7 +491,17 @@
       "dev_review": "KEEP_OPEN_APPLICABILITY_NOT_PROVEN",
       "release_disposition": "PENDING",
       "required_action": "Confirm reachability or patched supported package; retain finding until resolved.",
-      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de"
+      "prior_dev_review_source": "cfb271c5e2fb11ddb8a55083353f5dcd2a2eb2de",
+      "direct_symbol_review": {
+        "advisory": "CVE-2026-148716",
+        "component": "DNS resolver",
+        "undefined_symbol_matches": [],
+        "defined_symbol_matches": [],
+        "observation": "NO_MATCHING_DIRECT_SYMBOL_OBSERVED",
+        "disposition": "PENDING",
+        "limitation": "No direct match does not prove absence of transitive, internal, aliased or runtime-loaded glibc paths."
+      },
+      "direct_symbol_review_run": 49245673937
     },
     {
       "package": "libgcc-s1",
@@ -568,8 +650,43 @@
     "peak_bytes": 200294400,
     "oom_kills": 0
   },
-  "full_scale": "NOT_RUN",
+  "full_scale": "FAIL_20G_ORIGINAL_PROFILE",
   "native_nvme": "NOT_RUN",
   "security_approval": "PENDING",
-  "release_authorized": false
+  "release_authorized": false,
+  "dev_dataset_10g": {
+    "status": "PASS",
+    "run_id": 49244903579,
+    "job_id": 151500252626,
+    "artifact_id": 16731720648,
+    "artifact_digest": "sha256:d5d31b2f7b4bf60c08271baef95507b17e42b856a35815b331f8cb7c365082be",
+    "dataset_mib": 10240,
+    "memory_max_mib": 2048,
+    "memory_high_mib": 1920,
+    "peak_tolerance_bytes": 0,
+    "swap_limit_bytes": 0,
+    "acknowledged_records": 10240,
+    "verified_records": 10240,
+    "source_of_pass": "Successful strict workload and validate_report step; detailed raw sample metrics retained in artifact, not independently re-extracted in this index.",
+    "previous_peak_excess_bytes": {
+      "dataset_10g": 798720,
+      "dataset_20g": 786432
+    },
+    "scope": "Dev early-reclaim profile only, not original 20 GiB release gate."
+  },
+  "glibc_import_review": {
+    "needed": [
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libc.so.6"
+    ],
+    "undefined_symbol_count": 231,
+    "defined_symbol_count": 5088,
+    "loader_or_process_imports": [
+      "dlsym",
+      "dlsym@GLIBC_2.34"
+    ],
+    "scope": "Exact retained symbol and tracked source observations only; no independent nonreachability conclusion.",
+    "security_approval": "PENDING"
+  }
 }
