@@ -16,7 +16,8 @@
     "dependency_and_origin": 49091844975,
     "linkage": 49221289261,
     "glibc_import_review": 49245673937,
-    "dev_dataset_10g": 49244903579
+    "dev_dataset_10g": 49244903579,
+    "dataset_loader_review": 49273137507
   },
   "artifacts": [
     {
@@ -63,6 +64,11 @@
       "name": "glibc-import-review",
       "id": 16731281472,
       "digest": "sha256:ab351a277bab74cf391ea5e33bf6f9a65a59a85a6953308d91d5836c2e735229"
+    },
+    {
+      "name": "dataset-loader-review",
+      "id": 16743807500,
+      "digest": "sha256:9ac458dbc3e2bca9f1dc2b809d22de07822cfb60512580c184dd3de3960d569b"
     }
   ],
   "finding_count": 25,
@@ -667,12 +673,56 @@
     "swap_limit_bytes": 0,
     "acknowledged_records": 10240,
     "verified_records": 10240,
-    "source_of_pass": "Successful strict workload and validate_report step; detailed raw sample metrics retained in artifact, not independently re-extracted in this index.",
+    "source_of_pass": "Original successful strict run plus independent raw report revalidation and metrics extraction in 49273137507.",
     "previous_peak_excess_bytes": {
       "dataset_10g": 798720,
       "dataset_20g": 786432
     },
-    "scope": "Dev early-reclaim profile only, not original 20 GiB release gate."
+    "scope": "Dev early-reclaim profile only, not original 20 GiB release gate.",
+    "metrics": {
+      "candidate_sha": "b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c",
+      "image_id": "sha256:d3b7d029ac5b5197e14b3cf174fb37261d7273718afdacf8ac1476cf05287cde",
+      "dataset_mib": 10240,
+      "memory_samples": 48,
+      "max_peak_bytes": 2014834688,
+      "max_current_bytes": 2009903104,
+      "max_event_high": 18644,
+      "max_oom_kill": 0,
+      "write_seconds": 124.204049944,
+      "verify_seconds": 44.836644138999986,
+      "write_mib_per_sec": 82.44497667038166,
+      "verify_mib_per_sec": 228.38462147734654,
+      "write_latency": {
+        "count": 10240,
+        "p50_ms": 7.832595,
+        "p95_ms": 17.07117,
+        "p99_ms": 31.363033,
+        "max_ms": 101.33666
+      },
+      "read_latency": {
+        "count": 10240,
+        "p50_ms": 14.618438,
+        "p95_ms": 21.308202,
+        "p99_ms": 33.502295,
+        "max_ms": 68.367773
+      },
+      "disk_after_write": {
+        "file_length_bytes": 12886503424,
+        "allocated_file_bytes": 11509694464,
+        "filesystem_available_bytes": 79452004352,
+        "file_length_to_logical_ratio": 1.2001297948433305,
+        "allocated_to_logical_ratio": 1.0719065367308234
+      },
+      "disk_after_restart": {
+        "file_length_bytes": 12886503424,
+        "allocated_file_bytes": 11513905152,
+        "filesystem_available_bytes": 79447777280
+      },
+      "verified_records": 10240,
+      "dataset_sha256": "464bcb1bb86d39e9074944f56f91a280427fdc35eaecd84b7d269a42631699ac",
+      "release_authorized": false
+    },
+    "metrics_producer_run": 49273137507
   },
   "glibc_import_review": {
     "needed": [
@@ -688,5 +738,18 @@
     ],
     "scope": "Exact retained symbol and tracked source observations only; no independent nonreachability conclusion.",
     "security_approval": "PENDING"
+  },
+  "loader_reference_review": {
+    "candidate_sha": "b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c",
+    "image_id": "sha256:d3b7d029ac5b5197e14b3cf174fb37261d7273718afdacf8ac1476cf05287cde",
+    "server_sha256": "1e5af7b5b8b04f2bfc89ab8cad9897e5492a7684cf8f84b03130326a01817a90",
+    "relocation_count": 1,
+    "annotated_reference_count": 1,
+    "observed_functions": [
+      "<std::sys::thread::unix::Thread>::new"
+    ],
+    "security_approval": "PENDING",
+    "release_authorized": false,
+    "scope": "Direct relocation references only; indirect calls, register data flow and runtime resolution not proven."
   }
 }

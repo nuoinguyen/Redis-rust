@@ -1,0 +1,13 @@
+{
+  "candidate_sha": "b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c",
+  "image_id": "sha256:d3b7d029ac5b5197e14b3cf174fb37261d7273718afdacf8ac1476cf05287cde",
+  "server_sha256": "1e5af7b5b8b04f2bfc89ab8cad9897e5492a7684cf8f84b03130326a01817a90",
+  "relocation_count": 1,
+  "annotated_reference_count": 1,
+  "observed_functions": [
+    "<std::sys::thread::unix::Thread>::new"
+  ],
+  "security_approval": "PENDING",
+  "release_authorized": false,
+  "scope": "Direct relocation references only; indirect calls, register data flow and runtime resolution not proven."
+}

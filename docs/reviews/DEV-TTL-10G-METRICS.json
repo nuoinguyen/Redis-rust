@@ -1,0 +1,43 @@
+{
+  "candidate_sha": "b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c",
+  "image_id": "sha256:d3b7d029ac5b5197e14b3cf174fb37261d7273718afdacf8ac1476cf05287cde",
+  "dataset_mib": 10240,
+  "memory_samples": 48,
+  "max_peak_bytes": 2014834688,
+  "max_current_bytes": 2009903104,
+  "max_event_high": 18644,
+  "max_oom_kill": 0,
+  "write_seconds": 124.204049944,
+  "verify_seconds": 44.836644138999986,
+  "write_mib_per_sec": 82.44497667038166,
+  "verify_mib_per_sec": 228.38462147734654,
+  "write_latency": {
+    "count": 10240,
+    "p50_ms": 7.832595,
+    "p95_ms": 17.07117,
+    "p99_ms": 31.363033,
+    "max_ms": 101.33666
+  },
+  "read_latency": {
+    "count": 10240,
+    "p50_ms": 14.618438,
+    "p95_ms": 21.308202,
+    "p99_ms": 33.502295,
+    "max_ms": 68.367773
+  },
+  "disk_after_write": {
+    "file_length_bytes": 12886503424,
+    "allocated_file_bytes": 11509694464,
+    "filesystem_available_bytes": 79452004352,
+    "file_length_to_logical_ratio": 1.2001297948433305,
+    "allocated_to_logical_ratio": 1.0719065367308234
+  },
+  "disk_after_restart": {
+    "file_length_bytes": 12886503424,
+    "allocated_file_bytes": 11513905152,
+    "filesystem_available_bytes": 79447777280
+  },
+  "verified_records": 10240,
+  "dataset_sha256": "464bcb1bb86d39e9074944f56f91a280427fdc35eaecd84b7d269a42631699ac",
+  "release_authorized": false
+}
