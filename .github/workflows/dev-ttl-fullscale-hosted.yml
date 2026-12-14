@@ -1,0 +1,87 @@
+name: Dev TTL full-scale dataset on disposable hosted runner
+on:
+  push:
+    branches: ['experiment/dev-ttl-runtime-closure']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 250
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Provision disposable hosted runner storage
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = "true"
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          test "$RUNNER_OS" = "Linux"
+          # Never perform these removals on a self-hosted runner or remote Docker daemon.
+          test -z "${DOCKER_HOST:-}"
+          test "$(docker context show)" = "default"
+          root="$(docker info --format '{{.DockerRootDir}}')"
+          test "$root" = "/var/lib/docker"
+          avail() { df -PB1 "$root" | awk 'NR==2{print $4}'; }
+          # Leave extra headroom for archive download and extraction.
+          target=110000000000
+          before="$(avail)"
+          printf 'before=%s\n' "$before" | tee "$RUNNER_TEMP/storage-provision.txt"
+          for dir in /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc; do
+            test "$(avail)" -lt "$target" || break
+            test -d "$dir" || continue
+            test ! -L "$dir" || continue
+            test "$(readlink -f "$dir")" = "$dir" || continue
+            test "$(stat -c %d "$dir")" = "$(sudo stat -c %d "$root")" || continue
+            # Do not cross filesystems or remove anything containing a mount.
+            if findmnt -rn -o TARGET | awk -v p="$dir" '$0==p || index($0,p"/")==1{found=1} END{exit !found}'; then
+              continue
+            fi
+            printf 'remove_unused_hosted_sdk=%s\n' "$dir" | tee -a "$RUNNER_TEMP/storage-provision.txt"
+            sudo rm -rf --one-file-system -- "$dir"
+            printf 'available=%s\n' "$(avail)" | tee -a "$RUNNER_TEMP/storage-provision.txt"
+          done
+          printf 'after=%s\n' "$(avail)" | tee -a "$RUNNER_TEMP/storage-provision.txt"
+      - name: Verify exact completed runtime artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16667659093" > "$RUNNER_TEMP/artifact.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49091574101" > "$RUNNER_TEMP/run.json"
+          python3 - "$RUNNER_TEMP/artifact.json" "$RUNNER_TEMP/run.json" <<'PY'
+          import json,sys
+          a=json.load(open(sys.argv[1]));r=json.load(open(sys.argv[2]))
+          assert a["id"]==16667659093 and a["name"]=="dev-ttl-physical-runtime" and not a["expired"]
+          assert a["digest"]=="sha256:cf1ff30f8892305728198489086a57410d0eecc60d42001194ac1628319e5695"
+          assert a["workflow_run"]["id"]==49091574101 and r["id"]==49091574101
+          assert r["head_sha"]=="185ab73fec87f9e7d4c0d96fd14865ff530abf98" and r["run_attempt"]==1 and r["conclusion"]=="success"
+          PY
+          gh run download 49091574101 --repo "$GITHUB_REPOSITORY" --name dev-ttl-physical-runtime --dir "$RUNNER_TEMP/final"
+      - name: Verify explicit runner flag and probe actual disposable volume
+        run: |
+          python3 -E -B tests/acceptance/full_scale.py --help
+          python3 -E -B tests/acceptance/dev_physical_full_scale.py --artifact "$RUNNER_TEMP/final" --output "$RUNNER_TEMP/preflight.json"
+      - name: Run unchanged full-scale gate only if native probe is ready
+        run: |
+          set -euo pipefail
+          status="$(python3 -E -B -c 'import json,sys;print(json.load(open(sys.argv[1]))["dataset_preflight"])' "$RUNNER_TEMP/preflight.json")"
+          if test "$status" = BLOCKED_INSUFFICIENT_SPACE; then
+            echo "Still blocked by real volume capacity; full-scale NOT_RUN"
+            exit 0
+          fi
+          test "$status" = SPACE_READY
+          git cat-file -e 'b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c^{commit}'
+          python3 -E -B tests/acceptance/full_scale.py --sha b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c --storage-format v2 --dev-physical-image "$RUNNER_TEMP/final" --output "$RUNNER_TEMP/full-scale"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev-ttl-fullscale-hosted-evidence
+          path: |
+            ${{ runner.temp }}/storage-provision.txt
+            ${{ runner.temp }}/preflight.json
+            ${{ runner.temp }}/full-scale/
+          if-no-files-found: error
