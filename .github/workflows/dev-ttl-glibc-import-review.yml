@@ -1,0 +1,43 @@
+name: Dev TTL glibc direct import applicability review
+on:
+  push:
+    branches: ['experiment/dev-ttl-runtime-closure']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c
+          path: candidate
+          persist-credentials: false
+      - name: Verify and reuse completed exact linkage artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16721291239" > "$RUNNER_TEMP/meta.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49221289261" > "$RUNNER_TEMP/run.json"
+          python3 -E -B - "$RUNNER_TEMP/meta.json" "$RUNNER_TEMP/run.json" <<'PY'
+          import json,sys
+          a=json.load(open(sys.argv[1]));r=json.load(open(sys.argv[2]))
+          assert a["id"]==16721291239 and a["name"]=="dev-ttl-advisory-linkage" and not a["expired"]
+          assert a["digest"]=="sha256:3402bdec72aa606cd82a810ad3572a1aef2fabbc0a94c9d716955c581721746c"
+          assert a["workflow_run"]["id"]==49221289261 and r["id"]==49221289261
+          assert r["head_sha"]=="ef99f708cdcdcc1ac57869b39185c828ab078826" and r["conclusion"]=="success" and r["run_attempt"]==1
+          PY
+          gh run download 49221289261 --repo "$GITHUB_REPOSITORY" --name dev-ttl-advisory-linkage --dir "$RUNNER_TEMP/linkage"
+      - name: Review direct glibc symbols and numeric bind source
+        run: python3 -E -B tests/acceptance/dev_glibc_import_review.py --artifact "$RUNNER_TEMP/linkage" --candidate candidate --output "$RUNNER_TEMP/glibc-import-review.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dev-ttl-glibc-import-review
+          path: ${{ runner.temp }}/glibc-import-review.json
+          if-no-files-found: error
