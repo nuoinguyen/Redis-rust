@@ -1,0 +1,40 @@
+name: Dev adaptive persistent blocking worker comparison
+on:
+  push:
+    branches: ['experiment/v2-adaptive-persistent-worker']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c
+          path: baseline
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Preflight benchmark
+        run: python3 -E -B tests/performance/dev_adaptive_tail.py --help
+      - name: Verify group queue, failure, drain and lifecycle contracts
+        run: |
+          cargo test --locked -p rustcache-core
+          cargo test --locked -p rustcache-server --features experimental-v2 lifecycle_tests
+      - name: Build both exact V2 engines
+        run: |
+          test "$(git -C baseline rev-parse HEAD)" = "b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cargo build --locked --release --manifest-path baseline/Cargo.toml -p rustcache-server --features experimental-v2
+          cargo build --locked --release -p rustcache-server --features experimental-v2
+      - name: Sustained paired adaptive worker comparison
+        run: python3 -E -B tests/performance/dev_adaptive_tail.py --baseline baseline/target/release/rustcache --candidate target/release/rustcache --output "$RUNNER_TEMP/adaptive-tail.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: adaptive-worker-sustained-comparison
+          path: ${{ runner.temp }}/adaptive-tail.json
+          if-no-files-found: warn
