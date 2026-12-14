@@ -1,7 +1,6 @@
 name: Dev TTL exact-candidate dependency and base signature
 on:
-  push:
-    branches: ['experiment/dev-ttl-runtime-closure']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

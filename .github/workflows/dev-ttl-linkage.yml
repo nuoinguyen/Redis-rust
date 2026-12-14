@@ -1,0 +1,48 @@
+name: Dev TTL exact-image advisory register and linkage
+on:
+  push:
+    branches: ['experiment/dev-ttl-runtime-closure']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c
+          path: candidate
+          persist-credentials: false
+      - name: Verify completed exact runtime producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16667659093" > "$RUNNER_TEMP/artifact.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49091574101" > "$RUNNER_TEMP/run.json"
+          python3 - "$RUNNER_TEMP/artifact.json" "$RUNNER_TEMP/run.json" <<'PY'
+          import json,sys
+          a=json.load(open(sys.argv[1]));r=json.load(open(sys.argv[2]))
+          assert a["id"]==16667659093 and a["name"]=="dev-ttl-physical-runtime" and not a["expired"]
+          assert a["digest"]=="sha256:cf1ff30f8892305728198489086a57410d0eecc60d42001194ac1628319e5695"
+          assert a["workflow_run"]["id"]==49091574101 and r["id"]==49091574101
+          assert r["head_sha"]=="185ab73fec87f9e7d4c0d96fd14865ff530abf98" and r["run_attempt"]==1 and r["conclusion"]=="success"
+          PY
+          gh run download 49091574101 --repo "$GITHUB_REPOSITORY" --name dev-ttl-physical-runtime --dir "$RUNNER_TEMP/final"
+      - name: Qualify exact archive, paired scan, regressions and completed soak
+        run: python3 -E -B tests/acceptance/dev_runtime_soak.py --candidate candidate --producer "$RUNNER_TEMP/final" --output "$RUNNER_TEMP/register" --register-only
+      - name: Review static linkage of exact new binary and register
+        run: PYTHONPATH="$GITHUB_WORKSPACE/candidate/tests/acceptance" python3 -B tests/acceptance/dev_runtime_linkage_review.py --candidate candidate --final "$RUNNER_TEMP/final" --handoff "$RUNNER_TEMP/register" --output "$RUNNER_TEMP/linkage"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev-ttl-advisory-linkage
+          path: |
+            ${{ runner.temp }}/register/
+            ${{ runner.temp }}/linkage/
+          if-no-files-found: warn
