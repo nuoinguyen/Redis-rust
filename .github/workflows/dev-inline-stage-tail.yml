@@ -1,7 +1,6 @@
 name: Dev V2 inline stage crash and sustained paired confirmation
 on:
-  push:
-    branches: ['experiment/v2-inline-stage-tail']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
