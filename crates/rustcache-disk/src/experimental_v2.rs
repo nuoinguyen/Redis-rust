@@ -191,6 +191,37 @@ fn stage_counted<'a>(tx:&WriteTransaction,chunk:usize,quota:u64,changes:impl Int
     }
     Ok((Stage::Applied,stats))
 }
+// Single inline SET without expiry, including repeated stages in a
+// group. No chunk or TTL rows can change when both headers are inline
+// and have zero expiry. Return None for the original general path.
+// Keep the same quota preflight and checked() poisoning contract.
+fn stage_inline_no_expiry(tx:&WriteTransaction,quota:u64,id:&[u8],bytes:&[u8])->Result<Option<Stage>>{
+    ensure!(id.len()<=4096,"key too large");
+    ensure!(bytes.len()<=INLINE,"invalid inline length");
+    let mut h=tx.open_table(HEAD)?;
+    let (old_charge,unchanged)=match h.get(id)?{
+        Some(row)=>{
+            let raw=row.value();
+            let(expiry,len)=header(raw)?;
+            if expiry!=0 || len>INLINE{return Ok(None);}
+            (charge(id,len),len==bytes.len()&&&raw[16..]==bytes)
+        }
+        None=>(0,false),
+    };
+    let mut m=tx.open_table(META)?;
+    let before=m.get(USED)?.ok_or_else(||anyhow::anyhow!("missing quota"))?.value();
+    let after=before.checked_sub(old_charge).and_then(|v|v.checked_add(charge(id,bytes.len())))
+        .ok_or_else(||anyhow::anyhow!("invalid quota projection"))?;
+    if !(Projection{before,after}).fits(quota){return Ok(Some(Stage::QuotaRejected));}
+    if !unchanged{
+        let mut raw=[0u8;16+INLINE];
+        raw[8..16].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+        raw[16..16+bytes.len()].copy_from_slice(bytes);
+        h.insert(id,&raw[..16+bytes.len()])?;
+    }
+    if before!=after{m.insert(USED,after)?;}
+    Ok(Some(Stage::Applied))
+}
 fn apply(db:&Database,chunk:usize,quota:u64,changes:&Changes,commit:bool)->Result<bool>{
     let tx=ExperimentalTransaction{tx:db.begin_write()?,chunk,poisoned:Cell::new(false)};
     if tx.stage(quota,changes)?==Stage::QuotaRejected{return Ok(false);}
@@ -829,6 +860,10 @@ impl Transaction for ExperimentalTransaction{
     fn stage_entry(&self,quota:u64,id:&[u8],v:&Entry)->Result<Stage>{
         self.checked(||{
             ensure!(v.expires_ms!=Some(0),"invalid expiry sentinel");
+            if v.expires_ms.is_none() && v.value.len()<=INLINE{
+                ensure!(self.chunk>0,"invalid chunk size");
+                if let Some(result)=stage_inline_no_expiry(&self.tx,quota,id,v.value.as_ref())?{return Ok(result);}
+            }
             stage(&self.tx,self.chunk,quota,[(id,Some((v.value.as_ref(),v.expires_ms.unwrap_or(0))))])
         })
     }
@@ -1582,6 +1617,40 @@ fn backend_trait_contract_v2()->Result<()>{
     Ok(())
 }
 
+#[test]
+fn inline_stage_preserves_quota_order_fallback_and_poisoning()->Result<()>{
+    let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-inline-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
+    fs::create_dir(&root.0)?;
+    let path=root.0.join("v2.redb");
+    let disk=ExperimentalDisk::create(&path,8*1024*1024,60*1024)?;
+    let entry=|len:usize,byte:u8,expires_ms:Option<u64>|Entry{value:vec![byte;len].into(),expires_ms};
+    let q=charge(b"a",INLINE);
+    let tx=disk.begin()?;
+    let put=|tx:&ExperimentalTransaction,quota:u64,key:&[u8],e:&Entry|Transaction::stage_entry(tx,quota,key,e);
+    assert_eq!(put(&tx,q-1,b"a",&entry(INLINE,1,None))?,Stage::QuotaRejected);
+    assert_eq!(put(&tx,q,b"a",&entry(INLINE,1,None))?,Stage::Applied);
+    assert_eq!(put(&tx,q,b"a",&entry(INLINE,2,None))?,Stage::Applied);
+    assert_eq!(put(&tx,q,b"a",&entry(INLINE,2,None))?,Stage::Applied);
+    assert_eq!(put(&tx,q,b"b",&entry(0,0,None))?,Stage::QuotaRejected);
+    assert_eq!(put(&tx,q,b"a",&entry(1,3,Some(100)))?,Stage::Applied);
+    assert_eq!(put(&tx,q,b"a",&entry(1,4,None))?,Stage::Applied);
+    assert_eq!(put(&tx,q+1,b"a",&entry(INLINE+1,5,None))?,Stage::Applied);
+    assert_eq!(put(&tx,q,b"a",&entry(INLINE,6,None))?,Stage::Applied);
+    assert_eq!(tx.metadata(b"a")?.unwrap().logical_bytes,q);
+    tx.commit()?;
+    assert_eq!(disk.verify()?.logical_bytes,q);
+    assert_eq!(disk.verify()?.ttl_entries,0);
+    assert_eq!(disk.read_many(&[b"a"],0,INLINE)?[0].as_ref().unwrap().bytes,vec![6;INLINE]);
+    let tx=disk.begin()?;
+    assert_eq!(put(&tx,q,b"a",&entry(INLINE,7,None))?,Stage::Applied);
+    assert!(put(&tx,q,&vec![0;4097],&entry(0,0,None)).is_err());
+    assert!(tx.commit().is_err());
+    drop(disk);
+    let disk=ExperimentalDisk::open(&path,8*1024*1024)?;
+    assert_eq!(disk.verify()?.logical_bytes,q);
+    assert_eq!(disk.read_many(&[b"a"],0,INLINE)?[0].as_ref().unwrap().bytes,vec![6;INLINE]);
+    Ok(())
+}
 #[test]
 fn staged_write_snapshot_quota_and_poisoning()->Result<()>{
     let root=Temp(std::env::temp_dir().join(format!("rustcache-v2-stage-{}-{}",std::process::id(),rustcache_expiration::now_ms())));
