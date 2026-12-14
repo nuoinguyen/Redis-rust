@@ -1,7 +1,6 @@
 name: Dev adaptive persistent blocking worker comparison
 on:
-  push:
-    branches: ['experiment/v2-adaptive-persistent-worker']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

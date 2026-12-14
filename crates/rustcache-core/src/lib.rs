@@ -35,16 +35,7 @@ impl<B:Backend> Clone for Group<B>{
 impl<B:Backend+'static> Group<B> {
     pub fn start(store:Arc<Store<B>>,collection:Collection)->(Self,tokio::task::JoinHandle<Result<(),&'static str>>) {
         let (tx,rx)=mpsc::channel(QUEUE);
-        // Adaptive collection has no timer. Keep a single blocking worker
-        // for the group lifetime rather than schedule a new blocking task
-        // for each transaction. All waits still use the bounded mpsc queue.
-        // The service closes the final sender and joins this worker at
-        // shutdown; the started blocking task must not be aborted.
-        let db=store.clone();
-        let task=if collection==Collection::Adaptive{
-            let runtime=tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move||runtime.block_on(run(db,rx,collection,true)))
-        }else{tokio::spawn(run(db,rx,collection,false))};
+        let task=tokio::spawn(run(store.clone(),rx,collection));
         (Self{tx,budget:Arc::new(Semaphore::new(ADMITTED_BYTES)),store},task)
     }
     pub fn eligible(args:&[Bytes])->bool {
@@ -123,7 +114,7 @@ fn close_unexecuted(rx:&mut mpsc::Receiver<Request>,pending:&mut Option<Request>
     if let Some(request)=pending.take(){reject_unexecuted(request,reason);}
     while let Ok(request)=rx.try_recv(){reject_unexecuted(request,reason);}
 }
-async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Request>,collection:Collection,persistent_blocking:bool)->Result<(),&'static str> {
+async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Request>,collection:Collection)->Result<(),&'static str> {
     let mut pending:Option<Request>=None;
     loop {
         let first=match pending.take(){Some(r)=>r,None=>match rx.recv().await{Some(r)=>r,None=>break}};
@@ -151,14 +142,7 @@ async fn run<B:Backend+'static>(store:Arc<Store<B>>,mut rx:mpsc::Receiver<Reques
         store.note_group_dispatch(writes.len(),wait_ns,max_ns);
         let db=store.clone();
         let batch=AdmittedBatch{writes,_permits:permits};
-        // The persistent path runs only on the blocking thread. Keep
-        // the same conservative failure classification and RAII release
-        // on panic as the JoinError from a per-batch blocking task.
-        let result=if persistent_blocking{
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move||batch.execute(|writes|db.group_set(writes)))).map_err(|_|())
-        }else{
-            tokio::task::spawn_blocking(move||batch.execute(|writes|db.group_set(writes))).await.map_err(|_|())
-        };
+        let result=tokio::task::spawn_blocking(move||batch.execute(|writes|db.group_set(writes))).await;
         match result {
             Ok(Ok(results)) if results.len()==replies.len()=>{
                 for (reply,accepted) in replies.into_iter().zip(results) {
@@ -275,7 +259,7 @@ mod tests{
             let args=vec![Bytes::from_static(b"SET"),Bytes::from_static(b"late"),Bytes::from_static(b"new")];
             assert!(matches!(group.submit(args).await,Reply::Error(s) if s.contains("not admitted")));
             assert_eq!(budget.available_permits(),before);
-            let outcome=tokio::time::timeout(Duration::from_secs(2),run(store.clone(),rx,Collection::Adaptive,false)).await?;
+            let outcome=tokio::time::timeout(Duration::from_secs(2),run(store.clone(),rx,Collection::Adaptive)).await?;
             assert_eq!(outcome,Err("storage_shard_failed"));
             for response in replies{
                 assert!(matches!(response.await?,Reply::Error(s) if s.contains("not executed")));
@@ -314,38 +298,6 @@ mod tests{
         drop(rx);
         assert!(response.await.is_err());
         assert_eq!(budget.available_permits(),ADMITTED_BYTES);
-    }
-    #[tokio::test]
-    async fn persistent_adaptive_drains_admitted_writes_on_last_sender()->Result<(),Box<dyn std::error::Error>>{
-        use std::time::{SystemTime,UNIX_EPOCH};
-        let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path=std::env::temp_dir().join(format!("rustcache-group-persistent-{}-{stamp}.redb",std::process::id()));
-        let result:Result<(),Box<dyn std::error::Error>>=async{
-            let open=||Store::open(path.to_str().unwrap(),8*1024*1024,1024*1024,8*1024*1024,0,false);
-            let store=Arc::new(open()?);
-            let (group,task)=Group::start(store.clone(),Collection::Adaptive);
-            let budget=group.budget.clone();
-            let mut responses=Vec::new();
-            for n in 0..16u8{
-                let (reply,response)=oneshot::channel();
-                let key=b"k".to_vec();
-                let value=Bytes::from(vec![n;1024]);
-                let permit=budget.clone().try_acquire_many_owned((key.len()+value.len()) as u32)?;
-                group.tx.send(Request{key,value,reply,permit,enqueued:Instant::now()}).await.ok().unwrap();
-                responses.push(response);
-            }
-            // A disconnected client must not cancel its admitted write.
-            drop(responses.pop());
-            drop(group);
-            assert_eq!(tokio::time::timeout(Duration::from_secs(5),task).await??,Ok(()));
-            for response in responses{assert!(matches!(response.await?,Reply::Simple(s) if s=="OK"));}
-            assert_eq!(budget.available_permits(),ADMITTED_BYTES);
-            drop(store);
-            let reopened=open()?;
-            assert_eq!(reopened.inspect(b"k",|e,_|Ok(e.unwrap().value.clone()))?.as_ref(),&[15u8;1024]);
-            Ok(())
-        }.await;
-        let _=std::fs::remove_file(path);result
     }
     #[tokio::test]
     async fn fixed_window_uses_original_enqueue_deadline(){
