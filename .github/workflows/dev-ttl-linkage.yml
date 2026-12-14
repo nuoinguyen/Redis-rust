@@ -1,7 +1,6 @@
 name: Dev TTL exact-image advisory register and linkage
 on:
-  push:
-    branches: ['experiment/dev-ttl-runtime-closure']
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
