@@ -63,19 +63,27 @@ def load_image(summary,archive):
     equal(image['Config']['User'],'10001','nonroot image')
     return image
 def probe_volume(image):
-    # Probe an actual disposable Docker volume, including remote daemon
-    # filesystems. Never inspect or mount a production volume.
+    # The hardened V2 image deliberately has no shell or coreutils.
+    # Initialize an empty disposable /data volume, then use the existing
+    # fixed-scope statvfs probe in the exact same binary.
     name='rc-dev-preflight-'+uuid.uuid4().hex
     equal(command(['docker','volume','create',name]),name,'volume name')
     try:
-        output=command(['docker','run','--rm','--network','none','--read-only','--cap-drop','ALL',
-            '--security-opt','no-new-privileges','--mount','type=volume,src='+name+',dst=/probe',
-            '--entrypoint','/bin/sh',image,'-c','LC_ALL=C df -Pk /probe'])
-        fields=output.splitlines()[-1].split()
-        require(len(fields)>=6 and fields[-1]=='/probe','unexpected df response')
-        available=int(fields[-3])*1024
-        require(available>=0,'invalid available space')
-        return available
+        args=['docker','run','--rm','--network','none','--read-only','--cap-drop','ALL',
+            '--security-opt','no-new-privileges','--memory','256m','--memory-swap','256m',
+            '--pids-limit','64','--mount','type=volume,src='+name+',dst=/data',
+            '-e','RUSTCACHE_STORAGE_FORMAT=v2','-e','RUSTCACHE_PAGE_CACHE_MB=8',
+            image]
+        command(args+['--init-v2'])
+        output=command(args+['--runtime-probe','disk'])
+        fields={}
+        for line in output.splitlines():
+            key,value=line.split('=',1)
+            require(key not in fields and value.isascii() and value.isdecimal(),'invalid native disk probe field')
+            fields[key]=int(value)
+        equal(set(fields),{'file_length_bytes','allocated_file_bytes','filesystem_available_bytes'},'native disk probe fields')
+        require(fields['file_length_bytes']>0,'missing initialized database')
+        return fields['filesystem_available_bytes']
     finally:command(['docker','volume','rm',name])
 def main():
     p=argparse.ArgumentParser(description=__doc__)

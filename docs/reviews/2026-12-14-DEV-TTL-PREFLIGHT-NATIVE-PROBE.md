@@ -1,0 +1,3 @@
+# Full-scale preflight correction
+
+Run 49227778467 failed after archive qualification and Docker load. The preflight incorrectly assumed /bin/sh and df exist in the intentionally shell-free distroless V2 image. Fix only the diagnostic harness: create a disposable named volume mounted at /data, initialize V2 using the existing binary, and invoke its fixed-scope --runtime-probe disk (statvfs) in a second short-lived container. Both run with no network, read-only root, dropped capabilities, no new privileges, and bounded memory. Validate the exact telemetry fields and remove the disposable volume. No shell or new library added, no runtime rebuild, no source SHA or resource floor change. Full-scale and native remain NOT_RUN until actual evidence.
