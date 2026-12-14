@@ -1,7 +1,6 @@
 name: Dev TTL 10 GiB dataset and prior 20 GiB failure diagnosis
 on:
-  push:
-    branches: ['experiment/dev-ttl-runtime-closure']
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read

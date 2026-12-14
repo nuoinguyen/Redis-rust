@@ -84,6 +84,8 @@ def run(args):
     require(dataset_mib in (10240,DATASET),'unsupported dataset profile')
     require(dataset_mib==DATASET or (physical is not None and storage_format=='v2'),'10 GiB requires explicit Dev physical-image mode')
     floor=(dataset_mib*5+256)*MIB
+    high=getattr(args,'dev_memory_high_mib',None)
+    require(high is None or (high==1920 and physical is not None and dataset_mib==10240 and args.peak_tolerance_mib==0),'memory.high is explicit strict Dev 10 GiB only')
     require(not (audit is not None and physical is not None),'choose one image evidence mode')
     require((audit is None and physical is None) or storage_format=='v2','audited image requires V2')
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
@@ -154,10 +156,15 @@ def run(args):
             raw=output/'dataset-stress-results.json'
             env={k:v for k,v in os.environ.items() if not k.startswith('RUSTCACHE_')}
             env['GITHUB_SHA']=sha
+            entry='tests/dataset_stress.py'
+            if high is not None:
+                entry=str(pathlib.Path(__file__).resolve().with_name('dev_dataset_memory_high.py'))
+                report.update(dev_memory_high_bytes=high*MIB,dev_harness_sha256=hashlib.sha256(pathlib.Path(entry).read_bytes()).hexdigest())
+                save()
             with (output/'dataset.log').open('w') as log:
                 # Old V1 candidate runners need not support newer flags.
                 flags=['--storage-format','v2','--require-image-revision'] if storage_format=='v2' else []
-                subprocess.run([*dataset_python(),'tests/dataset_stress.py','--image',image['Id'],*flags,
+                subprocess.run([*dataset_python(),entry,'--image',image['Id'],*flags,
                     '--dataset-mib',str(dataset_mib),'--memory-mib',str(MEMORY),'--clients',str(CLIENTS),
                     '--payload-pattern','shake256','--page-cache-mib',str(PAGE),'--hot-cache-mib',str(HOT),
                     '--max-peak-overshoot-mib',str(args.peak_tolerance_mib),'--output',str(raw)],
@@ -167,6 +174,10 @@ def run(args):
             if storage_format=='v2':
                 equal(dataset['image_id'],image['Id'],'dataset image ID')
                 equal(dataset['image_revision'],sha,'dataset image revision')
+            if high is not None:
+                for sample in [dataset[k] for k in ('initial','before_restart','restart_initial','after_restart')]+[p['memory'] for p in dataset['write_checkpoints']+dataset['read_checkpoints']]:
+                    equal(sample['dev_memory_high_bytes'],high*MIB,'memory.high sample')
+                equal(dataset['initial']['dev_memory_high_bytes'],high*MIB,'initial memory.high')
             report['dataset_evidence']=validate_report(dataset,sha,args.peak_tolerance_mib*MIB,storage_format,dataset_mib=dataset_mib)
             report['dataset_sha256']=hashlib.sha256(data).hexdigest()
             report['complete']=True
@@ -193,5 +204,6 @@ if __name__=='__main__':
     p.add_argument('--dev-physical-image',type=pathlib.Path,help='exact reviewed TTL derived artifact; diagnostic only, not release approval')
     p.add_argument('--output',required=True,type=pathlib.Path,help='new evidence directory, must not exist')
     p.add_argument('--dev-dataset-mib',type=int,choices=(10240,DATASET),default=DATASET,help='explicit Dev dataset profile; 10 GiB is not the 20 GiB release gate')
+    p.add_argument('--dev-memory-high-mib',type=int,choices=(1920,),help='explicit Dev early reclaim, does not increase memory.max')
     p.add_argument('--peak-tolerance-mib',type=int,default=0,help='explicit 0–4 MiB transient tolerance')
     raise SystemExit(run(p.parse_args()))
