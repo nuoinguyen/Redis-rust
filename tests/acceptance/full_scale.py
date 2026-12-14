@@ -78,7 +78,9 @@ def run(args):
     sha=args.sha
     storage_format=args.storage_format
     audit=args.audited_image
-    require(audit is None or storage_format=='v2','audited image requires V2')
+    physical=getattr(args,'dev_physical_image',None)
+    require(not (audit is not None and physical is not None),'choose one image evidence mode')
+    require((audit is None and physical is None) or storage_format=='v2','audited image requires V2')
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
     require(0<=args.peak_tolerance_mib<=4,'invalid explicit peak tolerance')
     repo=args.repo.resolve()
@@ -110,7 +112,19 @@ def run(args):
             worktree=True
             equal(command(['git','rev-parse','HEAD'],cwd=checkout),sha,'worktree SHA')
             require(not command(['git','status','--porcelain'],cwd=checkout),'dirty candidate worktree')
-            if audit is not None:
+            if physical is not None:
+                # Explicit diagnostic route for the exact Dev derived image.
+                # The original release gate continues to reject this variant.
+                from dev_physical_full_scale import qualify,load_image,probe_volume
+                summary,archive=qualify(physical,sha)
+                image=load_image(summary,archive)
+                available=probe_volume(image['Id'])
+                report.update(evidence_scope='DEV_PHYSICAL_IMAGE_ONLY',release_authorized=False,
+                    audited_archive_sha256=summary['image_archive_sha256'],audited_scan_sha256=summary['scan_sha256'],
+                    preflight_volume_available_bytes=available,required_free_bytes=FLOOR)
+                save()
+                require(available>=FLOOR,'insufficient Docker volume space for full-scale dataset')
+            elif audit is not None:
                 # Import lazily: v2_release_gate imports validate_report.
                 import image_audit as trivy
                 from v2_release_gate import image_security
@@ -171,6 +185,7 @@ if __name__=='__main__':
     p.add_argument('--sha',required=True)
     p.add_argument('--storage-format',choices=('v1','v2'),default='v1')
     p.add_argument('--audited-image',type=pathlib.Path,help='V2 security artifact directory containing retained archive')
+    p.add_argument('--dev-physical-image',type=pathlib.Path,help='exact reviewed TTL derived artifact; diagnostic only, not release approval')
     p.add_argument('--output',required=True,type=pathlib.Path,help='new evidence directory, must not exist')
     p.add_argument('--peak-tolerance-mib',type=int,default=0,help='explicit 0–4 MiB transient tolerance')
     raise SystemExit(run(p.parse_args()))

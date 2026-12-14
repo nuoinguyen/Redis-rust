@@ -1,0 +1,40 @@
+name: Dev TTL physical image full-scale preflight
+on:
+  push:
+    branches: ['experiment/dev-ttl-runtime-closure']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact completed runtime artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16667659093" > "$RUNNER_TEMP/artifact.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49091574101" > "$RUNNER_TEMP/run.json"
+          python3 - "$RUNNER_TEMP/artifact.json" "$RUNNER_TEMP/run.json" <<'PY'
+          import json,sys
+          a=json.load(open(sys.argv[1]));r=json.load(open(sys.argv[2]))
+          assert a["id"]==16667659093 and a["name"]=="dev-ttl-physical-runtime" and not a["expired"]
+          assert a["digest"]=="sha256:cf1ff30f8892305728198489086a57410d0eecc60d42001194ac1628319e5695"
+          assert a["workflow_run"]["id"]==49091574101 and r["id"]==49091574101
+          assert r["head_sha"]=="185ab73fec87f9e7d4c0d96fd14865ff530abf98" and r["run_attempt"]==1 and r["conclusion"]=="success"
+          PY
+          gh run download 49091574101 --repo "$GITHUB_REPOSITORY" --name dev-ttl-physical-runtime --dir "$RUNNER_TEMP/final"
+      - name: Verify explicit runner flag and probe actual disposable volume
+        run: |
+          python3 -E -B tests/acceptance/full_scale.py --help
+          python3 -E -B tests/acceptance/dev_physical_full_scale.py --artifact "$RUNNER_TEMP/final" --output "$RUNNER_TEMP/preflight.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dev-ttl-fullscale-preflight
+          path: ${{ runner.temp }}/preflight.json
+          if-no-files-found: error
