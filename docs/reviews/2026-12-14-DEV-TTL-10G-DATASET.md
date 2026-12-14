@@ -1,0 +1,5 @@
+# Dev 10 GiB dataset profile — user-directed scope adjustment
+
+User request 2026-12-14: reduce full-scale dataset from 20 GiB to 10 GiB. Implement explicit Dev physical-image profile 10240 MiB with unchanged 2048 MiB RAM/no swap, 4 clients, SHAKE256 payloads, 64 MiB page/128 MiB hot cache, zero peak tolerance, all acknowledged records verified after restart, same offline integrity checks and 5x+256MiB space policy (50.25 GiB free). The existing release gate still defaults to 20480 MiB and cannot consume 10 GiB results as 20 GiB PASS. No SDK removal needed if native 10 GiB preflight passes.
+
+Previous 20 GiB run 49240578617 failed dataset subprocess despite capacity 112984526848 bytes (above floor 107642617856). Retain failed evidence 16729331480, digest sha256:90922831ab4ca64d237cbf27bf83c4c859981d892291cc4a08284400533cd2a5. Diagnose actual dataset log independently; lowering scope does not resolve any underlying failure. New workflow prints prior error and captures new failure diagnostics. Candidate b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c, exact existing runtime archive, no source or image change. No release authorization or NVMe qualification.

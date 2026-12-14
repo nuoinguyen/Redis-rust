@@ -1,0 +1,85 @@
+name: Dev TTL 10 GiB dataset and prior 20 GiB failure diagnosis
+on:
+  push:
+    branches: ['experiment/dev-ttl-runtime-closure']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 250
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Inspect retained 20 GiB failure without replay
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16729331480" > "$RUNNER_TEMP/prior-meta.json"
+          python3 -E -B - "$RUNNER_TEMP/prior-meta.json" <<'PY'
+          import json,sys
+          a=json.load(open(sys.argv[1]))
+          assert a["id"]==16729331480 and a["workflow_run"]["id"]==49240578617 and not a["expired"]
+          assert a["digest"]=="sha256:90922831ab4ca64d237cbf27bf83c4c859981d892291cc4a08284400533cd2a5"
+          PY
+          gh run download 49240578617 --repo "$GITHUB_REPOSITORY" --name dev-ttl-fullscale-hosted-evidence --dir "$RUNNER_TEMP/prior"
+          python3 -E -B - "$RUNNER_TEMP/prior/full-scale" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          for name in ("full-scale-acceptance.json","dataset-stress-results.json"):
+              f=p/name
+              if f.is_file():
+                  x=json.loads(f.read_bytes())
+                  print(name,json.dumps({k:v for k,v in x.items() if k in ("error","complete","acknowledged_records","verified_records","disk_initial","initial","before_restart","cleanup_errors")},indent=2))
+          f=p/"dataset.log"
+          if f.is_file():print(f.read_text(errors="replace")[-12000:])
+          PY
+      - name: Verify exact completed runtime artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16667659093" > "$RUNNER_TEMP/artifact.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49091574101" > "$RUNNER_TEMP/run.json"
+          python3 - "$RUNNER_TEMP/artifact.json" "$RUNNER_TEMP/run.json" <<'PY'
+          import json,sys
+          a=json.load(open(sys.argv[1]));r=json.load(open(sys.argv[2]))
+          assert a["id"]==16667659093 and a["name"]=="dev-ttl-physical-runtime" and not a["expired"]
+          assert a["digest"]=="sha256:cf1ff30f8892305728198489086a57410d0eecc60d42001194ac1628319e5695"
+          assert a["workflow_run"]["id"]==49091574101 and r["id"]==49091574101
+          assert r["head_sha"]=="185ab73fec87f9e7d4c0d96fd14865ff530abf98" and r["run_attempt"]==1 and r["conclusion"]=="success"
+          PY
+          gh run download 49091574101 --repo "$GITHUB_REPOSITORY" --name dev-ttl-physical-runtime --dir "$RUNNER_TEMP/final"
+      - name: Verify explicit runner flag and probe actual disposable volume
+        run: |
+          python3 -E -B tests/acceptance/full_scale.py --help
+          python3 -E -B tests/acceptance/dev_physical_full_scale.py --artifact "$RUNNER_TEMP/final" --dev-dataset-mib 10240 --output "$RUNNER_TEMP/preflight.json"
+      - name: Run explicit Dev 10 GiB gate only if native probe is ready
+        run: |
+          set -euo pipefail
+          status="$(python3 -E -B -c 'import json,sys;print(json.load(open(sys.argv[1]))["dataset_preflight"])' "$RUNNER_TEMP/preflight.json")"
+          if test "$status" = BLOCKED_INSUFFICIENT_SPACE; then
+            echo "Still blocked by real volume capacity; full-scale NOT_RUN"
+            exit 0
+          fi
+          test "$status" = SPACE_READY
+          git cat-file -e 'b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c^{commit}'
+          python3 -E -B tests/acceptance/full_scale.py --sha b6cb0db9db7bf1622a94dfa1a2cd92a033d0b23c --storage-format v2 --dev-physical-image "$RUNNER_TEMP/final" --dev-dataset-mib 10240 --output "$RUNNER_TEMP/full-scale"
+      - name: Print dataset failure details
+        if: failure()
+        run: |
+          if test -f "$RUNNER_TEMP/full-scale/dataset.log"; then tail -c 16000 "$RUNNER_TEMP/full-scale/dataset.log"; fi
+          if test -f "$RUNNER_TEMP/full-scale/full-scale-acceptance.json"; then cat "$RUNNER_TEMP/full-scale/full-scale-acceptance.json"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev-ttl-10g-dataset-evidence
+          path: |
+            ${{ runner.temp }}/prior/
+            ${{ runner.temp }}/preflight.json
+            ${{ runner.temp }}/full-scale/
+          if-no-files-found: error

@@ -14,31 +14,32 @@ PAGE=64
 HOT=128
 FLOOR=(DATASET*5+256)*MIB
 PLAN=64+8+PAGE+HOT+32*CLIENTS
-def validate_report(x,sha,tolerance,storage_format='v1'):
+def validate_report(x,sha,tolerance,storage_format='v1',*,dataset_mib=DATASET):
+    require(dataset_mib in (10240,DATASET),'unsupported dataset profile')
     require(storage_format in ('v1','v2'),'invalid storage format')
     equal(x.get('storage_format','v1'),storage_format,'storage format')
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
     require(type(tolerance) is int and 0<=tolerance<=4*MIB and tolerance%MIB==0,'invalid peak tolerance')
-    for k,v in {'sha':sha,'complete':True,'dataset_mib':DATASET,'memory_mib':MEMORY,
+    for k,v in {'sha':sha,'complete':True,'dataset_mib':dataset_mib,'memory_mib':MEMORY,
                 'clients':CLIENTS,'page_cache_mib':PAGE,'hot_cache_mib':HOT,
                 'planned_memory_mib':PLAN,'payload_pattern':'shake256',
-                'acknowledged_records':DATASET,'verified_records':DATASET,
-                'peak_overshoot_tolerance_bytes':tolerance,'required_free_bytes':FLOOR}.items():
+                'acknowledged_records':dataset_mib,'verified_records':dataset_mib,
+                'peak_overshoot_tolerance_bytes':tolerance,'required_free_bytes':((dataset_mib*5+256)*MIB)}.items():
         equal(x[k],v,k)
     require(not any(k in x for k in ('error','cleanup_error','cleanup_errors')),'dataset reports an error')
     if storage_format=='v2':
         equal(x['initialization']['exit_code'],0,'V2 initialization')
         accounting(x['restart_initial'],MEMORY*MIB,tolerance)
         points=x['read_checkpoints']
-        equal([p['records'] for p in points],list(range(DATASET//CLIENTS,DATASET+1,DATASET//CLIENTS)),'V2 read checkpoint coverage')
+        equal([p['records'] for p in points],list(range(dataset_mib//CLIENTS,dataset_mib+1,dataset_mib//CLIENTS)),'V2 read checkpoint coverage')
         for point in points:accounting(point['memory'],MEMORY*MIB,tolerance)
-    expected=DATASET*(MIB+8)+sum(len(f'data:{i}') for i in range(DATASET))
+    expected=dataset_mib*(MIB+8)+sum(len(f'data:{i}') for i in range(dataset_mib))
     equal(x['logical_bytes'],expected,'logical bytes')
-    require(x['disk_initial']['filesystem_available_bytes']>=FLOOR,'insufficient initial volume space')
+    require(x['disk_initial']['filesystem_available_bytes']>=((dataset_mib*5+256)*MIB),'insufficient initial volume space')
     for phase in ('initial','before_restart','after_restart'):
         accounting(x[phase],MEMORY*MIB,tolerance)
     points=x['write_checkpoints']
-    equal([p['records'] for p in points],list(range(256,DATASET+1,256)),'write checkpoint coverage')
+    equal([p['records'] for p in points],list(range(256,dataset_mib+1,256)),'write checkpoint coverage')
     previous=0
     for point in points:
         at=point['elapsed_seconds']
@@ -46,7 +47,7 @@ def validate_report(x,sha,tolerance,storage_format='v1'):
         accounting(point['memory'],MEMORY*MIB,tolerance)
         previous=at
     for phase in ('write','read'):
-        latency(x[phase+'_latency'],DATASET)
+        latency(x[phase+'_latency'],dataset_mib)
     for name in ('write_seconds','verify_seconds'):
         require(type(x[name]) in (int,float) and math.isfinite(x[name]) and x[name]>0,'invalid duration')
     for name in ('disk_after_write','disk_after_restart'):
@@ -58,11 +59,11 @@ def validate_report(x,sha,tolerance,storage_format='v1'):
     fields=dict(t.split('=',1) for t in offline['stdout'].split() if '=' in t)
     equal(fields['integrity'],'ok','offline integrity')
     if storage_format=='v2':equal(fields['storage_format_version'],'2','offline format')
-    equal(int(fields['entries']),DATASET,'offline records')
+    equal(int(fields['entries']),dataset_mib,'offline records')
     equal(int(fields['ttl_entries']),0,'offline TTL')
     equal(int(fields['logical_bytes']),expected,'offline logical bytes')
     equal(int(fields['maintenance_page_cache_configured_bytes']),PAGE*MIB,'offline page cache')
-    return {'candidate_sha':sha,'storage_format':storage_format,'records':DATASET,'logical_bytes':expected,'complete':True,
+    return {'candidate_sha':sha,'storage_format':storage_format,'records':dataset_mib,'logical_bytes':expected,'complete':True,
             'scope':'full-scale dataset and recovery; not NVMe latency or manual approval'}
 
 def command(args,*,cwd=None,timeout=60):
@@ -79,6 +80,10 @@ def run(args):
     storage_format=args.storage_format
     audit=args.audited_image
     physical=getattr(args,'dev_physical_image',None)
+    dataset_mib=getattr(args,'dev_dataset_mib',DATASET)
+    require(dataset_mib in (10240,DATASET),'unsupported dataset profile')
+    require(dataset_mib==DATASET or (physical is not None and storage_format=='v2'),'10 GiB requires explicit Dev physical-image mode')
+    floor=(dataset_mib*5+256)*MIB
     require(not (audit is not None and physical is not None),'choose one image evidence mode')
     require((audit is None and physical is None) or storage_format=='v2','audited image requires V2')
     require(re.fullmatch('[0-9a-f]{40}',sha) is not None,'full candidate SHA required')
@@ -86,7 +91,7 @@ def run(args):
     repo=args.repo.resolve()
     output=args.output.resolve()
     output.mkdir(parents=True,exist_ok=False)
-    report={'candidate_sha':sha,'storage_format':storage_format,'complete':False,'scope':'full-scale dataset and recovery; NVMe and manual approval separate'}
+    report={'candidate_sha':sha,'storage_format':storage_format,'dataset_mib':dataset_mib,'complete':False,'scope':'full-scale dataset and recovery; NVMe and manual approval separate'}
     def save():
         tmp=output/'full-scale-acceptance.tmp'
         tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
@@ -121,9 +126,9 @@ def run(args):
                 available=probe_volume(image['Id'])
                 report.update(evidence_scope='DEV_PHYSICAL_IMAGE_ONLY',release_authorized=False,
                     audited_archive_sha256=summary['image_archive_sha256'],audited_scan_sha256=summary['scan_sha256'],
-                    preflight_volume_available_bytes=available,required_free_bytes=FLOOR)
+                    preflight_volume_available_bytes=available,required_free_bytes=floor)
                 save()
-                require(available>=FLOOR,'insufficient Docker volume space for full-scale dataset')
+                require(available>=floor,'insufficient Docker volume space for requested dataset')
             elif audit is not None:
                 # Import lazily: v2_release_gate imports validate_report.
                 import image_audit as trivy
@@ -153,7 +158,7 @@ def run(args):
                 # Old V1 candidate runners need not support newer flags.
                 flags=['--storage-format','v2','--require-image-revision'] if storage_format=='v2' else []
                 subprocess.run([*dataset_python(),'tests/dataset_stress.py','--image',image['Id'],*flags,
-                    '--dataset-mib',str(DATASET),'--memory-mib',str(MEMORY),'--clients',str(CLIENTS),
+                    '--dataset-mib',str(dataset_mib),'--memory-mib',str(MEMORY),'--clients',str(CLIENTS),
                     '--payload-pattern','shake256','--page-cache-mib',str(PAGE),'--hot-cache-mib',str(HOT),
                     '--max-peak-overshoot-mib',str(args.peak_tolerance_mib),'--output',str(raw)],
                     cwd=checkout,env=env,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=14400)
@@ -162,7 +167,7 @@ def run(args):
             if storage_format=='v2':
                 equal(dataset['image_id'],image['Id'],'dataset image ID')
                 equal(dataset['image_revision'],sha,'dataset image revision')
-            report['dataset_evidence']=validate_report(dataset,sha,args.peak_tolerance_mib*MIB,storage_format)
+            report['dataset_evidence']=validate_report(dataset,sha,args.peak_tolerance_mib*MIB,storage_format,dataset_mib=dataset_mib)
             report['dataset_sha256']=hashlib.sha256(data).hexdigest()
             report['complete']=True
         except Exception as exc:
@@ -187,5 +192,6 @@ if __name__=='__main__':
     p.add_argument('--audited-image',type=pathlib.Path,help='V2 security artifact directory containing retained archive')
     p.add_argument('--dev-physical-image',type=pathlib.Path,help='exact reviewed TTL derived artifact; diagnostic only, not release approval')
     p.add_argument('--output',required=True,type=pathlib.Path,help='new evidence directory, must not exist')
+    p.add_argument('--dev-dataset-mib',type=int,choices=(10240,DATASET),default=DATASET,help='explicit Dev dataset profile; 10 GiB is not the 20 GiB release gate')
     p.add_argument('--peak-tolerance-mib',type=int,default=0,help='explicit 0–4 MiB transient tolerance')
     raise SystemExit(run(p.parse_args()))

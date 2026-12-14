@@ -1,7 +1,6 @@
 name: Dev TTL full-scale dataset on disposable hosted runner
 on:
-  push:
-    branches: ['experiment/dev-ttl-runtime-closure']
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read

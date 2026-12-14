@@ -89,15 +89,17 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--artifact',required=True,type=pathlib.Path)
     p.add_argument('--output',required=True,type=pathlib.Path)
+    p.add_argument('--dev-dataset-mib',type=int,choices=(10240,20480),default=20480)
     a=p.parse_args()
+    floor=(a.dev_dataset_mib*5+256)*1024*1024
     summary,archive=qualify(a.artifact,SHA)
     host=json.loads(command(['docker','info','--format','{{json .}}']))
     equal(host['OSType'],'linux','Docker OS');equal(str(host['CgroupVersion']),'2','cgroup v2')
     image=load_image(summary,archive)
     available=probe_volume(image['Id'])
     report={'candidate_sha':SHA,'image_id':IMAGE,'archive_sha256':ARCHIVE,'scan_sha256':SCAN,
-        'required_free_bytes':FLOOR,'available_bytes':available,
-        'dataset_preflight':'SPACE_READY' if available>=FLOOR else 'BLOCKED_INSUFFICIENT_SPACE',
+        'dataset_mib':a.dev_dataset_mib,'required_free_bytes':floor,'available_bytes':available,
+        'dataset_preflight':'SPACE_READY' if available>=floor else 'BLOCKED_INSUFFICIENT_SPACE',
         'full_scale':'NOT_RUN','native_nvme':'NOT_RUN','security_approval':'PENDING','release_authorized':False,
         'scope':'exact Dev image qualification and disposable volume space probe; not dataset or hardware acceptance'}
     with a.output.open('x') as f:json.dump(report,f,indent=2,allow_nan=False);f.write('\n')
