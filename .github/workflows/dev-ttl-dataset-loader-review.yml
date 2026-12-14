@@ -1,0 +1,41 @@
+name: Dev TTL completed dataset metrics and loader reference review
+on:
+  push:
+    branches: ['experiment/dev-ttl-runtime-closure']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify both completed producer artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for spec in '49244903579 16731720648 d5d31b2f7b4bf60c08271baef95507b17e42b856a35815b331f8cb7c365082be dev-ttl-10g-early-reclaim-evidence dataset 7c60c8450a892fa209a9315b4c4eb4168f2c863a' '49091574101 16667659093 cf1ff30f8892305728198489086a57410d0eecc60d42001194ac1628319e5695 dev-ttl-physical-runtime runtime 185ab73fec87f9e7d4c0d96fd14865ff530abf98'; do
+            set -- $spec
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$2" > "$RUNNER_TEMP/$5-meta.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1" > "$RUNNER_TEMP/$5-run.json"
+            python3 -E -B - "$RUNNER_TEMP/$5-meta.json" "$RUNNER_TEMP/$5-run.json" "$1" "$2" "$3" "$4" "$6" <<'PY'
+          import json,sys
+          a=json.load(open(sys.argv[1]));r=json.load(open(sys.argv[2]))
+          assert a["id"]==int(sys.argv[4]) and a["name"]==sys.argv[6] and not a["expired"]
+          assert a["digest"]=="sha256:"+sys.argv[5] and a["workflow_run"]["id"]==int(sys.argv[3])
+          assert r["id"]==int(sys.argv[3]) and r["head_sha"]==sys.argv[7] and r["run_attempt"]==1 and r["conclusion"]=="success"
+          PY
+            gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$4" --dir "$RUNNER_TEMP/$5"
+          done
+      - name: Revalidate dataset and inspect retained binary loader references
+        run: python3 -E -B tests/acceptance/dev_dataset_loader_review.py --dataset "$RUNNER_TEMP/dataset" --runtime "$RUNNER_TEMP/runtime" --output "$RUNNER_TEMP/review"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev-ttl-dataset-loader-review
+          path: ${{ runner.temp }}/review/
+          if-no-files-found: warn

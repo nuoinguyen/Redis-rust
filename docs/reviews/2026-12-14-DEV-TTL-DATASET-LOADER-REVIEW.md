@@ -1,0 +1,3 @@
+# Final Dev dataset metrics and remaining loader review
+
+Reuse completed strict 10 GiB and exact runtime producer artifacts. Validate raw report SHA and existing full-scale validator with zero tolerance and all 48 memory samples including memory.high. Record actual peak, elapsed times, latency and disk allocation. No replay. For residual glibc reachability, extract exact server from qualified image, check digest, record dlsym relocations and direct annotated instruction references using readelf/objdump. No execution or new image. This is limited static evidence; no assertion of full indirect reachability or automatic security approval. All release dispositions and native NVMe still pending.
